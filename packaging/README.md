@@ -357,7 +357,7 @@ credential follows the design document
 - **The token** comes from infrahouse-core's `GitHubAppTokenSource` and `KMSSigner` (`mint_token.py`), down-scoped to
   `contents: write` and `pull_requests: write`. infrahouse-core 1.4 runs in a virtualenv of its own
   (`install-venv.sh`), from `packaging/homebrew/requirements.lock`: hash-pinned, wheels only, apart from the toolkit's
-  own environment, which pins an older infrahouse-core. `open-formula-pr.sh` mints the token only once there is a
+  own environment and its `requirements.lock`. `open-formula-pr.sh` mints the token only once there is a
   change to push, checks that `mint_token.py`'s stdout is one line, `ghs_` then token characters (`::add-mask::` masks
   one line; anything else, even a newline at the end, fails the job and isn't printed), masks it, and uses it in that
   step only: `gh` reads it from `GH_TOKEN`, and `git` through a credential helper that reads the same variable. It's

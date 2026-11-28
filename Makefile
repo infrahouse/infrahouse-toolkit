@@ -29,7 +29,7 @@ TOOLING_PY := setup.py packaging/smoke_test.py scripts
 # couldn't: its imports are in its own virtualenv (make test-integration).
 INTEGRATION_PY := tests
 # publish-homebrew's token script. black and isort check it here; pylint checks it in CI (python-CI.yml, job
-# homebrew), in the virtualenv with infrahouse-core 1.4 it imports, which the toolkit's own environment hasn't got.
+# homebrew), in the virtualenv it runs in (packaging/homebrew/install-venv.sh).
 HOMEBREW_PY := packaging/homebrew/mint_token.py
 # Test tools that bootstrap-lowest installs, at the versions in requirements_dev.txt.
 TEST_TOOLS := moto pylint pytest pytest-cov pytest-timeout
