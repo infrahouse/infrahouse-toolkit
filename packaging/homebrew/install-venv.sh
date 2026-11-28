@@ -2,7 +2,7 @@
 # Makes the virtualenv that mint_token.py runs in, at $1: infrahouse-core 1.4 and its dependencies from
 # requirements.lock here, every file checked against its hash, wheels only, nothing resolved at install time.
 # publish-homebrew (python-CD.yml) and its CI check (python-CI.yml) both use it. It's apart from the toolkit's own
-# environment: the toolkit package pins an older infrahouse-core (requirements.txt), and this lock is no part of it.
+# environment: the toolkit package pins its own infrahouse-core (requirements.txt), and this lock is no part of it.
 set -euo pipefail
 
 venv="${1:?usage: install-venv.sh <directory>}"

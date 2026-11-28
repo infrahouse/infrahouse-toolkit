@@ -2,7 +2,7 @@ from textwrap import dedent
 
 import pytest
 
-from infrahouse_toolkit.aws import AWSConfig
+from infrahouse_toolkit.aws.config import AWSConfig
 
 CONTENT = dedent("""
     [default]
