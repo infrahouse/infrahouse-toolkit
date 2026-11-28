@@ -397,15 +397,14 @@ cryptography==50.0.2 \
     #   acme
     #   certbot
     #   google-auth
+    #   infrahouse-core
     #   josepy
     #   pyjwt
     #   pyopenssl
 diskcache==5.6.3 \
     --hash=sha256:2c3a3fa2743d8535d832ec61c2054a1641f41775aa7c556758a109941e33e4fc \
     --hash=sha256:5e31b2d5fbad117cc363ebaf6b689474db18a1f6438bc82358b024abd4c2ca19
-    # via
-    #   -r requirements.txt
-    #   infrahouse-core
+    # via -r requirements.txt
 distro==1.9.0 \
     --hash=sha256:2fa77c6fd8940f116ee1d6b94a2f90b13b5ea8d019b98bc8bafdcabcdd9bdbed \
     --hash=sha256:7bffd925d65168f85027d8da9af6bddab658135b840670a223589bc0c8ef02b2
@@ -470,9 +469,9 @@ idna==3.20 \
     # via
     #   -r requirements.txt
     #   requests
-infrahouse-core==0.28.0 \
-    --hash=sha256:2afe4385ea0de6cb23ad3c23535be2a58b497542febd1c1ebaed924d1c543485 \
-    --hash=sha256:7fe298b11bc3fdf03822b452ae9df3a8a195889a5fd05a048fbe5f7e4b172b86
+infrahouse-core==1.4.0 \
+    --hash=sha256:9256b92ef7ce5571f4966d20e6f1ce470e237e7d2cc0b5d96684e5bab854f417 \
+    --hash=sha256:bbcce01e9730d82bca24dc571b029fe1b8433bde86e62ff382eead3493daece3
     # via -r requirements.txt
 jmespath==1.1.0 \
     --hash=sha256:472c87d80f36026ae83c6ddd0f1d05d4e510134ed462851fd5f754c8c3cbb88d \
@@ -629,6 +628,7 @@ requests==2.34.2 \
     #   acme
     #   ec2-metadata
     #   google-api-core
+    #   infrahouse-core
     #   pygithub
 s3transfer==0.19.3 \
     --hash=sha256:24eb7535804306355e31c952a90022bf5b2f9d760f9a11062c7493a217c08553 \
