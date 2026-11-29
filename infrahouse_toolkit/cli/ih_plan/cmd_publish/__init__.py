@@ -7,6 +7,7 @@
 """
 
 from logging import getLogger
+from typing import Optional
 
 import click
 
@@ -14,12 +15,58 @@ from infrahouse_toolkit import DEFAULT_OPEN_ENCODING
 from infrahouse_toolkit.cli.lib import get_backend_key, get_bucket
 from infrahouse_toolkit.terraform import RunOutput, TFStatus, parse_plan
 from infrahouse_toolkit.terraform.backends import TFS3Backend
-from infrahouse_toolkit.terraform.exceptions import IHPlanError
+from infrahouse_toolkit.terraform.exceptions import IHParseError, IHPlanError
 from infrahouse_toolkit.terraform.githubpr import GitHubPR
 from infrahouse_toolkit.terraform.jsonplan import TFJSONPlan
-from infrahouse_toolkit.terraform.status import strip_lines
+from infrahouse_toolkit.terraform.status import RunResult, strip_lines
 
 LOG = getLogger()
+
+
+class PlanSummary:
+    """
+    The counts and the affected resources that ``ih-plan publish`` puts in the comment: from ``terraform show -json``
+    of the plan file when there is one, otherwise from the text of ``terraform plan``.
+
+    :param stdout: What terraform plan printed.
+    :param success: Whether terraform plan succeeded. If it failed, its plan file is missing or incomplete, so it isn't
+        read, and counts the text doesn't have are unknown: the comment reports the failure.
+    :param plan_file: The plan file that terraform plan -out wrote, if --tf-plan-file gave one.
+    :raise IHPlanError: If the plan file can't be read or interpreted.
+    :raise IHParseError: If terraform plan succeeded and its Plan line can't be read.
+    """
+
+    def __init__(self, stdout: str, success: bool, plan_file: Optional[str] = None):
+        if plan_file and success:
+            try:
+                plan = TFJSONPlan.from_plan_file(plan_file)
+            except IHPlanError as err:
+                raise IHPlanError(f"Can't read the plan from {plan_file}: {err}") from err
+            self._counts, self._resources = plan.counts, plan.resources
+            return
+
+        if plan_file:
+            LOG.warning(
+                "terraform plan failed, so %s isn't read: the plan file of a failed plan is missing or incomplete.",
+                plan_file,
+            )
+        try:
+            self._counts, self._resources = parse_plan(stdout)
+        except IHParseError as err:
+            if success:
+                raise IHParseError(f"Can't read the counts from the text of terraform plan: {err}") from err
+            LOG.warning("%s The comment shows the counts as unknown.", err)
+            self._counts, self._resources = RunResult(None, None, None), RunResult(None, None, None)
+
+    @property
+    def counts(self) -> RunResult:
+        """How many resources the plan imports, adds, changes, destroys and forgets."""
+        return self._counts
+
+    @property
+    def resources(self) -> RunResult:
+        """The addresses of the resources the plan imports, adds, changes, destroys and forgets."""
+        return self._resources
 
 
 @click.command(name="publish")
@@ -76,21 +123,11 @@ def cmd_publish(*args, **kwargs):
         stdout = strip_lines(fp_stdout.read(), "::debug::")
         stderr = strip_lines(fp_stderr.read(), "::debug::")
 
-        if kwargs["tf_plan_file"] and kwargs["tf_exit_code"] == 0:
-            try:
-                plan = TFJSONPlan.from_plan_file(kwargs["tf_plan_file"])
-            except IHPlanError as err:
-                raise click.ClickException(f"Can't read the plan from {kwargs['tf_plan_file']}: {err}") from err
-            counts, resources = plan.counts, plan.resources
-        else:
-            if kwargs["tf_plan_file"]:
-                LOG.warning(
-                    "terraform plan exited with %d, so %s isn't read: the plan file of a failed plan is missing"
-                    " or incomplete.",
-                    kwargs["tf_exit_code"],
-                    kwargs["tf_plan_file"],
-                )
-            counts, resources = parse_plan(stdout)
+        try:
+            summary = PlanSummary(stdout, kwargs["tf_exit_code"] == 0, kwargs["tf_plan_file"])
+        except (IHParseError, IHPlanError) as err:
+            # Nothing is posted: counts that can't be read could be wrong.
+            raise click.ClickException(str(err)) from err
 
         backend = TFS3Backend(
             ctx.obj["bucket"] or get_bucket(ctx.obj["tf_backend_file"]),
@@ -99,9 +136,9 @@ def cmd_publish(*args, **kwargs):
         status = TFStatus(
             backend,
             kwargs["tf_exit_code"] == 0,
-            counts,
+            summary.counts,
             RunOutput(stdout, stderr),
-            affected_resources=resources,
+            affected_resources=summary.resources,
         )
         pull_request = GitHubPR(kwargs["repo"], int(kwargs["pull_request_number"]), github_token=kwargs["github_token"])
         comment = pull_request.find_comment_by_backend(backend)

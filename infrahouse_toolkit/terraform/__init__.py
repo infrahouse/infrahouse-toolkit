@@ -108,6 +108,7 @@ def parse_plan(output) -> (RunResult, RunResult):
         Another - with list of to be added/changed/destroyed/imported/forgotten resources.
         A replaced resource is in both add and destroy, as Terraform counts it.
     :rtype: RunResult, RunResult
+    :raise IHParseError: If the output has a Plan line without its add, change and destroy counts.
     """
     counts = RunResult(None, None, None)
     resources = RunResult(None, None, None)
@@ -140,6 +141,10 @@ def parse_plan(output) -> (RunResult, RunResult):
         header = RE_RESOURCE_HEADER.match(line)
         if line.startswith("Plan: "):
             printed_counts = {action: int(count) for count, action in RE_PLAN_COUNT.findall(line)}
+            if not {"add", "change", "destroy"} <= set(printed_counts):
+                raise IHParseError(
+                    f"The Plan line {line.strip()!r} doesn't have the counts to add, to change and to destroy."
+                )
         elif header:
             # A deposed object's address keeps its key, "aws_instance.web (deposed object 1a2b3c4d)", as Terraform
             # prints it, so two deposed objects at one address stay two.
@@ -153,9 +158,9 @@ def parse_plan(output) -> (RunResult, RunResult):
 
     if printed_counts is not None:
         counts = RunResult(
-            printed_counts.get("add"),
-            printed_counts.get("change"),
-            printed_counts.get("destroy"),
+            printed_counts["add"],
+            printed_counts["change"],
+            printed_counts["destroy"],
             # Terraform prints "N to import" only when N isn't 0.
             printed_counts.get("import", 0),
             # Terraform never prints forgets, OpenTofu prints "N to forget" when N isn't 0.

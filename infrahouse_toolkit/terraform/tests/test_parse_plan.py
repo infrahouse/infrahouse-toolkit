@@ -6,6 +6,7 @@ from os import path as osp
 import pytest
 
 from infrahouse_toolkit.terraform import parse_plan
+from infrahouse_toolkit.terraform.exceptions import IHParseError
 from infrahouse_toolkit.terraform.status import RunResult
 from infrahouse_toolkit.terraform.tests.jsonplan import PlanFixture
 
@@ -265,6 +266,26 @@ Terraform will perform the following actions:
 Plan: 0 to add, 0 to change, 0 to destroy, 1 to forget.
 """
     assert parse_plan(plan) == (RunResult(0, 0, 0, 0, 1), RunResult([], [], [], [], ["terraform_data.forgotten"]))
+
+
+@pytest.mark.parametrize(
+    "plan_line",
+    ["Plan: 1 to create.", "Plan: 1 to add, 0 to change.", "Plan: one to add, 0 to change, 0 to destroy."],
+)
+def test_parse_plan_unreadable_plan_line(plan_line):
+    """A Plan line without its add, change and destroy counts can't be read: it raises rather than give unknowns."""
+    plan = f"""
+Terraform will perform the following actions:
+
+  # terraform_data.new will be created
+  + resource "terraform_data" "new" {{
+      + id = (known after apply)
+    }}
+
+{plan_line}
+"""
+    with pytest.raises(IHParseError, match="The Plan line"):
+        parse_plan(plan)
 
 
 def test_parse_plan_two_deposed_objects():

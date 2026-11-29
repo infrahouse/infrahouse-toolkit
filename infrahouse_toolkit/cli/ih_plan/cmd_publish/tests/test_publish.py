@@ -36,13 +36,14 @@ class Publish:
 
     :param tmp_path: The directory to run in.
     :param scenario: The plan fixture.
+    :param stdout: What terraform plan printed, if not the scenario's text.
     """
 
-    def __init__(self, tmp_path, scenario: str):
+    def __init__(self, tmp_path, scenario: str, stdout: str = None):
         self._dir = tmp_path
         self._fixture = PlanFixture(scenario)
         (tmp_path / "terraform.tf").write_text(BACKEND_CONFIGURATION)
-        (tmp_path / "plan.stdout").write_text(self._fixture.stdout)
+        (tmp_path / "plan.stdout").write_text(self._fixture.stdout if stdout is None else stdout)
         (tmp_path / "plan.stderr").write_text("")
         self.pull_request = mock.MagicMock()
         self.pull_request.find_comment_by_backend.return_value = None
@@ -182,4 +183,35 @@ def test_publish_failed_plan(tmp_path):
     result = publish.run("--tf-exit-code", "1", "--tf-plan-file", str(tmp_path / "tf.plan"))
     assert result.exit_code == 0, result.output
     publish.terraform_show.assert_not_called()
+    assert "|        ❌ |" in publish.comment
+
+
+# A text plan whose Plan line has no add, change and destroy counts.
+UNREADABLE_TEXT_PLAN = """
+Terraform will perform the following actions:
+
+  # terraform_data.new will be created
+  + resource "terraform_data" "new" {
+      + id = (known after apply)
+    }
+
+Plan: 1 to create.
+"""
+
+
+def test_publish_text_plan_unreadable(tmp_path):
+    """When the text's Plan line can't be read, publish fails and posts nothing, rather than post unknown counts."""
+    publish = Publish(tmp_path, "issue-250", stdout=UNREADABLE_TEXT_PLAN)
+    result = publish.run()
+    assert result.exit_code == 1
+    assert "Error: Can't read the counts from the text of terraform plan: The Plan line" in result.output
+    publish.pull_request.publish_comment.assert_not_called()
+    publish.pull_request.edit_comment.assert_not_called()
+
+
+def test_publish_failed_plan_unreadable(tmp_path):
+    """When terraform plan failed, an unreadable Plan line doesn't stop publish from posting the failure."""
+    publish = Publish(tmp_path, "issue-250", stdout=UNREADABLE_TEXT_PLAN)
+    result = publish.run("--tf-exit-code", "1")
+    assert result.exit_code == 0, result.output
     assert "|        ❌ |" in publish.comment
