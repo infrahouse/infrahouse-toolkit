@@ -181,6 +181,22 @@ def test_errored_plan():
         TFJSONPlan(PlanFixture("errored").document)
 
 
+@pytest.mark.parametrize("errored", ["true", "false", 1, None])
+def test_errored_not_a_boolean(errored):
+    """An errored that isn't a JSON boolean can't tell whether the resource changes are complete."""
+    document = PlanFixture("errored").document
+    document["errored"] = errored
+    with pytest.raises(IHPlanError, match="errored isn't true or false"):
+        TFJSONPlan(document)
+
+
+def test_errored_missing():
+    """A plan from a Terraform that didn't write errored yet is read."""
+    document = PlanFixture("issue-250").document
+    del document["errored"]
+    assert TFJSONPlan(document).counts == RunResult(2, 3, 4, 1, 0)
+
+
 @pytest.mark.parametrize(
     "format_version, message",
     [
@@ -261,6 +277,34 @@ def test_malformed_resource_change(mutate, message):
         TFJSONPlan(document)
     for value in fixture.sensitive_values:
         assert value not in str(err.value)
+
+
+@pytest.mark.parametrize("mode", ["future", "Managed", ""])
+def test_unknown_mode(mode):
+    """A mode other than managed and data is a change this version can't interpret, a delete too."""
+    document = PlanFixture("issue-250").document
+    destroyed = next(change for change in document["resource_changes"] if change["change"]["actions"] == ["delete"])
+    destroyed["mode"] = mode
+    with pytest.raises(IHPlanError, match=r"terraform_data\.destroyed\[0\] .* mode"):
+        TFJSONPlan(document)
+
+
+def test_unknown_mode_not_echoed():
+    """A mode that isn't a word isn't repeated in the error."""
+    document = PlanFixture("issue-250").document
+    document["resource_changes"][0]["mode"] = CANARY
+    with pytest.raises(IHPlanError) as err:
+        TFJSONPlan(document)
+    assert CANARY not in str(err.value)
+
+
+def test_unknown_actions_not_echoed():
+    """Actions that aren't action names aren't repeated in the error."""
+    document = PlanFixture("issue-250").document
+    document["resource_changes"][0]["change"]["actions"] = [f"Error: {CANARY}"]
+    with pytest.raises(IHPlanError, match="actions that aren't action names") as err:
+        TFJSONPlan(document)
+    assert CANARY not in str(err.value)
 
 
 def test_two_deposed_objects():

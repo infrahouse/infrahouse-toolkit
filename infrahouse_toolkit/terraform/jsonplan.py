@@ -67,7 +67,11 @@ class TFJSONPlan:
         ("forget", "create"): ("add", "forget"),
         ("create", "forget"): ("add", "forget"),
     }
+    # The modes of a resource change in Terraform's JSON plan.
+    _MODES = ("managed", "data")
     _RE_FORMAT_VERSION = re.compile(r"\d+(\.\d+)*")
+    # What an action or a mode looks like. One that doesn't isn't repeated in an error.
+    _RE_NAME = re.compile(r"[a-z][a-z_-]*")
     # A deposed key, such as 0badc0de: Terraform makes them of hex digits.
     _RE_DEPOSED_KEY = re.compile(r"[0-9A-Za-z]+")
 
@@ -161,7 +165,11 @@ class TFJSONPlan:
         if not isinstance(document, dict):
             raise IHPlanError("The JSON plan isn't a JSON object.")
         cls._check_format_version(document.get("format_version"))
-        if document.get("errored") is True:
+        # Terraform 1.4 and later always write errored; an earlier one doesn't.
+        errored = document.get("errored", False)
+        if not isinstance(errored, bool):
+            raise IHPlanError("The JSON plan's errored isn't true or false, so it can't tell if the plan is complete.")
+        if errored:
             raise IHPlanError(
                 "The plan errored: Terraform stopped planning partway, so its resource changes are incomplete."
             )
@@ -174,7 +182,7 @@ class TFJSONPlan:
                     f"{change.address} has the actions {list(change.actions)}, which this version of ih-plan doesn't"
                     " know how to count."
                 )
-            if change.actions == ("delete",) and change.mode != "managed":
+            if change.actions == ("delete",) and change.mode == "data":
                 # Terraform neither shows nor counts a data source that it removes from the state.
                 continue
 
@@ -201,24 +209,38 @@ class TFJSONPlan:
 
     @classmethod
     def _resource_change(cls, index: int, item) -> ResourceChange:
-        """The parts of ``resource_changes[index]`` that matter, checked. Errors name the change by its address."""
+        """
+        The parts of ``resource_changes[index]`` that matter, checked. Errors name the change by its address, and
+        repeat an action, a mode or a deposed key only if it looks like one.
+        """
         if not isinstance(item, dict) or not isinstance(item.get("address"), str) or not item["address"]:
             raise IHPlanError(f"resource_changes[{index}] has no address.")
 
-        address = item["address"]
+        name = f"{item['address']} (resource_changes[{index}])"
         change = item.get("change")
         actions = change.get("actions") if isinstance(change, dict) else None
         if not isinstance(actions, list) or not actions or not all(isinstance(action, str) for action in actions):
-            raise IHPlanError(f"{address} (resource_changes[{index}]) has no actions.")
-        if not isinstance(item.get("mode"), str):
-            raise IHPlanError(f"{address} (resource_changes[{index}]) has no mode.")
+            raise IHPlanError(f"{name} has no actions.")
+        if not all(cls._RE_NAME.fullmatch(action) for action in actions):
+            raise IHPlanError(f"{name} has actions that aren't action names.")
+
+        mode = item.get("mode")
+        if not isinstance(mode, str) or not mode:
+            raise IHPlanError(f"{name} has no mode.")
+        if mode not in cls._MODES:
+            raise IHPlanError(
+                f"{name} has the mode {mode}, which this version of ih-plan doesn't know."
+                if cls._RE_NAME.fullmatch(mode)
+                else f"{name} has a mode that isn't one this version of ih-plan knows."
+            )
+
         deposed = item.get("deposed", "")
         if not isinstance(deposed, str) or (deposed and not cls._RE_DEPOSED_KEY.fullmatch(deposed)):
-            raise IHPlanError(f"{address} (resource_changes[{index}]) has a deposed key that isn't one.")
+            raise IHPlanError(f"{name} has a deposed key that isn't one.")
 
         return ResourceChange(
-            address=address,
-            mode=item["mode"],
+            address=item["address"],
+            mode=mode,
             actions=tuple(actions),
             importing=change.get("importing") is not None,
             deposed=deposed,
