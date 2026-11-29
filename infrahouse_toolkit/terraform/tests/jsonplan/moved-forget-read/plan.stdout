@@ -1,0 +1,97 @@
+terraform_data.unchanged: Refreshing state... [id=2c5434cc-07f4-aa0e-cf3a-fc271066de7f]
+terraform_data.new_name: Refreshing state... [id=dde7dde8-6cac-aaee-4ae5-80b1977b639b]
+terraform_data.replaced_and_forgotten: Refreshing state... [id=03879bfa-6689-b9e2-7cee-ecfb474bef57]
+terraform_data.new_name_changed: Refreshing state... [id=e41d8fde-fb8b-e81e-3923-778d26d53694]
+local_file.existing: Refreshing state... [id=8012ff51a005eaa8ed8f4c08ccdce580f462fff6]
+ephemeral.random_password.ephemeral: Opening...
+data.local_file.existing: Reading...
+data.local_file.existing: Read complete after 0s [id=8012ff51a005eaa8ed8f4c08ccdce580f462fff6]
+ephemeral.random_password.ephemeral: Opening complete after 0s
+ephemeral.random_password.ephemeral: Closing...
+ephemeral.random_password.ephemeral: Closing complete after 0s
+
+Terraform used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  + create
+  ~ update in-place
+./+ forget and then create replacement
+ <= read (data resources)
+
+Terraform will perform the following actions:
+
+  # data.local_file.added will be read during apply
+  # (depends on a resource or a module with changes pending)
+ <= data "local_file" "added" {
+      + content              = (known after apply)
+      + content_base64       = (known after apply)
+      + content_base64sha256 = (known after apply)
+      + content_base64sha512 = (known after apply)
+      + content_md5          = (known after apply)
+      + content_sha1         = (known after apply)
+      + content_sha256       = (known after apply)
+      + content_sha512       = (known after apply)
+      + filename             = "./added.txt"
+      + id                   = (known after apply)
+    }
+
+  # local_file.added will be created
+  + resource "local_file" "added" {
+      + content              = "added"
+      + content_base64sha256 = (known after apply)
+      + content_base64sha512 = (known after apply)
+      + content_md5          = (known after apply)
+      + content_sha1         = (known after apply)
+      + content_sha256       = (known after apply)
+      + content_sha512       = (known after apply)
+      + directory_permission = "0777"
+      + file_permission      = "0777"
+      + filename             = "./added.txt"
+      + id                   = (known after apply)
+    }
+
+ # terraform_data.forgotten will no longer be managed by Terraform, but will not be destroyed
+ # (destroy = false is set in the configuration)
+ . resource "terraform_data" "forgotten" {
+        id     = "970669e6-5b25-5bd2-c113-4d2f23898b0e"
+        # (2 unchanged attributes hidden)
+    }
+
+  # terraform_data.old_name has moved to terraform_data.new_name
+    resource "terraform_data" "new_name" {
+        id     = "dde7dde8-6cac-aaee-4ae5-80b1977b639b"
+        # (2 unchanged attributes hidden)
+    }
+
+  # terraform_data.new_name_changed will be updated in-place
+  # (moved from terraform_data.old_name_changed)
+  ~ resource "terraform_data" "new_name_changed" {
+        id     = "e41d8fde-fb8b-e81e-3923-778d26d53694"
+      ~ input  = "before" -> "after"
+      ~ output = "before" -> (known after apply)
+    }
+
+ # terraform_data.replaced_and_forgotten must be replaced, but the existing object will not be destroyed
+ # (destroy = false is set in the configuration)
+./+ resource "terraform_data" "replaced_and_forgotten" {
+      ~ id               = "03879bfa-6689-b9e2-7cee-ecfb474bef57" -> (known after apply)
+      ~ triggers_replace = "v1" -> "v2"
+    }
+
+Plan: 2 to add, 1 to change, 0 to destroy.
+
+Warning: Some objects will no longer be managed by Terraform
+
+If you apply this plan, Terraform will discard its tracking information for
+the following objects, but it will not delete them:
+ - terraform_data.forgotten
+ - terraform_data.replaced_and_forgotten
+
+After applying this plan, Terraform will no longer manage these objects. You
+will need to import them into Terraform to manage them again.
+
+─────────────────────────────────────────────────────────────────────────────
+
+Saved the plan to: tf.plan
+
+To perform exactly these actions, run the following command to apply:
+    terraform apply "tf.plan"

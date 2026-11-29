@@ -1,0 +1,32 @@
+terraform_data.deposed (deposed object 0badc0de): Refreshing state... [id=deposed-object]
+terraform_data.tainted: Refreshing state... [id=6d3d459f-49b0-de2a-ccf8-f2d3602c5a9f]
+terraform_data.deposed: Refreshing state... [id=333fbe57-9348-03f0-e3a2-b0876c8fee33]
+
+Terraform used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  - destroy
+-/+ destroy and then create replacement
+
+Terraform will perform the following actions:
+
+  # terraform_data.deposed (deposed object 0badc0de) will be destroyed
+  # (left over from a partially-failed replacement of this instance)
+  - resource "terraform_data" "deposed" {
+      - id     = "deposed-object" -> null
+      - input  = "current" -> null
+      - output = "current" -> null
+    }
+
+  # terraform_data.tainted is tainted, so must be replaced
+-/+ resource "terraform_data" "tainted" {
+      ~ id = "6d3d459f-49b0-de2a-ccf8-f2d3602c5a9f" -> (known after apply)
+    }
+
+Plan: 1 to add, 0 to change, 2 to destroy.
+
+─────────────────────────────────────────────────────────────────────────────
+
+Saved the plan to: tf.plan
+
+To perform exactly these actions, run the following command to apply:
+    terraform apply "tf.plan"
