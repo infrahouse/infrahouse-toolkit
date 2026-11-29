@@ -217,7 +217,7 @@ def test_parse_plan_issue_250():
                 RunResult(
                     ["terraform_data.tainted"],
                     [],
-                    ["terraform_data.deposed (deposed object)", "terraform_data.tainted"],
+                    ["terraform_data.deposed (deposed object 0badc0de)", "terraform_data.tainted"],
                     [],
                     [],
                 ),
@@ -265,3 +265,34 @@ Terraform will perform the following actions:
 Plan: 0 to add, 0 to change, 0 to destroy, 1 to forget.
 """
     assert parse_plan(plan) == (RunResult(0, 0, 0, 0, 1), RunResult([], [], [], [], ["terraform_data.forgotten"]))
+
+
+def test_parse_plan_two_deposed_objects():
+    """Two deposed objects at one address keep their keys, so they stay two."""
+    plan = """
+Terraform will perform the following actions:
+
+  # terraform_data.web (deposed object aaaaaaaa) will be destroyed
+  # (left over from a partially-failed replacement of this instance)
+  - resource "terraform_data" "web" {
+      - id = "first" -> null
+    }
+
+  # terraform_data.web (deposed object bbbbbbbb) will be destroyed
+  # (left over from a partially-failed replacement of this instance)
+  - resource "terraform_data" "web" {
+      - id = "second" -> null
+    }
+
+Plan: 0 to add, 0 to change, 2 to destroy.
+"""
+    assert parse_plan(plan) == (
+        RunResult(0, 0, 2, 0, 0),
+        RunResult(
+            [],
+            [],
+            ["terraform_data.web (deposed object aaaaaaaa)", "terraform_data.web (deposed object bbbbbbbb)"],
+            [],
+            [],
+        ),
+    )

@@ -88,7 +88,7 @@ RE_PLAN_LINE_COUNT = re.compile(r"(\d+) to ([a-z]+)")
             RunResult(
                 add=["terraform_data.tainted"],
                 change=[],
-                destroy=["terraform_data.deposed (deposed object)", "terraform_data.tainted"],
+                destroy=["terraform_data.deposed (deposed object 0badc0de)", "terraform_data.tainted"],
                 import_=[],
                 forget=[],
             ),
@@ -177,7 +177,7 @@ def test_plan_keeps_no_values():
 
 def test_errored_plan():
     """A plan that errored partway has incomplete resource changes."""
-    with pytest.raises(IHPlanError, match="errored"):
+    with pytest.raises(IHPlanError, match="The plan errored"):
         TFJSONPlan(PlanFixture("errored").document)
 
 
@@ -261,6 +261,35 @@ def test_malformed_resource_change(mutate, message):
         TFJSONPlan(document)
     for value in fixture.sensitive_values:
         assert value not in str(err.value)
+
+
+def test_two_deposed_objects():
+    """
+    Two deposed objects at one address, which repeated failed create_before_destroy replacements leave, are two to
+    destroy, told apart by their deposed keys, as Terraform's headers tell them apart.
+    """
+    document = PlanFixture("tainted-deposed").document
+    deposed = next(change for change in document["resource_changes"] if change.get("deposed"))
+    another = deepcopy(deposed)
+    another["deposed"] = "bbbbbbbb"
+    document["resource_changes"].append(another)
+    plan = TFJSONPlan(document)
+    assert plan.counts == RunResult(1, 0, 3, 0, 0)
+    assert plan.resources.destroy == [
+        "terraform_data.deposed (deposed object 0badc0de)",
+        "terraform_data.tainted",
+        "terraform_data.deposed (deposed object bbbbbbbb)",
+    ]
+
+
+@pytest.mark.parametrize("deposed", [CANARY + " !", 5, ["0badc0de"]])
+def test_deposed_key_not_a_key(deposed):
+    """A deposed key that isn't one isn't repeated in the error."""
+    document = PlanFixture("tainted-deposed").document
+    next(change for change in document["resource_changes"] if change.get("deposed"))["deposed"] = deposed
+    with pytest.raises(IHPlanError, match=r"terraform_data\.deposed .* deposed key") as err:
+        TFJSONPlan(document)
+    assert CANARY not in str(err.value)
 
 
 def test_data_source_delete_not_counted():

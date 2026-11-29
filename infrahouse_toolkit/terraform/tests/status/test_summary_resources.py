@@ -69,3 +69,25 @@ def test_summary_resources_one_row_per_resource():
         ("🔵", "`imported`"),
         ("🟣", "`forgotten`"),
     ]
+
+
+def test_summary_resources_deposed_objects():
+    """Deposed objects at the address of a current object are rows of their own."""
+    status = TFStatus(
+        BACKEND,
+        True,
+        RunResult(0, 1, 2, 0, 0),
+        RunOutput(None, None),
+        affected_resources=RunResult(
+            [],
+            ["terraform_data.web"],
+            ["terraform_data.web (deposed object aaaaaaaa)", "terraform_data.web (deposed object bbbbbbbb)"],
+            [],
+            [],
+        ),
+    )
+    assert [(row["Action"], row["Resources"]) for row in PipeTable(status.summary_resources).rows] == [
+        ("🟡", "`terraform_data.web`"),
+        ("🔴", "`terraform_data.web (deposed object aaaaaaaa)`"),
+        ("🔴", "`terraform_data.web (deposed object bbbbbbbb)`"),
+    ]

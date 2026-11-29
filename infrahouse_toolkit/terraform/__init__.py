@@ -48,8 +48,6 @@ RE_RESOURCE_HEADER = re.compile(
 RE_RESOURCE_NOTE = re.compile(r"^ {1,2}# \(")
 # The note under the header of a resource that's imported and also updated or replaced.
 RE_IMPORTED_FROM = re.compile(r'^  # \((?:imported from ".*"|will be imported first)\)$')
-# "aws_instance.web (deposed object 1a2b3c4d)": the key tells deposed objects apart, the comment doesn't need it.
-RE_DEPOSED = re.compile(r" \(deposed object \w+\)$")
 
 
 def parse_comment(comment_text: str) -> TFStatus:
@@ -143,7 +141,9 @@ def parse_plan(output) -> (RunResult, RunResult):
         if line.startswith("Plan: "):
             printed_counts = {action: int(count) for count, action in RE_PLAN_COUNT.findall(line)}
         elif header:
-            address = RE_DEPOSED.sub(" (deposed object)", header["address"])
+            # A deposed object's address keeps its key, "aws_instance.web (deposed object 1a2b3c4d)", as Terraform
+            # prints it, so two deposed objects at one address stay two.
+            address = header["address"]
             for action in RESOURCE_HEADER_ACTIONS[header["action"]]:
                 affected[action].append(address)
         elif RE_IMPORTED_FROM.match(line) and address:

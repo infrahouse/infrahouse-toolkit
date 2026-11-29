@@ -3,9 +3,9 @@
 
 A JSON plan holds the planned values in plaintext, the sensitive ones too: the values of variables, and each
 resource change's ``before`` and ``after``. :py:class:`TFJSONPlan` reads none of them. It reads the format version,
-whether the plan errored, and for each resource change its address, its mode, its actions, and whether it imports
-the resource or destroys a deposed object. It keeps only addresses, so no value of the plan can reach a comment, a
-log or an error message.
+whether the plan errored, and for each resource change its address, its mode, its actions, whether it imports the
+resource, and the key of a deposed object. It keeps only addresses and deposed keys, so no value of the plan can reach
+a comment, a log or an error message.
 """
 
 import json
@@ -30,7 +30,8 @@ class ResourceChange(NamedTuple):
     mode: str
     actions: Tuple[str, ...]
     importing: bool
-    deposed: bool
+    # The deposed key of a deposed object, "" for a current object.
+    deposed: str
 
 
 class TFJSONPlan:
@@ -67,6 +68,8 @@ class TFJSONPlan:
         ("create", "forget"): ("add", "forget"),
     }
     _RE_FORMAT_VERSION = re.compile(r"\d+(\.\d+)*")
+    # A deposed key, such as 0badc0de: Terraform makes them of hex digits.
+    _RE_DEPOSED_KEY = re.compile(r"[0-9A-Za-z]+")
 
     def __init__(self, document: dict):
         self._affected = self._affected_resources(document)
@@ -83,7 +86,8 @@ class TFJSONPlan:
         """
         The addresses of the resources the plan imports, adds, changes, destroys and forgets. A resource is in every
         list its actions count in: a replaced resource is in add and destroy, an imported and updated one in import_
-        and change. A deposed object is listed as ``<address> (deposed object)``.
+        and change. A deposed object is listed as ``<address> (deposed object <key>)``, as Terraform's header names
+        it.
         """
         return RunResult(**{action: list(addresses) for action, addresses in self._affected.items()})
 
@@ -174,7 +178,8 @@ class TFJSONPlan:
                 # Terraform neither shows nor counts a data source that it removes from the state.
                 continue
 
-            address = f"{change.address} (deposed object)" if change.deposed else change.address
+            # Terraform's header for a deposed object, and the key tells apart two deposed objects at one address.
+            address = f"{change.address} (deposed object {change.deposed})" if change.deposed else change.address
             if change.importing:
                 affected["import_"].append(address)
             for action in cls._COUNTED_AS[change.actions]:
@@ -194,8 +199,8 @@ class TFJSONPlan:
                 f" {cls.FORMAT_MAJOR}.x."
             )
 
-    @staticmethod
-    def _resource_change(index: int, item) -> ResourceChange:
+    @classmethod
+    def _resource_change(cls, index: int, item) -> ResourceChange:
         """The parts of ``resource_changes[index]`` that matter, checked. Errors name the change by its address."""
         if not isinstance(item, dict) or not isinstance(item.get("address"), str) or not item["address"]:
             raise IHPlanError(f"resource_changes[{index}] has no address.")
@@ -207,13 +212,16 @@ class TFJSONPlan:
             raise IHPlanError(f"{address} (resource_changes[{index}]) has no actions.")
         if not isinstance(item.get("mode"), str):
             raise IHPlanError(f"{address} (resource_changes[{index}]) has no mode.")
+        deposed = item.get("deposed", "")
+        if not isinstance(deposed, str) or (deposed and not cls._RE_DEPOSED_KEY.fullmatch(deposed)):
+            raise IHPlanError(f"{address} (resource_changes[{index}]) has a deposed key that isn't one.")
 
         return ResourceChange(
             address=address,
             mode=item["mode"],
             actions=tuple(actions),
             importing=change.get("importing") is not None,
-            deposed=bool(item.get("deposed")),
+            deposed=deposed,
         )
 
     @staticmethod
