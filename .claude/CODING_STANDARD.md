@@ -33,23 +33,24 @@ This document defines coding standards for InfraHouse projects.
   - Configuration: `.pylintrc` in project root
 
 ### Type Hinting
-* **Type hints are required for all functions**
-  - Include type hints for all function parameters and return values
+* **Type hints are required for all functions and methods**
+  - Include type hints for all parameters and return values
   - Use standard library `typing` module
   - Example:
     ```python
     from typing import List, Dict, Optional
 
-    def process_items(items: List[str], config: Optional[Dict[str, str]] = None) -> bool:
-        """
-        Process a list of items with optional configuration.
+    class ItemProcessor:
+        def process(self, items: List[str], config: Optional[Dict[str, str]] = None) -> bool:
+            """
+            Process a list of items with optional configuration.
 
-        :param items: List of item names to process
-        :param config: Optional configuration dictionary
-        :return: True if processing succeeded
-        """
-        # Implementation
-        return True
+            :param items: List of item names to process
+            :param config: Optional configuration dictionary
+            :return: True if processing succeeded
+            """
+            # Implementation
+            return True
     ```
 
 ### Documentation
@@ -132,6 +133,38 @@ This document defines coding standards for InfraHouse projects.
     output = execute_sql(sql)
     ```
 
+### Classes, Not Module Functions
+* **Put logic in classes.** A module's top level holds constants, exceptions and classes
+  - A helper that needs no instance state is a `@staticmethod` or a `@classmethod` of the class that uses it
+  - Constructors carry what the methods share (a client, a region, a path), instead of passing it to every call
+* **Exception: entry points that a framework calls by name.** They stay thin and call classes
+  - Click commands and groups, a Lambda's handler, `main()`
+  - pytest tests and fixtures
+* Applies to new code. Don't convert an existing module's functions as a side change of unrelated work
+* Example:
+  ```python
+  # WRONG - module functions that pass the same state around:
+  def get_certificate(region: str, certificates: Mapping[str, str]) -> x509.Certificate:
+      ...
+
+  def verify(document: bytes, signature: bytes, region: str, certificates: Mapping[str, str]) -> dict:
+      certificate = get_certificate(region, certificates)
+      ...
+
+  # CORRECT - a class holds the state; helpers are its methods:
+  class InstanceIdentity:
+      def __init__(self, document: bytes, signature: bytes):
+          self._document = document
+          self._signature = signature
+
+      def verify(self, region: str) -> dict:
+          ...
+
+      @staticmethod
+      def _parse(content: bytes) -> dict:
+          ...
+  ```
+
 ### Class Member Ordering
 * **Order members by visibility, then by type**
   - By visibility (top to bottom): public, protected (`_`), private (`__`)
@@ -184,10 +217,11 @@ This document defines coding standards for InfraHouse projects.
     LOG = logging.getLogger(__name__)
     setup_logging(LOG)
 
-    def my_function():
-        LOG.info("Starting operation")
-        LOG.debug("Debug details here")
-        LOG.error("Error occurred")
+    class MyService:
+        def run(self) -> None:
+            LOG.info("Starting operation")
+            LOG.debug("Debug details here")
+            LOG.error("Error occurred")
     ```
 
 ### Dependencies
@@ -198,7 +232,7 @@ This document defines coding standards for InfraHouse projects.
 
 ### InfraHouse Packages
 * **infrahouse-core** (https://pypi.org/project/infrahouse-core/)
-  - Library with reusable classes and functions
+  - Library of reusable classes
   - Use for imports in your Python code
   - Examples: AWS helper classes, validation utilities, `setup_logging()` function
   - When creating reusable code, add it to infrahouse-core
