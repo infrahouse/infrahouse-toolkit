@@ -5,6 +5,7 @@ Every value that looks like a credential here is fake.
 """
 
 import logging
+import pwd
 import signal
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -24,17 +25,25 @@ from infrahouse_core.registration_token_delivery.protocol import (
     MARKER_FILE,
 )
 
-from infrahouse_toolkit.github_runner.registration import TOKEN_VARIABLE
+from infrahouse_toolkit.github_runner.registration import (
+    RUN_AS_ROOT_VARIABLE,
+    TOKEN_VARIABLE,
+    RunnerRegistration,
+)
 
 #: A fake registration token. Long and unique, so that a substring search for it can't match by accident.
 FAKE_REGISTRATION_TOKEN = "FAKEREGISTRATIONTOKEN0123456789ABCDEFGHIJ"
 #: A fake GitHub token.
 FAKE_GITHUB_TOKEN = "fake-github-token-for-tests-0123456789"
-#: The environment ``config.sh`` gets, apart from the token.
-CONFIG_ENVIRONMENT = {
-    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    "RUNNER_ALLOW_RUNASROOT": "microsoft_sux",
-}
+#: The environment ``config.sh`` gets, apart from the token, when it doesn't run as root.
+CONFIG_ENVIRONMENT = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+#: The user the runner runs as, and its ids, as the ``runner_user`` fixture's password database has them.
+RUNNER_USER = "github-runner"
+RUNNER_UID = 1001
+RUNNER_GID = 1002
+RUNNER_GROUPS = [1002, 998]
+#: The command's effective user id when it doesn't run as root: not the runner user's.
+OTHER_UID = 1500
 
 
 class TokenLeakCheck:  # pylint: disable=too-few-public-methods
@@ -47,20 +56,27 @@ class TokenLeakCheck:  # pylint: disable=too-few-public-methods
     def __init__(self, secret_value: str):
         self._secret_value = secret_value
 
-    def assert_only_in_environment(self, run: mock.Mock, records: List[logging.LogRecord], output: str = "") -> None:
+    def assert_only_in_environment(
+        self, run: mock.Mock, records: List[logging.LogRecord], output: str = "", as_root: bool = False
+    ) -> None:
         """
         Assert that ``config.sh`` ran once, with the value in :data:`TOKEN_VARIABLE` and in none of its argv; and
-        that the value is in no log record and not in the command's output.
+        that the value is in no log record and not in the command's output. :data:`RUN_AS_ROOT_VARIABLE` is in the
+        environment only when ``config.sh`` runs as root.
 
         :param run: The mocked ``subprocess.run``.
         :param records: The log records (``caplog.records``).
         :param output: The command's output.
+        :param as_root: Whether ``config.sh`` runs as root.
         """
         run.assert_called_once()
         argv = run.call_args.args[0]
         assert all(self._secret_value not in argument for argument in argv), argv
         env = run.call_args.kwargs["env"]
-        assert env == {**CONFIG_ENVIRONMENT, TOKEN_VARIABLE: self._secret_value}
+        expected = {**CONFIG_ENVIRONMENT, TOKEN_VARIABLE: self._secret_value}
+        if as_root:
+            expected[RUN_AS_ROOT_VARIABLE] = "microsoft_sux"
+        assert env == expected
         other_kwargs = {key: value for key, value in run.call_args.kwargs.items() if key != "env"}
         assert self._secret_value not in repr(other_kwargs)
         assert run.call_args.kwargs["check"] is True
@@ -185,3 +201,39 @@ def _no_github_api():
         "infrahouse_toolkit.github_runner.registration.post", side_effect=AssertionError("Unexpected GitHub API call")
     ):
         yield
+
+
+@pytest.fixture(name="euid", autouse=True)
+def _euid():
+    """
+    The command's effective user id, :data:`OTHER_UID` unless a test sets ``euid.return_value``: the tests don't
+    depend on the user that runs them.
+    """
+    with mock.patch.object(RunnerRegistration, "_effective_uid", return_value=OTHER_UID) as euid:
+        yield euid
+
+
+@pytest.fixture(name="runner_user")
+def _runner_user():
+    """
+    A password database with :data:`RUNNER_USER` and root, and :data:`RUNNER_GROUPS` as the runner user's groups.
+    """
+    users = {
+        RUNNER_USER: pwd.struct_passwd(
+            (RUNNER_USER, "x", RUNNER_UID, RUNNER_GID, "", "/home/github-runner", "/bin/sh")
+        ),
+        "root": pwd.struct_passwd(("root", "x", 0, 0, "root", "/root", "/bin/bash")),
+    }
+
+    def _getpwnam(name):
+        if name not in users:
+            raise KeyError(f"getpwnam(): name not found: {name!r}")
+        return users[name]
+
+    def _getgrouplist(name, gid):
+        return RUNNER_GROUPS if name == RUNNER_USER else [gid]
+
+    with mock.patch("infrahouse_toolkit.github_runner.registration.pwd.getpwnam", side_effect=_getpwnam), mock.patch(
+        "infrahouse_toolkit.github_runner.registration.os.getgrouplist", side_effect=_getgrouplist
+    ):
+        yield RUNNER_USER

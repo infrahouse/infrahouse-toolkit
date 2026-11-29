@@ -24,6 +24,10 @@ from infrahouse_toolkit.github_runner.registration import RunnerRegistration
 from infrahouse_toolkit.github_runner.tests.conftest import (
     FAKE_GITHUB_TOKEN,
     FAKE_REGISTRATION_TOKEN,
+    RUNNER_GID,
+    RUNNER_GROUPS,
+    RUNNER_UID,
+    RUNNER_USER,
     FakeReceiver,
     TokenLeakCheck,
 )
@@ -72,6 +76,95 @@ def test_config_command_no_labels():
         "--unattended",
         "--disableupdate",
     ]
+
+
+# --- The user config.sh runs as ---
+
+
+def test_no_runner_user(make_secret, registration, config_sh, caplog_debug):
+    """Without runner_user, config.sh runs as the command does, as today: no user, group or umask options."""
+    registration.register_with_secret(make_secret())
+
+    TokenLeakCheck(FAKE_REGISTRATION_TOKEN).assert_only_in_environment(config_sh, caplog_debug.records)
+    assert set(config_sh.call_args.kwargs) == {"check", "env"}
+
+
+def test_no_runner_user_as_root(make_secret, registration, config_sh, caplog_debug, euid):
+    """Without runner_user, as root: config.sh runs as root, so RUNNER_ALLOW_RUNASROOT is set."""
+    euid.return_value = 0
+
+    registration.register_with_secret(make_secret())
+
+    TokenLeakCheck(FAKE_REGISTRATION_TOKEN).assert_only_in_environment(config_sh, caplog_debug.records, as_root=True)
+    assert set(config_sh.call_args.kwargs) == {"check", "env"}
+
+
+def test_runner_user_as_root(config_sh, caplog_debug, delivery, euid, runner_user):
+    """
+    As root, on the SSM path: config.sh runs as the runner user, with its groups and umask 022, and without
+    RUNNER_ALLOW_RUNASROOT. The token is still only in its environment, and the delivery is cleaned up.
+    """
+    euid.return_value = 0
+
+    RunnerRegistration("/opt/actions-runner", URL, runner_user=runner_user).register_with_delivery(delivery.receiver)
+
+    TokenLeakCheck(FAKE_REGISTRATION_TOKEN).assert_only_in_environment(config_sh, caplog_debug.records, as_root=False)
+    kwargs = config_sh.call_args.kwargs
+    assert kwargs["user"] == RUNNER_UID
+    assert kwargs["group"] == RUNNER_GID
+    assert kwargs["extra_groups"] == RUNNER_GROUPS
+    assert kwargs["umask"] == 0o022
+    assert not delivery.key.exists() and not delivery.ciphertext.exists() and delivery.marker.exists()
+
+
+def test_runner_user_root(make_secret, config_sh, caplog_debug, euid, runner_user):
+    """runner_user root: config.sh runs as root, so RUNNER_ALLOW_RUNASROOT is set."""
+    euid.return_value = 0
+
+    RunnerRegistration("/opt/actions-runner", URL, runner_user="root").register_with_secret(make_secret())
+
+    TokenLeakCheck(FAKE_REGISTRATION_TOKEN).assert_only_in_environment(config_sh, caplog_debug.records, as_root=True)
+    assert config_sh.call_args.kwargs["user"] == 0
+
+
+def test_runner_user_is_current_user(make_secret, config_sh, caplog_debug, euid, runner_user):
+    """Not root, runner_user is the command's own user: config.sh runs as it, without changing groups."""
+    euid.return_value = RUNNER_UID
+
+    RunnerRegistration("/opt/actions-runner", URL, runner_user=runner_user).register_with_secret(make_secret())
+
+    TokenLeakCheck(FAKE_REGISTRATION_TOKEN).assert_only_in_environment(config_sh, caplog_debug.records)
+    kwargs = config_sh.call_args.kwargs
+    assert kwargs["user"] == RUNNER_UID and kwargs["umask"] == 0o022
+    assert "group" not in kwargs and "extra_groups" not in kwargs
+
+
+@pytest.mark.parametrize("user", [RUNNER_USER, "nobody-such-user"])
+def test_runner_user_unusable(config_sh, runner_user, user):
+    """
+    Another user without root, or a user that doesn't exist: an error before the token is taken, so the delivery
+    stays for the next run.
+    """
+    receiver = FakeReceiver()
+
+    with pytest.raises(IHRunnerRegistrationError):
+        RunnerRegistration("/opt/actions-runner", URL, runner_user=user).register_with_delivery(receiver)
+
+    assert not receiver.entered
+    config_sh.assert_not_called()
+
+
+def test_config_sh_missing(registration, config_sh, caplog_debug, delivery):
+    """config.sh can't be started: a clean error, the delivery is cleaned up and no marker is left."""
+    config_sh.side_effect = FileNotFoundError(2, "No such file or directory", "/opt/actions-runner/config.sh")
+
+    with pytest.raises(IHRunnerRegistrationError) as err:
+        registration.register_with_delivery(delivery.receiver)
+
+    assert str(err.value) == "Can't run /opt/actions-runner/config.sh: No such file or directory."
+    assert err.value.__cause__ is None
+    assert not delivery.key.exists() and not delivery.ciphertext.exists() and not delivery.marker.exists()
+    TokenLeakCheck(FAKE_REGISTRATION_TOKEN).assert_not_in(caplog_debug.records)
 
 
 # --- SSM delivery ---

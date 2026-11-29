@@ -24,6 +24,8 @@ from infrahouse_toolkit.cli.ih_github import ih_github
 from infrahouse_toolkit.github_runner.tests.conftest import (
     FAKE_GITHUB_TOKEN,
     FAKE_REGISTRATION_TOKEN,
+    RUNNER_UID,
+    RUNNER_USER,
     FakeReceiver,
     TokenLeakCheck,
 )
@@ -119,13 +121,20 @@ def test_default_secret(cli, config_sh, caplog_debug, receiver_class, secret_cla
 @pytest.mark.parametrize(
     "register_options, wait_seconds",
     [
-        (["--registration-token-delivery", "ssm"], DEFAULT_WAIT_SECONDS),
-        (["--registration-token-delivery", "ssm", "--registration-token-wait", "42"], 42),
-        (["--registration-token-delivery", "ssm", "--registration-token-wait", "0"], 0),
+        (["--registration-token-delivery", "ssm", "--runner-user", RUNNER_USER], DEFAULT_WAIT_SECONDS),
+        (["--registration-token-delivery", "ssm", "--runner-user", RUNNER_USER, "--registration-token-wait", "42"], 42),
+        (["--registration-token-delivery", "ssm", "--runner-user", RUNNER_USER, "--registration-token-wait", "0"], 0),
     ],
 )
-def test_ssm(cli, config_sh, caplog_debug, receiver_class, secret_class, register_options, wait_seconds):
-    """SSM: the receiver waits the given budget, the receiver's own by default; config.sh runs inside its block."""
+def test_ssm(
+    cli, config_sh, caplog_debug, receiver_class, secret_class, euid, runner_user, register_options, wait_seconds
+):
+    """
+    SSM, as root: the receiver waits the given budget, the receiver's own by default; config.sh runs inside its block,
+    as --runner-user, without RUNNER_ALLOW_RUNASROOT.
+    """
+    euid.return_value = 0
+
     result = cli(register_options=register_options)
 
     assert result.exit_code == 0, result.output
@@ -134,6 +143,8 @@ def test_ssm(cli, config_sh, caplog_debug, receiver_class, secret_class, registe
     assert receiver.entered and receiver.completed and receiver.exit_error is None
     secret_class.assert_not_called()
     TokenLeakCheck(FAKE_REGISTRATION_TOKEN).assert_only_in_environment(config_sh, caplog_debug.records, result.output)
+    assert config_sh.call_args.kwargs["user"] == RUNNER_UID
+    assert config_sh.call_args.kwargs["umask"] == 0o022
 
 
 def test_explicit_secret(cli, config_sh, secret_class):
@@ -159,7 +170,11 @@ def test_explicit_github(cli, config_sh, github_api):
 @pytest.mark.parametrize(
     "group_options, register_options, message",
     [
-        (["--registration-token-secret", SECRET_NAME], ["--registration-token-delivery", "ssm"], "contradicts"),
+        (
+            ["--registration-token-secret", SECRET_NAME],
+            ["--registration-token-delivery", "ssm", "--runner-user", RUNNER_USER],
+            "contradicts",
+        ),
         (["--registration-token-secret", SECRET_NAME], ["--registration-token-delivery", "github"], "contradicts"),
         ([], ["--registration-token-delivery", "secret"], "needs the runner group's --registration-token-secret"),
         ([], ["--registration-token-wait", "10"], "applies only to --registration-token-delivery ssm"),
@@ -169,8 +184,23 @@ def test_explicit_github(cli, config_sh, github_api):
             "applies only to --registration-token-delivery ssm",
         ),
         ([], ["--registration-token-delivery", "github", "--registration-token-wait", "10"], "applies only"),
+        ([], ["--registration-token-delivery", "ssm"], "needs --runner-user"),
         ([], ["--registration-token-delivery", "parameter-store"], "Invalid value"),
-        ([], ["--registration-token-delivery", "ssm", "--registration-token-wait", "-1"], "Invalid value"),
+        (
+            [],
+            ["--registration-token-delivery", "ssm", "--runner-user", RUNNER_USER, "--registration-token-wait", "nan"],
+            "not a finite number of seconds",
+        ),
+        (
+            [],
+            ["--registration-token-delivery", "ssm", "--runner-user", RUNNER_USER, "--registration-token-wait", "inf"],
+            "not a finite number of seconds",
+        ),
+        (
+            [],
+            ["--registration-token-delivery", "ssm", "--runner-user", RUNNER_USER, "--registration-token-wait", "-1"],
+            "Invalid value",
+        ),
     ],
 )
 def test_usage_errors(
@@ -190,11 +220,12 @@ def test_usage_errors(
 # --- SSM outcomes ---
 
 
-def test_ssm_already_registered(cli, config_sh, caplog_debug, receiver_class):
+def test_ssm_already_registered(cli, config_sh, caplog_debug, receiver_class, euid, runner_user):
     """The marker: success, with an info message, and config.sh doesn't run."""
+    euid.return_value = 0
     receiver_class.return_value = FakeReceiver(error=IHAlreadyRegistered("/run/gha-registration/registered exists."))
 
-    result = cli(register_options=["--registration-token-delivery", "ssm"])
+    result = cli(register_options=["--registration-token-delivery", "ssm", "--runner-user", RUNNER_USER])
 
     assert result.exit_code == 0, result.output
     config_sh.assert_not_called()
@@ -211,22 +242,24 @@ def test_ssm_already_registered(cli, config_sh, caplog_debug, receiver_class):
         IHTokenDeliveryFailed("The delivered ciphertext doesn't decrypt to a registration token."),
     ],
 )
-def test_ssm_delivery_fails(cli, config_sh, caplog_debug, receiver_class, error):
+def test_ssm_delivery_fails(cli, config_sh, caplog_debug, receiver_class, error, euid, runner_user):
     """A timeout, unsafe storage or a failed delivery: a non-zero exit with the reason, and config.sh doesn't run."""
+    euid.return_value = 0
     receiver_class.return_value = FakeReceiver(error=error)
 
-    result = cli(register_options=["--registration-token-delivery", "ssm"])
+    result = cli(register_options=["--registration-token-delivery", "ssm", "--runner-user", RUNNER_USER])
 
     assert result.exit_code == 1, result.output
     config_sh.assert_not_called()
     assert any(record.levelname == "ERROR" and str(error) in record.getMessage() for record in caplog_debug.records)
 
 
-def test_ssm_config_fails(cli, config_sh, caplog_debug, receiver_class):
+def test_ssm_config_fails(cli, config_sh, caplog_debug, receiver_class, euid, runner_user):
     """config.sh fails: a non-zero exit, and the block ended with the error, so the receiver leaves no marker."""
+    euid.return_value = 0
     config_sh.side_effect = CalledProcessError(1, ["/opt/actions-runner/config.sh"])
 
-    result = cli(register_options=["--registration-token-delivery", "ssm"])
+    result = cli(register_options=["--registration-token-delivery", "ssm", "--runner-user", RUNNER_USER])
 
     assert result.exit_code == 1, result.output
     receiver = receiver_class.return_value
@@ -282,3 +315,32 @@ def test_github_api_fails(cli, config_sh, caplog_debug, github_api):
     assert result.exit_code == 1, result.output
     config_sh.assert_not_called()
     TokenLeakCheck(FAKE_GITHUB_TOKEN).assert_not_in(caplog_debug.records, result.output)
+
+
+def test_secret_runner_user(cli, config_sh, caplog_debug, secret_class, euid, runner_user):
+    """The secret path with --runner-user, as root: config.sh runs as that user."""
+    euid.return_value = 0
+
+    result = cli(["--registration-token-secret", SECRET_NAME], ["--runner-user", runner_user])
+
+    assert result.exit_code == 0, result.output
+    assert config_sh.call_args.kwargs["user"] == RUNNER_UID
+    secret_class.return_value.delete.assert_called_once_with(force=True)
+    TokenLeakCheck(FAKE_REGISTRATION_TOKEN).assert_only_in_environment(config_sh, caplog_debug.records, result.output)
+
+
+def test_config_sh_missing(cli, config_sh, caplog_debug, secret_class):
+    """config.sh can't be started: a non-zero exit with a clean message, and the secret stays."""
+    config_sh.side_effect = FileNotFoundError(2, "No such file or directory", "/opt/actions-runner/config.sh")
+
+    result = cli(["--registration-token-secret", SECRET_NAME])
+
+    assert result.exit_code == 1, result.output
+    assert any(
+        record.levelname == "ERROR"
+        and record.getMessage()
+        == "Can't register the runner: Can't run /opt/actions-runner/config.sh: No such file or directory."
+        for record in caplog_debug.records
+    )
+    secret_class.return_value.delete.assert_not_called()
+    TokenLeakCheck(FAKE_REGISTRATION_TOKEN).assert_not_in(caplog_debug.records, result.output)

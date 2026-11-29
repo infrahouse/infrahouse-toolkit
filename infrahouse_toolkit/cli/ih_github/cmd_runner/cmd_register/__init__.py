@@ -7,8 +7,10 @@
 """
 
 import logging
+import math
 import sys
 from subprocess import CalledProcessError
+from typing import Any, Optional
 
 import click
 from botocore.exceptions import BotoCoreError, ClientError
@@ -34,6 +36,32 @@ DELIVERY_SSM = "ssm"
 DELIVERY_SECRET = "secret"
 #: A registration token the GitHub API issues for the runner group's ``--github-token``.
 DELIVERY_GITHUB = "github"
+
+
+class FiniteSeconds(click.FloatRange):
+    """
+    A number of seconds, zero or more and finite: :class:`click.FloatRange` lets ``nan`` and ``inf`` through.
+    """
+
+    name = "seconds"
+
+    def convert(self, value: Any, param: Optional[click.Parameter], ctx: Optional[click.Context]) -> float:
+        """
+        Convert the value to a float, and fail on ``nan``, ``inf`` and negative numbers.
+
+        :param value: The value.
+        :type value: Any
+        :param param: The parameter.
+        :type param: click.Parameter
+        :param ctx: The context.
+        :type ctx: click.Context
+        :return: The number of seconds.
+        :rtype: float
+        """
+        seconds = super().convert(value, param, ctx)
+        if not math.isfinite(seconds):
+            self.fail(f"{value!r} is not a finite number of seconds.", param, ctx)
+        return seconds
 
 
 @click.command(
@@ -62,10 +90,17 @@ DELIVERY_GITHUB = "github"
 )
 @click.option(
     "--registration-token-wait",
-    type=click.FloatRange(min=0),
+    type=FiniteSeconds(min=0),
     default=None,
     help=f"With --registration-token-delivery {DELIVERY_SSM}: how long to wait for the delivery, in seconds. "
     f"[default: {DEFAULT_WAIT_SECONDS}]",
+)
+@click.option(
+    "--runner-user",
+    default=None,
+    help="The user config.sh runs as, with that user's groups and umask 022, so that the runner's files are that "
+    f"user's. Needs root, unless it's the current user. Required with --registration-token-delivery {DELIVERY_SSM}, "
+    "which runs as root. [default: the current user]",
 )
 @click.argument("URL")
 @click.pass_context
@@ -74,8 +109,8 @@ def cmd_register(ctx, **kwargs):
     Register a self-hosted runner. A given URL can be either org or a repo address.
 
     The registration token reaches config.sh only in the environment variable ACTIONS_RUNNER_INPUT_TOKEN, never in
-    its command line. With --registration-token-delivery ssm, a runner that registered with a delivered token
-    already is a success.
+    its command line. With --registration-token-delivery ssm, the command runs as root and config.sh as
+    --runner-user, and a runner that registered with a delivered token already is a success.
     """
     secret_name = ctx.obj["registration_token_secret"]
     wait_seconds = kwargs["registration_token_wait"]
@@ -89,8 +124,13 @@ def cmd_register(ctx, **kwargs):
         ctx.fail(f"--registration-token-secret contradicts --registration-token-delivery {delivery}.")
     if delivery != DELIVERY_SSM and wait_seconds is not None:
         ctx.fail(f"--registration-token-wait applies only to --registration-token-delivery {DELIVERY_SSM}.")
+    if delivery == DELIVERY_SSM and not kwargs["runner_user"]:
+        # The ssm path runs as root; config.sh as root would leave root-owned runner files.
+        ctx.fail(f"--registration-token-delivery {DELIVERY_SSM} needs --runner-user, the user the runner runs as.")
 
-    registration = RunnerRegistration(kwargs["actions_runner_code_path"], kwargs["url"], kwargs["label"])
+    registration = RunnerRegistration(
+        kwargs["actions_runner_code_path"], kwargs["url"], kwargs["label"], runner_user=kwargs["runner_user"]
+    )
     try:
         if delivery == DELIVERY_SSM:
             registration.register_with_delivery(

@@ -14,10 +14,17 @@ On every path the token reaches ``config.sh`` only in the environment variable `
 the runner reads and removes from its environment. It is never in argv, which every local user can read in
 ``/proc``, never logged and never in an exception message.
 
+``config.sh`` can run as another user than the command (``runner_user``): on the SSM path the command runs as root,
+because only root can read the delivery key, and ``config.sh`` runs as the user the runner service runs as, so that
+the runner's files are that user's. The token is decrypted in the root process and passed to ``config.sh`` the same
+way, in its environment.
+
 While a registration runs, SIGTERM raises :class:`SystemExit`, so that context managers unwind: on the SSM path the
 receiver deletes the key and the ciphertext. Python's default SIGTERM handling ends the process without unwinding.
 """
 
+import os
+import pwd
 import signal
 import subprocess
 from contextlib import contextmanager
@@ -46,6 +53,8 @@ CONFIG_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 GITHUB_REGISTRATION_TOKEN_URL = "https://api.github.com/orgs/{org}/actions/runners/registration-token"
 #: How long a GitHub API call may take, in seconds.
 GITHUB_TIMEOUT = 30
+#: The umask ``config.sh`` runs with as ``runner_user``: the runner's files readable, writable only by their owner.
+RUNNER_UMASK = 0o022
 
 
 class RunnerRegistration:
@@ -58,12 +67,18 @@ class RunnerRegistration:
     :type url: str
     :param labels: The runner's labels.
     :type labels: Sequence[str]
+    :param runner_user: The user ``config.sh`` runs as, with that user's groups and the umask
+        :data:`RUNNER_UMASK`. Running as another user needs root. If None, ``config.sh`` runs as the command does.
+    :type runner_user: str
     """
 
-    def __init__(self, actions_runner_code_path: str, url: str, labels: Sequence[str] = ()):
+    def __init__(
+        self, actions_runner_code_path: str, url: str, labels: Sequence[str] = (), runner_user: Optional[str] = None
+    ):
         self._actions_runner_code_path = actions_runner_code_path
         self._url = url
         self._labels = list(labels)
+        self._runner_user = runner_user
 
     @property
     def config_command(self) -> List[str]:
@@ -96,11 +111,13 @@ class RunnerRegistration:
         :raise IHTokenDeliveryTimeout: when no token is delivered within the receiver's wait.
         :raise IHUnsafeDeliveryStorage: when the delivery directory isn't a ramfs.
         :raise IHTokenDeliveryFailed: when the delivery can't be read or decrypted, or not running as root.
+        :raise IHRunnerRegistrationError: when ``config.sh`` can't run as ``runner_user`` or can't be started.
         :raise subprocess.CalledProcessError: when ``config.sh`` fails.
         """
+        run_options = self._run_options()
         with self._sigterm_raises_system_exit():
             with receiver.registration_token() as token:
-                self._configure(token)
+                self._configure(token, run_options)
 
     def register_with_github(self, org: str, github_token: str) -> None:
         """
@@ -111,11 +128,13 @@ class RunnerRegistration:
         :param github_token: A GitHub token that may create the organization's registration tokens.
         :type github_token: str
         :raise requests.RequestException: when the GitHub API call fails.
-        :raise IHRunnerRegistrationError: when GitHub's response has no token.
+        :raise IHRunnerRegistrationError: when GitHub's response has no token, or ``config.sh`` can't run as
+            ``runner_user`` or can't be started.
         :raise subprocess.CalledProcessError: when ``config.sh`` fails.
         """
+        run_options = self._run_options()
         with self._sigterm_raises_system_exit():
-            self._configure(self._request_github_token(org, github_token))
+            self._configure(self._request_github_token(org, github_token), run_options)
 
     def register_with_secret(self, secret: Secret) -> None:
         """
@@ -128,25 +147,41 @@ class RunnerRegistration:
         :type secret: Secret
         :raise IHSecretNotFound: when the secret doesn't exist.
         :raise botocore.exceptions.ClientError: when the secret can't be read.
-        :raise IHRunnerRegistrationError: when the secret's value isn't a registration token.
+        :raise IHRunnerRegistrationError: when the secret's value isn't a registration token, or ``config.sh`` can't
+            run as ``runner_user`` or can't be started.
         :raise subprocess.CalledProcessError: when ``config.sh`` fails.
         """
+        run_options = self._run_options()
         with self._sigterm_raises_system_exit():
-            self._configure(self._read_secret_token(secret))
+            self._configure(self._read_secret_token(secret), run_options)
         self._delete_secret(secret)
 
-    def _configure(self, token: str) -> None:
+    def _configure(self, token: str, run_options: dict) -> None:
         """
         Run ``config.sh`` with the token in its environment.
 
         :param token: The registration token.
         :type token: str
+        :param run_options: The user, groups and umask to run ``config.sh`` with, from :meth:`_run_options`.
+        :type run_options: dict
+        :raise IHRunnerRegistrationError: when ``config.sh`` can't be started: it's missing, not executable, or the
+            user can't be switched.
         :raise subprocess.CalledProcessError: when ``config.sh`` fails. Its message has the command line, which
             holds no token.
         """
         command = self.config_command
-        LOG.debug("Executing %s, with the registration token in %s.", " ".join(command), TOKEN_VARIABLE)
-        subprocess.run(command, check=True, env=self._environment(token))
+        as_root = self._runs_as_root(run_options)
+        LOG.debug(
+            "Executing %s as %s, with the registration token in %s.",
+            " ".join(command),
+            self._runner_user or "the current user",
+            TOKEN_VARIABLE,
+        )
+        try:
+            subprocess.run(command, check=True, env=self._environment(token, as_root), **run_options)
+        except OSError as err:
+            # Not chained: the message is enough, and no traceback can carry the environment.
+            raise IHRunnerRegistrationError(f"Can't run {command[0]}: {err.strerror or err}.") from None
         LOG.info("Registered the runner with %s.", self._url)
 
     @staticmethod
@@ -168,20 +203,30 @@ class RunnerRegistration:
             )
 
     @staticmethod
-    def _environment(token: str) -> dict:
+    def _effective_uid() -> int:
         """
-        The environment ``config.sh`` runs with: only ``PATH``, :data:`RUN_AS_ROOT_VARIABLE` and the token.
+        :return: The command's effective user id.
+        :rtype: int
+        """
+        return os.geteuid()
+
+    @staticmethod
+    def _environment(token: str, as_root: bool) -> dict:
+        """
+        The environment ``config.sh`` runs with: only ``PATH``, the token and, when it runs as root,
+        :data:`RUN_AS_ROOT_VARIABLE`.
 
         :param token: The registration token.
         :type token: str
+        :param as_root: Whether ``config.sh`` runs as root.
+        :type as_root: bool
         :return: The environment.
         :rtype: dict
         """
-        return {
-            "PATH": CONFIG_PATH,
-            RUN_AS_ROOT_VARIABLE: "microsoft_sux",
-            TOKEN_VARIABLE: token,
-        }
+        environment = {"PATH": CONFIG_PATH, TOKEN_VARIABLE: token}
+        if as_root:
+            environment[RUN_AS_ROOT_VARIABLE] = "microsoft_sux"
+        return environment
 
     @staticmethod
     def _raise_system_exit(signum: int, _frame: Optional[FrameType]) -> None:
@@ -241,6 +286,45 @@ class RunnerRegistration:
         if not isinstance(token, str) or not token:
             raise IHRunnerRegistrationError(f"GitHub's response for {org} has no registration token.")
         return token
+
+    def _run_options(self) -> dict:
+        """
+        The ``subprocess.run()`` options that run ``config.sh`` as ``runner_user``.
+
+        As root: the user, its primary group, its supplementary groups and :data:`RUNNER_UMASK`. Not as root, only
+        the command's own user can run it, without changing groups, which needs root.
+
+        :return: The options; empty when ``runner_user`` is None.
+        :rtype: dict
+        :raise IHRunnerRegistrationError: when the user doesn't exist, or it's another user and the command isn't
+            running as root.
+        """
+        if self._runner_user is None:
+            return {}
+        try:
+            entry = pwd.getpwnam(self._runner_user)
+        except KeyError:
+            raise IHRunnerRegistrationError(f"There is no user {self._runner_user} to run config.sh as.") from None
+
+        if self._effective_uid() == 0:
+            return {
+                "user": entry.pw_uid,
+                "group": entry.pw_gid,
+                "extra_groups": os.getgrouplist(entry.pw_name, entry.pw_gid),
+                "umask": RUNNER_UMASK,
+            }
+        if entry.pw_uid == self._effective_uid():
+            return {"user": entry.pw_uid, "umask": RUNNER_UMASK}
+        raise IHRunnerRegistrationError(f"Running config.sh as {self._runner_user} needs root.")
+
+    def _runs_as_root(self, run_options: dict) -> bool:
+        """
+        :param run_options: The options from :meth:`_run_options`.
+        :type run_options: dict
+        :return: Whether ``config.sh`` runs as root with these options.
+        :rtype: bool
+        """
+        return run_options.get("user", self._effective_uid()) == 0
 
     @classmethod
     @contextmanager
