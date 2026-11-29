@@ -42,6 +42,10 @@ RE_NO_ACTIONS = re.compile(
     re.MULTILINE,
 )
 
+# The heading of the list of actions, as Terraform prints it: a line of its own, unindented. An output's or a resource's
+# value with the same words is indented, or shares its line.
+RE_ACTIONS_HEADING = re.compile(r"^Terraform will perform the following actions:$", re.MULTILINE)
+
 # A count in the Plan line, by its label: "Plan: 1 to import, 2 to add, 3 to change, 4 to destroy."
 RE_PLAN_COUNT = re.compile(r"(\d+) to (import|add|change|destroy|forget)\b")
 
@@ -142,9 +146,11 @@ def parse_plan(output) -> (RunResult, RunResult):
     if output is None:
         return counts, resources
 
-    output = decolor(output)
+    # Every check below is of a line as Terraform prints it, so the line endings are made "\n".
+    output = "\n".join(decolor(output).splitlines())
 
-    if "Terraform will perform the following actions" not in output:
+    heading = RE_ACTIONS_HEADING.search(output)
+    if heading is None:
         # Terraform lists the actions with a Plan line, or says there are none. Its list, when it prints one, comes
         # first: a value in it can read like "No changes."
         if RE_NO_ACTIONS.search(output):
@@ -155,7 +161,7 @@ def parse_plan(output) -> (RunResult, RunResult):
     printed_counts = None
     # The resource whose header was the last line, but for its notes: "(imported from ...)" follows it.
     address = None
-    for line in output.split("Terraform will perform the following actions", 1)[1].splitlines():
+    for line in output[heading.end() :].splitlines():
         if line.startswith("::debug::"):
             continue
 
@@ -166,7 +172,9 @@ def parse_plan(output) -> (RunResult, RunResult):
                 raise IHParseError(
                     f"The Plan line {line.strip()!r} doesn't have the counts to add, to change and to destroy."
                 )
-        elif header:
+            # The list of actions ends with it. Outputs and warnings follow.
+            break
+        if header:
             # A deposed object's address keeps its key, "aws_instance.web (deposed object 1a2b3c4d)", as Terraform
             # prints it, so two deposed objects at one address stay two.
             address = header["address"]

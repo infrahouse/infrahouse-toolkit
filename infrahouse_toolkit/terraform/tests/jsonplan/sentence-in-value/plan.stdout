@@ -13,6 +13,12 @@ Terraform will perform the following actions:
             
             You can apply this plan to save these new output values to the Terraform
             state, without changing any real infrastructure.
+            
+            Terraform will perform the following actions:
+            
+              # terraform_data.fake will be destroyed
+            
+            Plan: 9 to add, 9 to change, 9 to destroy.
         EOT
       + output = (known after apply)
     }

@@ -227,6 +227,8 @@ def test_parse_plan_issue_250():
         ("no-changes", (RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], []))),
         # No Plan line: Terraform says only outputs change, so no resource has an action.
         ("outputs-only", (RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], []))),
+        # Outputs that read like a list of actions, in a plan that only changes outputs.
+        ("heading-in-value", (RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], []))),
         # Planning failed partway: the counts are unknown.
         ("errored", (RunResult(None, None, None), RunResult(None, None, None))),
         # Values that read like "No changes.": the Plan line counts.
@@ -396,3 +398,26 @@ last "terraform apply" which may have affected this plan:
     }
 """
     assert parse_plan(plan) == (RunResult(None, None, None), RunResult(None, None, None))
+
+
+def test_parse_plan_crlf():
+    """Text with Windows line endings reads the same."""
+    fixture = PlanFixture("issue-250")
+    assert parse_plan(fixture.stdout.replace("\n", "\r\n")) == parse_plan(fixture.stdout)
+
+
+def test_parse_plan_stops_at_plan_line():
+    """After the Plan line come outputs and warnings, not resources: a line there that reads like a header isn't one."""
+    plan = """
+Terraform will perform the following actions:
+
+  # terraform_data.new will be created
+  + resource "terraform_data" "new" {
+      + id = (known after apply)
+    }
+
+Plan: 1 to add, 0 to change, 0 to destroy.
+
+  # terraform_data.after will be destroyed
+"""
+    assert parse_plan(plan) == (RunResult(1, 0, 0, 0, 0), RunResult(["terraform_data.new"], [], [], [], []))

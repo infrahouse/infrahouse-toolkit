@@ -95,6 +95,7 @@ RE_PLAN_LINE_COUNT = re.compile(r"(\d+) to ([a-z]+)")
         ),
         ("no-changes", RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], [])),
         ("outputs-only", RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], [])),
+        ("heading-in-value", RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], [])),
         (
             "sentence-in-value",
             RunResult(5, 0, 0, 0, 0),

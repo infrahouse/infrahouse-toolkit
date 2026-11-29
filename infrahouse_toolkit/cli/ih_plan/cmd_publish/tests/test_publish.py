@@ -217,9 +217,13 @@ def test_publish_failed_plan_unreadable(tmp_path):
     assert "|        ❌ |" in publish.comment
 
 
-def test_publish_text_plan_outputs_only(tmp_path):
-    """A real plan that only changes outputs has no Plan line: the text path counts no action, as the JSON does."""
-    publish = Publish(tmp_path, "outputs-only")
+@pytest.mark.parametrize("scenario", ["outputs-only", "heading-in-value"])
+def test_publish_text_plan_outputs_only(tmp_path, scenario):
+    """
+    A real plan that only changes outputs has no Plan line: the text path counts no action, as the JSON does, also
+    when an output's value reads like a list of actions.
+    """
+    publish = Publish(tmp_path, scenario)
     result = publish.run()
     assert result.exit_code == 0, result.output
     assert PipeTable(publish.comment.split("## Affected resources counts\n\n")[1].split("\n## ")[0]).rows == [
