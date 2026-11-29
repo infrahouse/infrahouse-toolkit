@@ -825,6 +825,8 @@ write the output of ``terraform show -json`` to ``$GITHUB_OUTPUT``. Publish runs
 ``GITHUB_OUTPUT`` and GitHub's other file-command variables, so the plan doesn't land there.
 
 If ``terraform show`` fails, or its output isn't a plan that publish can interpret, publish fails and posts nothing.
+So does a successful plan whose text, without ``--tf-plan-file``, has a ``Plan:`` line without its counts to add, to
+change and to destroy.
 If ``--tf-exit-code`` isn't 0, publish doesn't read the plan file, and posts the failure.
 
 .. image:: docs/_static/ih-plan-full-comment.png
