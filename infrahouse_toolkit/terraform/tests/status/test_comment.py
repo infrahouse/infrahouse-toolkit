@@ -4,8 +4,12 @@ from os import path as osp
 
 import pytest
 
+from infrahouse_toolkit.terraform import parse_plan
 from infrahouse_toolkit.terraform.backends import TFS3Backend
+from infrahouse_toolkit.terraform.jsonplan import TFJSONPlan
 from infrahouse_toolkit.terraform.status import RunOutput, RunResult, TFStatus
+from infrahouse_toolkit.terraform.tests.jsonplan import PlanFixture
+from infrahouse_toolkit.terraform.tests.markdown import PipeTable
 
 
 @pytest.mark.parametrize(
@@ -631,3 +635,81 @@ Plan: 0 to add, 1 to change, 0 to destroy.
     )
     assert isinstance(status.comment, str)
     assert "(sensitive value)" in status.comment
+
+
+BACKEND = TFS3Backend("foo_backet", "path/to/tf.state")
+
+
+class PlanReader:
+    """The two ways ih-plan publish reads a plan: from terraform show -json, and from the text of terraform plan."""
+
+    def __init__(self, way: str):
+        self._way = way
+
+    def status(self, scenario: str) -> TFStatus:
+        """The status of a scenario's plan, read this way."""
+        fixture = PlanFixture(scenario)
+        if self._way == "json":
+            plan = TFJSONPlan(fixture.document)
+            counts, resources = plan.counts, plan.resources
+        else:
+            counts, resources = parse_plan(fixture.stdout)
+        return TFStatus(BACKEND, True, counts, RunOutput(fixture.stdout, None), affected_resources=resources)
+
+
+@pytest.mark.parametrize("way", ["json", "text"])
+def test_comment_issue_250(way):
+    """
+    The plan of infrahouse/infrahouse-toolkit#250 renders with every count under its own label, the import too, on
+    both paths.
+    """
+    status = PlanReader(way).status("issue-250")
+    comment = status.comment
+    assert (
+        "## Affected resources counts\n\n"
+        "|   Success |   🔵 Import |   🟢 Add |   🟡 Change |   🔴 Destroy |\n"
+        "|----------:|------------:|---------:|------------:|-------------:|\n"
+        "|        ✅ |           1 |        2 |           3 |            4 |\n"
+    ) in comment
+    assert [(row["Action"], row["Resources"]) for row in PipeTable(status.summary_resources).rows] == [
+        ("🟢", '`terraform_data.added["first"]`'),
+        ("🟢", '`terraform_data.added["second"]`'),
+        ("🟡", "`terraform_data.changed[0]`"),
+        ("🟡", "`terraform_data.changed[1]`"),
+        ("🟡", "`terraform_data.changed[2]`"),
+        ("🔴", "`terraform_data.destroyed[0]`"),
+        ("🔴", "`terraform_data.destroyed[1]`"),
+        ("🔴", "`terraform_data.destroyed[2]`"),
+        ("🔴", "`terraform_data.destroyed[3]`"),
+        ("🔵", "`terraform_data.imported`"),
+    ]
+    assert json.loads(b64decode(status.metadata)) == {
+        BACKEND.id: {"success": True, "add": 2, "change": 3, "destroy": 4, "import": 1, "forget": 0}
+    }
+
+
+@pytest.mark.parametrize("scenario", ["issue-250", "replace", "moved-forget-read", "tainted-deposed", "no-changes"])
+def test_comment_same_on_both_paths(scenario):
+    """For real plans, the comment is the same whichever way the plan is read."""
+    assert PlanReader("json").status(scenario).comment == PlanReader("text").status(scenario).comment
+
+
+def test_comment_replace():
+    """A replaced resource and an imported and updated one are one row each, with both of their markers."""
+    rows = PipeTable(PlanReader("json").status("replace").summary_resources).rows
+    assert {row["Resources"]: row["Action"] for row in rows} == {
+        "`random_password.secret`": "🟢🔴",
+        "`terraform_data.replaced`": "🟢🔴",
+        "`terraform_data.replaced_by_request`": "🟢🔴",
+        "`terraform_data.replaced_by_trigger`": "🟢🔴",
+        "`terraform_data.replaced_create_before_destroy`": "🟢🔴",
+        "`terraform_data.imported_and_updated`": "🔵🟡",
+        "`terraform_data.trigger`": "🟡",
+    }
+
+
+def test_comment_no_sensitive_values():
+    """No sensitive value of the JSON plan reaches the comment."""
+    comment = PlanReader("json").status("replace").comment
+    for value in PlanFixture("replace").sensitive_values:
+        assert value not in comment
