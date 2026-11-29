@@ -4,6 +4,9 @@
     "config:recommended"
   ],
   "dependencyDashboardApproval": true,
+  "vulnerabilityAlerts": {
+    "dependencyDashboardApproval": true
+  },
   "prConcurrentLimit": 1,
   "rebaseWhen": "conflicted",
   "packageRules": [
