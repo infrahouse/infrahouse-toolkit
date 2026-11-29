@@ -215,3 +215,31 @@ def test_publish_failed_plan_unreadable(tmp_path):
     result = publish.run("--tf-exit-code", "1")
     assert result.exit_code == 0, result.output
     assert "|        ❌ |" in publish.comment
+
+
+def test_publish_text_plan_outputs_only(tmp_path):
+    """A real plan that only changes outputs has no Plan line: the text path counts no action, as the JSON does."""
+    publish = Publish(tmp_path, "outputs-only")
+    result = publish.run()
+    assert result.exit_code == 0, result.output
+    assert PipeTable(publish.comment.split("## Affected resources counts\n\n")[1].split("\n## ")[0]).rows == [
+        {"Success": "✅", "Add": "0", "Change": "0", "Destroy": "0"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    ["", "Terraform will perform the following actions:\n\n  # terraform_data.new will be created\n"],
+    ids=["empty", "truncated"],
+)
+def test_publish_text_plan_no_plan_line(tmp_path, stdout):
+    """
+    The text of a successful plan without a Plan line, which doesn't say there are no changes, stops publish before
+    it posts unknown counts.
+    """
+    publish = Publish(tmp_path, "issue-250", stdout=stdout)
+    result = publish.run()
+    assert result.exit_code == 1
+    assert "Error: Can't read the counts from the text of terraform plan: it has no Plan line" in result.output
+    publish.pull_request.publish_comment.assert_not_called()
+    publish.pull_request.edit_comment.assert_not_called()

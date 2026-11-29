@@ -225,8 +225,9 @@ def test_parse_plan_issue_250():
             ),
         ),
         ("no-changes", (RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], []))),
-        # No Plan line and no "No changes.": the counts are unknown, as before.
-        ("outputs-only", (RunResult(None, None, None), RunResult(None, None, None))),
+        # No Plan line: Terraform says only outputs change, so no resource has an action.
+        ("outputs-only", (RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], []))),
+        # Planning failed partway: the counts are unknown.
         ("errored", (RunResult(None, None, None), RunResult(None, None, None))),
     ],
 )
@@ -317,3 +318,37 @@ Plan: 0 to add, 0 to change, 2 to destroy.
             [],
         ),
     )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # terraform plan -refresh-only
+        "No changes. Your infrastructure still matches the configuration.",
+        # terraform plan -destroy
+        "No changes. No objects need to be destroyed.",
+    ],
+)
+def test_parse_plan_no_changes(message):
+    """Every way Terraform says a plan has no changes counts no action."""
+    assert parse_plan(f"\n{message}\n\nTerraform has checked ...\n") == (
+        RunResult(0, 0, 0, 0, 0),
+        RunResult([], [], [], [], []),
+    )
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "",
+        "Error: Failed to load plugin schemas\n",
+        # Truncated after the first header.
+        "Terraform will perform the following actions:\n\n  # terraform_data.new will be created\n",
+        # Planning stopped with deferred changes only: they aren't counted, so 0 would be wrong.
+        "No current changes. This plan requires another plan to be applied first.\n",
+    ],
+    ids=["empty", "no plan", "truncated", "deferred"],
+)
+def test_parse_plan_counts_unknown(output):
+    """Text without a Plan line, which doesn't say there are no changes, has unknown counts."""
+    assert parse_plan(output) == (RunResult(None, None, None), RunResult(None, None, None))

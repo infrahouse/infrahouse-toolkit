@@ -19,6 +19,20 @@ from infrahouse_toolkit.terraform.status import RunOutput, RunResult, TFStatus, 
 DEFAULT_PROGRESS_INTERVAL = 10
 LOG = getLogger()
 
+# How Terraform says a plan has no changes, and prints no Plan line (internal/command/jsonformat/plan.go).
+NO_CHANGES = (
+    "No changes. Infrastructure is up-to-date.",  # Terraform before 0.15
+    "No changes. Your infrastructure matches the configuration.",
+    "No changes. Your infrastructure still matches the configuration.",  # terraform plan -refresh-only
+    "No changes. No objects need to be destroyed.",  # terraform plan -destroy
+)
+# What Terraform says instead of a Plan line when only outputs change: no resource has an action. Terraform wraps it
+# to the terminal's width.
+OUTPUTS_ONLY = (
+    "You can apply this plan to save these new output values to the Terraform state, without changing any real"
+    " infrastructure."
+)
+
 # A count in the Plan line, by its label: "Plan: 1 to import, 2 to add, 3 to change, 4 to destroy."
 RE_PLAN_COUNT = re.compile(r"(\d+) to (import|add|change|destroy|forget)\b")
 
@@ -109,6 +123,9 @@ def parse_plan(output) -> (RunResult, RunResult):
         A replaced resource is in both add and destroy, as Terraform counts it.
     :rtype: RunResult, RunResult
     :raise IHParseError: If the output has a Plan line without its add, change and destroy counts.
+
+    The counts and the lists are None, unknown, when the output has no Plan line and doesn't say there are no changes:
+    when planning failed, for one.
     """
     counts = RunResult(None, None, None)
     resources = RunResult(None, None, None)
@@ -118,16 +135,13 @@ def parse_plan(output) -> (RunResult, RunResult):
 
     output = decolor(output)
 
-    if any(
-        pattern in output
-        for pattern in [
-            "No changes. Infrastructure is up-to-date.",
-            "No changes. Your infrastructure matches the configuration.",
-        ]
+    has_actions = "Terraform will perform the following actions" in output
+    if any(pattern in output for pattern in NO_CHANGES) or (
+        not has_actions and OUTPUTS_ONLY in " ".join(output.split())
     ):
         return RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], [])
 
-    if "Terraform will perform the following actions" not in output:
+    if not has_actions:
         return counts, resources
 
     affected = {action: [] for action in RunResult._fields}
@@ -156,16 +170,19 @@ def parse_plan(output) -> (RunResult, RunResult):
         elif not RE_RESOURCE_NOTE.match(line):
             address = None
 
-    if printed_counts is not None:
-        counts = RunResult(
-            printed_counts["add"],
-            printed_counts["change"],
-            printed_counts["destroy"],
-            # Terraform prints "N to import" only when N isn't 0.
-            printed_counts.get("import", 0),
-            # Terraform never prints forgets, OpenTofu prints "N to forget" when N isn't 0.
-            printed_counts.get("forget", len(affected["forget"])),
-        )
+    if printed_counts is None:
+        # The output stops before the Plan line: what it lists may not be all.
+        return counts, resources
+
+    counts = RunResult(
+        printed_counts["add"],
+        printed_counts["change"],
+        printed_counts["destroy"],
+        # Terraform prints "N to import" only when N isn't 0.
+        printed_counts.get("import", 0),
+        # Terraform never prints forgets, OpenTofu prints "N to forget" when N isn't 0.
+        printed_counts.get("forget", len(affected["forget"])),
+    )
     return counts, RunResult(**affected)
 
 

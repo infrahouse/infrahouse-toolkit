@@ -33,7 +33,8 @@ class PlanSummary:
         read, and counts the text doesn't have are unknown: the comment reports the failure.
     :param plan_file: The plan file that terraform plan -out wrote, if --tf-plan-file gave one.
     :raise IHPlanError: If the plan file can't be read or interpreted.
-    :raise IHParseError: If terraform plan succeeded and its Plan line can't be read.
+    :raise IHParseError: If terraform plan succeeded and its counts can't be read from the text: its Plan line can't be
+        read, or it has none and doesn't say there are no changes.
     """
 
     def __init__(self, stdout: str, success: bool, plan_file: Optional[str] = None):
@@ -57,6 +58,12 @@ class PlanSummary:
                 raise IHParseError(f"Can't read the counts from the text of terraform plan: {err}") from err
             LOG.warning("%s The comment shows the counts as unknown.", err)
             self._counts, self._resources = RunResult(None, None, None), RunResult(None, None, None)
+
+        if success and self._counts.add is None:
+            raise IHParseError(
+                "Can't read the counts from the text of terraform plan: it has no Plan line, and doesn't say there are"
+                " no changes."
+            )
 
     @property
     def counts(self) -> RunResult:
