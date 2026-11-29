@@ -44,7 +44,8 @@ def cmd_runner(ctx, *args, **kwargs):
 
     """
     LOG.debug("args = %s", args)
-    LOG.debug("kwargs = %s", kwargs)
+    # The GitHub token is a credential: log only whether it is set.
+    LOG.debug("kwargs = %s", {**kwargs, "github_token": "<set>" if kwargs["github_token"] else None})
     if kwargs["github_token_secret"]:
         github_token = get_secret(boto3.client("secretsmanager"), kwargs["github_token_secret"])
     else:

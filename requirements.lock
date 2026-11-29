@@ -6,6 +6,10 @@ acme==5.10.0 \
     # via
     #   certbot
     #   certbot-dns-route53
+asn1crypto==1.5.1 \
+    --hash=sha256:13ae38502be632115abf8a24cbe5f4da52e3b5231990aff31123c805306ccb9c \
+    --hash=sha256:db4e40728b728508912cbb3d44f19ce188f218e9eba635821bb4b68564f8fd67
+    # via infrahouse-core
 boto3==1.44.10 \
     --hash=sha256:2ec7370e9f387bf5ba3ae93024d18b3a9fd07eb697062d81165e3672f16a9335 \
     --hash=sha256:4d5761c368ea199c2488401b86cfd966c132cbdb3c43b0390b25db69041f7989
@@ -465,9 +469,9 @@ idna==3.20 \
     # via
     #   -r requirements.txt
     #   requests
-infrahouse-core==1.4.0 \
-    --hash=sha256:9256b92ef7ce5571f4966d20e6f1ce470e237e7d2cc0b5d96684e5bab854f417 \
-    --hash=sha256:bbcce01e9730d82bca24dc571b029fe1b8433bde86e62ff382eead3493daece3
+infrahouse-core==1.5.0 \
+    --hash=sha256:97516a27de259ad6070139345571bb39c05d993fc7e57c082cdddb4bc2b753fe \
+    --hash=sha256:ee1eb19b42ab5394ab58e70e716f92b428d1f4ac41b57a4b652d377a0cd4b65f
     # via -r requirements.txt
 jmespath==1.1.0 \
     --hash=sha256:472c87d80f36026ae83c6ddd0f1d05d4e510134ed462851fd5f754c8c3cbb88d \

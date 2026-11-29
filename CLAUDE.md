@@ -99,6 +99,10 @@ Entry points are registered in `setup.py` `console_scripts`.
 - `infrahouse_toolkit/cli/utils.py` — Subprocess execution, S3 mounting, retry logic, dependency checking
 - `infrahouse_toolkit/cli/exceptions.py` — Custom `IHCLIError` exception hierarchy
 - `infrahouse_toolkit/aws/` — AWS utility classes and their tests
+- `infrahouse_toolkit/github_runner/` — `RunnerRegistration`, behind `ih-github runner register`: runs the actions
+  runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
+  from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to
+  `config.sh` only in `ACTIONS_RUNNER_INPUT_TOKEN`, never in argv or logs; SIGTERM unwinds the registration
 
 ### Key Dependencies
 
