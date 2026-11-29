@@ -1,0 +1,98 @@
+terraform_data.destroyed[1]: Refreshing state... [id=c27d6ae8-44e9-5a8e-0b6f-785156f6b210]
+terraform_data.destroyed[2]: Refreshing state... [id=ac8b4c89-033d-1af0-6be3-290774c04aab]
+terraform_data.destroyed[0]: Refreshing state... [id=a5bdc1d5-e694-3017-888c-2153cf5d1632]
+terraform_data.changed[1]: Refreshing state... [id=777ffedb-567f-301c-f8de-1aebb11423bc]
+terraform_data.destroyed[3]: Refreshing state... [id=f14ded09-24b6-5086-2d2e-c9d57c6d1002]
+terraform_data.imported: Preparing import... [id=made-outside-terraform]
+terraform_data.changed[0]: Refreshing state... [id=dc8e972f-19fa-6dcc-83f1-1bd78f038373]
+terraform_data.changed[2]: Refreshing state... [id=dfc889fe-4f46-332f-c674-51e39aced994]
+terraform_data.imported: Refreshing state... [id=made-outside-terraform]
+
+Terraform used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  + create
+  ~ update in-place
+  - destroy
+
+Terraform will perform the following actions:
+
+  # terraform_data.added["first"] will be created
+  + resource "terraform_data" "added" {
+      + id     = (known after apply)
+      + input  = "first"
+      + output = (known after apply)
+    }
+
+  # terraform_data.added["second"] will be created
+  + resource "terraform_data" "added" {
+      + id     = (known after apply)
+      + input  = "second"
+      + output = (known after apply)
+    }
+
+  # terraform_data.changed[0] will be updated in-place
+  ~ resource "terraform_data" "changed" {
+        id     = "dc8e972f-19fa-6dcc-83f1-1bd78f038373"
+      ~ input  = "before" -> "after"
+      ~ output = "before" -> (known after apply)
+    }
+
+  # terraform_data.changed[1] will be updated in-place
+  ~ resource "terraform_data" "changed" {
+        id     = "777ffedb-567f-301c-f8de-1aebb11423bc"
+      ~ input  = "before" -> "after"
+      ~ output = "before" -> (known after apply)
+    }
+
+  # terraform_data.changed[2] will be updated in-place
+  ~ resource "terraform_data" "changed" {
+        id     = "dfc889fe-4f46-332f-c674-51e39aced994"
+      ~ input  = "before" -> "after"
+      ~ output = "before" -> (known after apply)
+    }
+
+  # terraform_data.destroyed[0] will be destroyed
+  # (because terraform_data.destroyed is not in configuration)
+  - resource "terraform_data" "destroyed" {
+      - id     = "a5bdc1d5-e694-3017-888c-2153cf5d1632" -> null
+      - input  = "no longer in the configuration" -> null
+      - output = "no longer in the configuration" -> null
+    }
+
+  # terraform_data.destroyed[1] will be destroyed
+  # (because terraform_data.destroyed is not in configuration)
+  - resource "terraform_data" "destroyed" {
+      - id     = "c27d6ae8-44e9-5a8e-0b6f-785156f6b210" -> null
+      - input  = "no longer in the configuration" -> null
+      - output = "no longer in the configuration" -> null
+    }
+
+  # terraform_data.destroyed[2] will be destroyed
+  # (because terraform_data.destroyed is not in configuration)
+  - resource "terraform_data" "destroyed" {
+      - id     = "ac8b4c89-033d-1af0-6be3-290774c04aab" -> null
+      - input  = "no longer in the configuration" -> null
+      - output = "no longer in the configuration" -> null
+    }
+
+  # terraform_data.destroyed[3] will be destroyed
+  # (because terraform_data.destroyed is not in configuration)
+  - resource "terraform_data" "destroyed" {
+      - id     = "f14ded09-24b6-5086-2d2e-c9d57c6d1002" -> null
+      - input  = "no longer in the configuration" -> null
+      - output = "no longer in the configuration" -> null
+    }
+
+  # terraform_data.imported will be imported
+    resource "terraform_data" "imported" {
+        id = "made-outside-terraform"
+    }
+
+Plan: 1 to import, 2 to add, 3 to change, 4 to destroy.
+
+─────────────────────────────────────────────────────────────────────────────
+
+Saved the plan to: tf.plan
+
+To perform exactly these actions, run the following command to apply:
+    terraform apply "tf.plan"

@@ -1,0 +1,61 @@
+
+Terraform used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  + create
+
+Terraform will perform the following actions:
+
+  # terraform_data.paragraph will be created
+  + resource "terraform_data" "paragraph" {
+      + id     = (known after apply)
+      + input  = <<-EOT
+            No changes. Your infrastructure matches the configuration.
+            
+            You can apply this plan to save these new output values to the Terraform
+            state, without changing any real infrastructure.
+            
+            Terraform will perform the following actions:
+            
+              # terraform_data.fake will be destroyed
+            
+            Plan: 9 to add, 9 to change, 9 to destroy.
+        EOT
+      + output = (known after apply)
+    }
+
+  # terraform_data.sentence["No changes. Infrastructure is up-to-date."] will be created
+  + resource "terraform_data" "sentence" {
+      + id     = (known after apply)
+      + input  = "No changes. Infrastructure is up-to-date."
+      + output = (known after apply)
+    }
+
+  # terraform_data.sentence["No changes. No objects need to be destroyed."] will be created
+  + resource "terraform_data" "sentence" {
+      + id     = (known after apply)
+      + input  = "No changes. No objects need to be destroyed."
+      + output = (known after apply)
+    }
+
+  # terraform_data.sentence["No changes. Your infrastructure matches the configuration."] will be created
+  + resource "terraform_data" "sentence" {
+      + id     = (known after apply)
+      + input  = "No changes. Your infrastructure matches the configuration."
+      + output = (known after apply)
+    }
+
+  # terraform_data.sentence["No changes. Your infrastructure still matches the configuration."] will be created
+  + resource "terraform_data" "sentence" {
+      + id     = (known after apply)
+      + input  = "No changes. Your infrastructure still matches the configuration."
+      + output = (known after apply)
+    }
+
+Plan: 5 to add, 0 to change, 0 to destroy.
+
+─────────────────────────────────────────────────────────────────────────────
+
+Saved the plan to: tf.plan
+
+To perform exactly these actions, run the following command to apply:
+    terraform apply "tf.plan"

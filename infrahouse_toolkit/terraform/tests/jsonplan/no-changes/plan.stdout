@@ -1,0 +1,7 @@
+terraform_data.unchanged["first"]: Refreshing state... [id=8b114eaf-6160-44cc-c4b1-2eb6d03c98bc]
+terraform_data.unchanged["second"]: Refreshing state... [id=0c48b107-5f3f-f798-ed08-a6568670a2a8]
+
+No changes. Your infrastructure matches the configuration.
+
+Terraform has compared your real infrastructure against your configuration
+and found no differences, so no changes are needed.

@@ -786,8 +786,48 @@ The full comment includes several sections:
 
     * Title specifies in what Terraform state the changes will be made.
     * "Affected resources counts" is a summary table with counts of how many resources will be added, modified, or destroyed.
+      The counts are the ones in the ``Plan:`` line of ``terraform plan``: a replacement is one to add and one to
+      destroy.
+      When the plan imports resources, the table has an "Import" column, first, as in the ``Plan:`` line.
+      When it forgets resources (a ``removed`` block or ``lifecycle { destroy = false }``), the table has a "Forget"
+      column, last; Terraform doesn't count forgets in the ``Plan:`` line.
     * "Affected resources by action" is a table that lists resources that are going to be added, modified, or destroyed.
+      A resource with more than one action is one row with a marker for each: 🟢🔴 is replaced, 🔵🟡 is imported and
+      updated.
     * Finally, a collapsible "STDOUT" block. It includes the output of ``terraform plan``, however it skips progress messages for brevity and convenience.
+
+With ``--tf-plan-file``, publish reads the counts and the affected resources from the plan file: it runs
+``terraform show -json`` on the file, in the current directory, which must be the initialized directory the plan was
+made in. The JSON plan lists every resource's actions, so nothing is guessed from text. The JSON plan also has every
+value of the plan in plaintext, sensitive ones too. Publish reads only the resources' addresses and actions from it,
+keeps it in memory, and writes it nowhere.
+
+Without ``--tf-plan-file``, publish reads them from the text of ``terraform plan`` in ``TF_PLAN_STDOUT``, as earlier
+versions did. Terraform doesn't promise to keep that text the same, so use ``--tf-plan-file``.
+
+A pull request workflow that runs ``terraform plan -out=tf.plan`` (here, ``make plan``) publishes the plan with:
+
+.. code-block:: yaml
+
+    - name: "Terraform Plan"
+      working-directory: "environments/${{ matrix.env }}"
+      run: |
+        make plan
+        ih-plan publish \
+          --tf-plan-file tf.plan \
+          ${{ github.repository }} \
+          ${{ github.event.pull_request.number }} \
+          plan.stdout plan.stderr
+
+``terraform`` must be on the ``PATH`` of the step, the same version that made the plan. ``hashicorp/setup-terraform``
+puts it there. Its wrapper around ``terraform``, on unless the workflow sets ``terraform_wrapper: false``, would
+write the output of ``terraform show -json`` to ``$GITHUB_OUTPUT``. Publish runs ``terraform show`` without
+``GITHUB_OUTPUT`` and GitHub's other file-command variables, so the plan doesn't land there.
+
+If ``terraform show`` fails, or its output isn't a plan that publish can interpret, publish fails and posts nothing.
+So does a successful plan whose text, without ``--tf-plan-file``, has no ``Plan:`` line with its counts to add, to
+change and to destroy, and doesn't say there are no changes.
+If ``--tf-exit-code`` isn't 0, publish doesn't read the plan file, and posts the failure.
 
 .. image:: docs/_static/ih-plan-full-comment.png
     :align: center

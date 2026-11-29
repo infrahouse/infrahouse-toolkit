@@ -1,0 +1,16 @@
+data.local_file.missing: Reading...
+
+Terraform used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  + create
+
+Terraform planned the following actions, but then encountered a problem:
+
+  # terraform_data.planned will be created
+  + resource "terraform_data" "planned" {
+      + id     = (known after apply)
+      + input  = "planned before the error"
+      + output = (known after apply)
+    }
+
+Plan: 1 to add, 0 to change, 0 to destroy.

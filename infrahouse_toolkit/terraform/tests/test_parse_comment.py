@@ -1,3 +1,5 @@
+from os import path as osp
+
 import pytest
 
 from infrahouse_toolkit.terraform import RunResult, TFStatus, parse_comment
@@ -86,3 +88,30 @@ def test_parse_comment(comment_text, status):
     print(f"\n{parsed_status = }")
     print(f"       {status = }")
     assert parsed_status == status
+
+
+def test_parse_comment_old_metadata():
+    """
+    A comment that ih-plan 2.70.0 posted parses: its metadata has no import or forget key, so neither count is known.
+    comments/comment-2.70.0.md is the comment 2.70.0 renders for plans/plan-2-1-2.stdout.
+    """
+    with open(osp.join(osp.dirname(osp.realpath(__file__)), "comments/comment-2.70.0.md"), encoding="utf-8") as comment:
+        status = parse_comment(comment.read())
+    assert status.backend == TFS3Backend("foo_backet", "path/to/tf.state")
+    assert status.success is True
+    assert (status.add, status.change, status.destroy) == (2, 1, 2)
+    assert status.import_ is None
+    assert status.forget is None
+
+
+def test_parse_comment_import_forget():
+    """The import and forget counts survive the comment's metadata."""
+    status = TFStatus(
+        TFS3Backend("foo_backet", "path/to/tf.state"),
+        success=True,
+        run_result=RunResult(2, 3, 4, 1, 5),
+        run_output=RunOutput("no stdout", None),
+    )
+    parsed_status = parse_comment(status.comment)
+    assert parsed_status == status
+    assert (parsed_status.import_, parsed_status.forget) == (1, 5)

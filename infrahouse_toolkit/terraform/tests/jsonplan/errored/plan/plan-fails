@@ -1,0 +1,1 @@
+terraform plan is expected to fail for this scenario. regenerate.sh stops if it succeeds.
