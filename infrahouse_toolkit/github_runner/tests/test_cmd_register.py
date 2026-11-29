@@ -4,6 +4,7 @@ Tests for ``ih-github runner register``: how the delivery is chosen, and what ea
 ``RegistrationTokenReceiver``, ``Secret``, ``requests.post`` and ``subprocess.run`` are mocked.
 """
 
+from importlib import import_module
 from subprocess import CalledProcessError
 from unittest import mock
 
@@ -27,7 +28,9 @@ from infrahouse_toolkit.github_runner.tests.conftest import (
     TokenLeakCheck,
 )
 
-CMD = "infrahouse_toolkit.cli.ih_github.cmd_runner.cmd_register"
+# The command's module. mock.patch() can't find it by name on Python 3.10: ih_github's attribute cmd_runner is the
+# click group, not the cmd_runner package.
+CMD = import_module("infrahouse_toolkit.cli.ih_github.cmd_runner.cmd_register")
 URL = "https://github.com/infrahouse"
 SECRET_NAME = "GH-reg-token-fake-i-0123456789abcdef0"
 
@@ -66,14 +69,14 @@ def _cli(monkeypatch):
 @pytest.fixture(name="receiver_class")
 def _receiver_class():
     """``RegistrationTokenReceiver`` in the command, mocked: it makes a :class:`FakeReceiver`."""
-    with mock.patch(f"{CMD}.RegistrationTokenReceiver", return_value=FakeReceiver()) as receiver_class:
+    with mock.patch.object(CMD, "RegistrationTokenReceiver", return_value=FakeReceiver()) as receiver_class:
         yield receiver_class
 
 
 @pytest.fixture(name="secret_class")
 def _secret_class():
     """``Secret`` in the command, mocked: its secret holds the fake token."""
-    with mock.patch(f"{CMD}.Secret") as secret_class:
+    with mock.patch.object(CMD, "Secret") as secret_class:
         secret_class.return_value.name = SECRET_NAME
         secret_class.return_value.value = FAKE_REGISTRATION_TOKEN
         yield secret_class
