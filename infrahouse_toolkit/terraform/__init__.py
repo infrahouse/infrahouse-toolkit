@@ -49,6 +49,9 @@ def parse_comment(comment_text: str) -> TFStatus:
                         metadata[backend_url]["add"],
                         metadata[backend_url]["change"],
                         metadata[backend_url]["destroy"],
+                        # A comment that ih-plan 2.70.0 or earlier posted has neither: they're unknown.
+                        metadata[backend_url].get("import"),
+                        metadata[backend_url].get("forget"),
                     ),
                     run_output=RunOutput(None, None),
                 )

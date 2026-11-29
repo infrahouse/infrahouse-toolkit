@@ -1,0 +1,167 @@
+
+# State **`s3://foo_backet/path/to/tf.state`**
+## Affected resources counts
+
+|   Success |   🟢 Add |   🟡 Change |   🔴 Destroy |
+|----------:|---------:|------------:|-------------:|
+|        ✅ |        2 |           1 |            2 |
+## Affected resources by action
+
+|  Action  | Resources                                                                |
+|:--------:|:-------------------------------------------------------------------------|
+|    🟢    | `module.repos["test"].github_repository.repo`                            |
+|    🟢    | `module.repos["test"].github_team_repository.dev`                        |
+|    🟡    | `module.repos["infrahouse-toolkit"].github_repository.repo`              |
+|    🔴    | `module.repos["cookiecutter-github-control"].github_repository.repo`     |
+|    🔴    | `module.repos["cookiecutter-github-control"].github_team_repository.dev` |
+<details>
+<summary>STDOUT</summary>
+
+```
+Terraform used the selected providers to generate the following execution
+plan. Resource actions are indicated with the following symbols:
+  + create
+  ~ update in-place
+  - destroy
+
+Terraform will perform the following actions:
+
+  # module.repos["cookiecutter-github-control"].github_repository.repo will be destroyed
+  # (because module.repos["cookiecutter-github-control"] is not in configuration)
+  - resource "github_repository" "repo" {
+      - allow_auto_merge            = false -> null
+      - allow_merge_commit          = true -> null
+      - allow_rebase_merge          = true -> null
+      - allow_squash_merge          = true -> null
+      - allow_update_branch         = false -> null
+      - archived                    = false -> null
+      - default_branch              = "main" -> null
+      - delete_branch_on_merge      = false -> null
+      - description                 = "Template for a GitHub Control repository" -> null
+      - etag                        = "W/\"8b4a792bc1474d381caaa63b76668993b4adc42ae76ed53d6886d8562ebb0c67\"" -> null
+      - full_name                   = "infrahouse/cookiecutter-github-control" -> null
+      - git_clone_url               = "git://github.com/infrahouse/cookiecutter-github-control.git" -> null
+      - has_discussions             = false -> null
+      - has_downloads               = false -> null
+      - has_issues                  = true -> null
+      - has_projects                = false -> null
+      - has_wiki                    = false -> null
+      - html_url                    = "https://github.com/infrahouse/cookiecutter-github-control" -> null
+      - http_clone_url              = "https://github.com/infrahouse/cookiecutter-github-control.git" -> null
+      - id                          = "cookiecutter-github-control" -> null
+      - is_template                 = false -> null
+      - merge_commit_message        = "PR_TITLE" -> null
+      - merge_commit_title          = "MERGE_MESSAGE" -> null
+      - name                        = "cookiecutter-github-control" -> null
+      - node_id                     = "R_kgDOI528zg" -> null
+      - private                     = false -> null
+      - repo_id                     = 597540046 -> null
+      - squash_merge_commit_message = "COMMIT_MESSAGES" -> null
+      - squash_merge_commit_title   = "COMMIT_OR_PR_TITLE" -> null
+      - ssh_clone_url               = "git@github.com:infrahouse/cookiecutter-github-control.git" -> null
+      - svn_url                     = "https://github.com/infrahouse/cookiecutter-github-control" -> null
+      - topics                      = [] -> null
+      - visibility                  = "public" -> null
+      - vulnerability_alerts        = false -> null
+
+      - security_and_analysis {
+
+          - secret_scanning {
+              - status = "disabled" -> null
+            }
+
+          - secret_scanning_push_protection {
+              - status = "disabled" -> null
+            }
+        }
+    }
+
+  # module.repos["cookiecutter-github-control"].github_team_repository.dev will be destroyed
+  # (because module.repos["cookiecutter-github-control"] is not in configuration)
+  - resource "github_team_repository" "dev" {
+      - etag       = "W/\"8043f81b19693f6c1a72d21bb8dc03859c98bf78bfbe79782bfe13fa813992ca\"" -> null
+      - id         = "7332815:cookiecutter-github-control" -> null
+      - permission = "push" -> null
+      - repository = "cookiecutter-github-control" -> null
+      - team_id    = "7332815" -> null
+    }
+
+  # module.repos["infrahouse-toolkit"].github_repository.repo will be updated in-place
+  ~ resource "github_repository" "repo" {
+      ~ description                 = "InfraHouse Toolkit" -> "InfraHouse Toolkit1"
+        id                          = "infrahouse-toolkit"
+        name                        = "infrahouse-toolkit"
+        # (31 unchanged attributes hidden)
+
+        # (1 unchanged block hidden)
+    }
+
+  # module.repos["test"].github_repository.repo will be created
+  + resource "github_repository" "repo" {
+      + allow_auto_merge            = false
+      + allow_merge_commit          = true
+      + allow_rebase_merge          = true
+      + allow_squash_merge          = true
+      + archived                    = false
+      + default_branch              = (known after apply)
+      + delete_branch_on_merge      = false
+      + description                 = "Template for a GitHub Control repository"
+      + etag                        = (known after apply)
+      + full_name                   = (known after apply)
+      + git_clone_url               = (known after apply)
+      + has_issues                  = true
+      + html_url                    = (known after apply)
+      + http_clone_url              = (known after apply)
+      + id                          = (known after apply)
+      + merge_commit_message        = "PR_TITLE"
+      + merge_commit_title          = "MERGE_MESSAGE"
+      + name                        = "test"
+      + node_id                     = (known after apply)
+      + private                     = (known after apply)
+      + repo_id                     = (known after apply)
+      + squash_merge_commit_message = "COMMIT_MESSAGES"
+      + squash_merge_commit_title   = "COMMIT_OR_PR_TITLE"
+      + ssh_clone_url               = (known after apply)
+      + svn_url                     = (known after apply)
+      + visibility                  = "public"
+
+      + security_and_analysis {
+          + advanced_security {
+              + status = (known after apply)
+            }
+
+          + secret_scanning {
+              + status = (known after apply)
+            }
+
+          + secret_scanning_push_protection {
+              + status = (known after apply)
+            }
+        }
+    }
+
+  # module.repos["test"].github_team_repository.dev will be created
+  + resource "github_team_repository" "dev" {
+      + etag       = (known after apply)
+      + id         = (known after apply)
+      + permission = "push"
+      + repository = "test"
+      + team_id    = "7332815"
+    }
+
+Plan: 2 to add, 1 to change, 2 to destroy.
+
+─────────────────────────────────────────────────────────────────────────────
+
+Saved the plan to: tf.plan
+
+To perform exactly these actions, run the following command to apply:
+    terraform apply "tf.plan"
+```
+</details>
+<details><summary><i>metadata</i></summary>
+
+```
+eyJzMzovL2Zvb19iYWNrZXQvcGF0aC90by90Zi5zdGF0ZSI6IHsic3VjY2VzcyI6IHRydWUsICJhZGQiOiAyLCAiY2hhbmdlIjogMSwgImRlc3Ryb3kiOiAyfX0=
+```
+</details>

@@ -15,7 +15,10 @@ from tabulate import tabulate
 from infrahouse_toolkit import DEFAULT_OPEN_ENCODING
 from infrahouse_toolkit.terraform.backends.tfbackend import TFBackend
 
-RunResult = namedtuple("RunResult", "add change destroy")
+# What a plan does, by action: either a count or a list of resource addresses for each. ``import_`` is named so
+# because ``import`` is a keyword. ``import_`` and ``forget`` default to None, unknown: a comment from a version of
+# ih-plan that didn't count them, for one, has only add, change and destroy.
+RunResult = namedtuple("RunResult", "add change destroy import_ forget", defaults=(None, None))
 RunOutput = namedtuple("RunOutput", "stdout stderr")
 
 LOG = logging.getLogger()
@@ -70,6 +73,23 @@ class TFStatus:
     """
 
     # pylint: disable=too-many-instance-attributes,too-many-arguments
+
+    # Every action: its field in RunResult, its marker and its label, in the order of Terraform's Plan line, "1 to
+    # import, 2 to add, 3 to change, 4 to destroy". Forget, which only OpenTofu's Plan line counts, comes last, as
+    # there.
+    _ACTIONS = (
+        ("import_", "🔵", "Import"),
+        ("add", "🟢", "Add"),
+        ("change", "🟡", "Change"),
+        ("destroy", "🔴", "Destroy"),
+        ("forget", "🟣", "Forget"),
+    )
+    # The actions that get a column only when the plan has some, the way Terraform prints "N to import" only then.
+    # A plan that only adds, changes and destroys renders as it did before ih-plan counted imports and forgets.
+    _OPTIONAL_ACTIONS = ("import_", "forget")
+    # The order of the rows in the table of affected resources: as before imports and forgets were listed, then those.
+    _ROW_ORDER = ("add", "change", "destroy", "import_", "forget")
+
     # Probably counts could be calculated from
     # affected_resources, but it's optional.
     def __init__(
@@ -85,6 +105,8 @@ class TFStatus:
         self.add = run_result.add
         self.change = run_result.change
         self.destroy = run_result.destroy
+        self.import_ = run_result.import_
+        self.forget = run_result.forget
         self.stdout = run_output.stdout
         self.stderr = run_output.stderr
         self.affected_resources = affected_resources
@@ -116,21 +138,21 @@ class TFStatus:
 
         :return: Formatted table.
         """
+        columns = [
+            (marker, label, getattr(self, action))
+            for action, marker, label in self._ACTIONS
+            if action not in self._OPTIONAL_ACTIONS or getattr(self, action)
+        ]
         rows = [
-            [
-                "✅" if self.success else "❌",
-                self.add if self.success and self.add is not None else "❔",
-                self.change if self.success and self.change is not None else "❔",
-                self.destroy if self.success and self.destroy is not None else "❔",
-            ]
+            ["✅" if self.success else "❌"]
+            + [count if self.success and count is not None else "❔" for _, _, count in columns]
         ]
         return tabulate(
             rows,
-            headers=[
-                "Success",
-                f"{'🟢' if self.success and self.add is not None and self.add > 0 else ''} Add",
-                f"{'🟡' if self.success and self.change is not None and self.change > 0 else ''} Change",
-                f"{'🔴' if self.success and self.destroy is not None and self.destroy > 0 else ''} Destroy",
+            headers=["Success"]
+            + [
+                f"{marker if self.success and count is not None and count > 0 else ''} {label}"
+                for marker, label, count in columns
             ],
             colalign=("right",),
             tablefmt="pipe",
@@ -140,6 +162,9 @@ class TFStatus:
     def summary_resources(self):
         """
         Produces a string with a table that lists all added/modified/deleted resources.
+
+        A resource has one row, with a marker for each of its actions: a replaced resource is added and destroyed, an
+        imported one can also be changed.
         """
         if all(
             (
@@ -149,11 +174,14 @@ class TFStatus:
                 self.affected_resources.destroy is not None,
             )
         ):
-            rows = (
-                [["🟢", f"`{field}`"] for field in self.affected_resources.add]
-                + [["🟡", f"`{field}`"] for field in self.affected_resources.change]
-                + [["🔴", f"`{field}`"] for field in self.affected_resources.destroy]
-            )
+            actions_by_address = {}
+            for action in self._ROW_ORDER:
+                for address in getattr(self.affected_resources, action) or []:
+                    actions_by_address.setdefault(address, set()).add(action)
+            rows = [
+                ["".join(marker for action, marker, _ in self._ACTIONS if action in actions), f"`{address}`"]
+                for address, actions in actions_by_address.items()
+            ]
             return (
                 tabulate(
                     rows,
@@ -232,6 +260,8 @@ class TFStatus:
                     "add": self.add,
                     "change": self.change,
                     "destroy": self.destroy,
+                    "import": self.import_,
+                    "forget": self.forget,
                 }
             }
         )
