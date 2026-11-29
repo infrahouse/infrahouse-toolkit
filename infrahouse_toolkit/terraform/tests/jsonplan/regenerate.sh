@@ -9,8 +9,10 @@
 #   3. saves what `terraform plan` printed as plan.stdout, and what `terraform show -json` printed as plan.json.
 # It writes the Terraform version to TERRAFORM_VERSION.
 #
+# With scenario names as arguments, it regenerates only those.
+#
 # It needs network access to registry.terraform.io for the providers, and no cloud credentials.
-# Run it with `make plan-fixtures`.
+# Run it with `make plan-fixtures`, or `make plan-fixtures SCENARIOS="issue-250 replace"`.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -29,7 +31,17 @@ use_configuration() {
         || { cat "$target/init.log"; exit 1; }
 }
 
-for plan_dir in "$here"/*/plan; do
+if [[ $# -gt 0 ]]; then
+    plan_dirs=()
+    for scenario in "$@"; do
+        [[ -d "$here/$scenario/plan" ]] || { echo "No scenario $scenario: $here/$scenario/plan doesn't exist."; exit 1; }
+        plan_dirs+=("$here/$scenario/plan")
+    done
+else
+    plan_dirs=("$here"/*/plan)
+fi
+
+for plan_dir in "${plan_dirs[@]}"; do
     scenario_dir=$(dirname "$plan_dir")
     scenario=$(basename "$scenario_dir")
     target="$work/$scenario"

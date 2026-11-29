@@ -229,6 +229,26 @@ def test_parse_plan_issue_250():
         ("outputs-only", (RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], []))),
         # Planning failed partway: the counts are unknown.
         ("errored", (RunResult(None, None, None), RunResult(None, None, None))),
+        # Values that read like "No changes.": the Plan line counts.
+        (
+            "sentence-in-value",
+            (
+                RunResult(5, 0, 0, 0, 0),
+                RunResult(
+                    [
+                        "terraform_data.paragraph",
+                        'terraform_data.sentence["No changes. Infrastructure is up-to-date."]',
+                        'terraform_data.sentence["No changes. No objects need to be destroyed."]',
+                        'terraform_data.sentence["No changes. Your infrastructure matches the configuration."]',
+                        'terraform_data.sentence["No changes. Your infrastructure still matches the configuration."]',
+                    ],
+                    [],
+                    [],
+                    [],
+                    [],
+                ),
+            ),
+        ),
     ],
 )
 def test_parse_plan_fixtures(scenario, expected_result):
@@ -352,3 +372,27 @@ def test_parse_plan_no_changes(message):
 def test_parse_plan_counts_unknown(output):
     """Text without a Plan line, which doesn't say there are no changes, has unknown counts."""
     assert parse_plan(output) == (RunResult(None, None, None), RunResult(None, None, None))
+
+
+def test_parse_plan_no_changes_inside_a_value():
+    """
+    Without a list of actions, "No changes." counts only as Terraform's line of its own: inside a value, indented, it
+    doesn't. Here it's in the body of a resource that changed outside of Terraform, and the plan has no other message.
+    """
+    plan = """
+Note: Objects have changed outside of Terraform
+
+Terraform detected the following changes made outside of Terraform since the
+last "terraform apply" which may have affected this plan:
+
+  # terraform_data.note has changed
+  ~ resource "terraform_data" "note" {
+      ~ input  = <<-EOT
+            No changes. Your infrastructure matches the configuration.
+
+            You can apply this plan to save these new output values to the Terraform
+            state, without changing any real infrastructure.
+        EOT
+    }
+"""
+    assert parse_plan(plan) == (RunResult(None, None, None), RunResult(None, None, None))

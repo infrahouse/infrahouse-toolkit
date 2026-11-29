@@ -95,6 +95,23 @@ RE_PLAN_LINE_COUNT = re.compile(r"(\d+) to ([a-z]+)")
         ),
         ("no-changes", RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], [])),
         ("outputs-only", RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], [])),
+        (
+            "sentence-in-value",
+            RunResult(5, 0, 0, 0, 0),
+            RunResult(
+                add=[
+                    "terraform_data.paragraph",
+                    'terraform_data.sentence["No changes. Infrastructure is up-to-date."]',
+                    'terraform_data.sentence["No changes. No objects need to be destroyed."]',
+                    'terraform_data.sentence["No changes. Your infrastructure matches the configuration."]',
+                    'terraform_data.sentence["No changes. Your infrastructure still matches the configuration."]',
+                ],
+                change=[],
+                destroy=[],
+                import_=[],
+                forget=[],
+            ),
+        ),
     ],
 )
 def test_plan(scenario, counts, resources):

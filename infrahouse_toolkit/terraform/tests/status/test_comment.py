@@ -689,7 +689,8 @@ def test_comment_issue_250(way):
 
 
 @pytest.mark.parametrize(
-    "scenario", ["issue-250", "replace", "moved-forget-read", "tainted-deposed", "no-changes", "outputs-only"]
+    "scenario",
+    ["issue-250", "replace", "moved-forget-read", "tainted-deposed", "no-changes", "outputs-only", "sentence-in-value"],
 )
 def test_comment_same_on_both_paths(scenario):
     """For real plans, the comment is the same whichever way the plan is read."""

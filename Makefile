@@ -174,8 +174,8 @@ test: ## run tests quickly with the default Python
 # The fixtures of ih-plan publish's tests are real plans: what terraform plan and terraform show -json printed. See
 # infrahouse_toolkit/terraform/tests/jsonplan/README.md. It needs no cloud credentials.
 .PHONY: plan-fixtures
-plan-fixtures: ## regenerate the Terraform plan fixtures of ih-plan publish's tests, with the terraform on PATH
-	infrahouse_toolkit/terraform/tests/jsonplan/regenerate.sh
+plan-fixtures: ## regenerate the Terraform plan fixtures of ih-plan publish's tests (all, or SCENARIOS="...")
+	infrahouse_toolkit/terraform/tests/jsonplan/regenerate.sh $(SCENARIOS)
 
 # The integration test (IH-192) boots a jumphost with a toolkit candidate in AWS and checks it; see "Integration test"
 # in packaging/README.md. KEEP_AFTER=1 keeps the resources, TOOLKIT_VERSION=<version> tests that candidate instead of

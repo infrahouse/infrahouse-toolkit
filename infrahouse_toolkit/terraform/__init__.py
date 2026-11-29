@@ -32,6 +32,15 @@ OUTPUTS_ONLY = (
     "You can apply this plan to save these new output values to the Terraform state, without changing any real"
     " infrastructure."
 )
+# One of those messages, as Terraform prints it: on lines of its own, unindented. A resource's value that reads like
+# one is indented, or has more around it on its line, so it doesn't match.
+RE_NO_ACTIONS = re.compile(
+    "|".join(
+        [f"^{re.escape(message)}$" for message in NO_CHANGES]
+        + ["^" + "[ \n]".join(map(re.escape, OUTPUTS_ONLY.split(" "))) + "$"]
+    ),
+    re.MULTILINE,
+)
 
 # A count in the Plan line, by its label: "Plan: 1 to import, 2 to add, 3 to change, 4 to destroy."
 RE_PLAN_COUNT = re.compile(r"(\d+) to (import|add|change|destroy|forget)\b")
@@ -135,13 +144,11 @@ def parse_plan(output) -> (RunResult, RunResult):
 
     output = decolor(output)
 
-    has_actions = "Terraform will perform the following actions" in output
-    if any(pattern in output for pattern in NO_CHANGES) or (
-        not has_actions and OUTPUTS_ONLY in " ".join(output.split())
-    ):
-        return RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], [])
-
-    if not has_actions:
+    if "Terraform will perform the following actions" not in output:
+        # Terraform lists the actions with a Plan line, or says there are none. Its list, when it prints one, comes
+        # first: a value in it can read like "No changes."
+        if RE_NO_ACTIONS.search(output):
+            return RunResult(0, 0, 0, 0, 0), RunResult([], [], [], [], [])
         return counts, resources
 
     affected = {action: [] for action in RunResult._fields}
