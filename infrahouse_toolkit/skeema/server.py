@@ -109,6 +109,9 @@ class MySQLServer:
         :rtype: tuple
         """
         host, port = self._address.rsplit(":", 1)
+        # No TLS options on purpose: PyMySQL 1.2 and later negotiates TLS whenever the server offers it and falls
+        # back to plaintext otherwise, the same as skeema's default ssl-mode=preferred. A server that requires TLS
+        # (require_secure_transport) therefore accepts this connection too.
         with pymysql.connect(host=host, port=int(port), user=self._username, password=self._password) as connection:
             with connection.cursor() as cursor:
                 cursor.execute(query, args)

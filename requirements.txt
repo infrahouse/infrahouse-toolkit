@@ -16,7 +16,7 @@ infrahouse-core ~= 1.5
 PyGithub ~= 2.4
 pyhcl ~= 0.4
 pyjwt >= 2.13.0
-pymysql ~= 1.1
+pymysql ~= 1.2
 requests ~= 2.32, >= 2.32.4
 tabulate ~= 0.9
 wcwidth ~= 0.2, >= 0.2.5
