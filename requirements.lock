@@ -469,9 +469,9 @@ idna==3.20 \
     # via
     #   -r requirements.txt
     #   requests
-infrahouse-core==1.6.0 \
-    --hash=sha256:527e516f4a9c96db5a747e2338d24f7a7f619bf96c4c65c5e6a556487564f51a \
-    --hash=sha256:819820b94afea60a99508db03ffffbc5c14dd5eff198f1da75ae09f70cc7a97c
+infrahouse-core==1.7.0 \
+    --hash=sha256:65b416fa8536646a1ccf3fd4322b0ada4fa97ab3501256b6e13556229063dc5f \
+    --hash=sha256:e2bbd9ee7e0c75d08c30126975c77b1940e41b0fe31a0ee50d6241332d28406f
     # via -r requirements.txt
 jmespath==1.1.0 \
     --hash=sha256:472c87d80f36026ae83c6ddd0f1d05d4e510134ed462851fd5f754c8c3cbb88d \
