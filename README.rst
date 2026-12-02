@@ -207,8 +207,19 @@ for machine-readable output.
       rule isn't listed: it is deleted with its listener. A security group that
       orphaned Lambda network interfaces keep in use is deleted after removing them;
       if it is still in use, the error names the network interfaces and the security
-      groups that hold it.  KMS keys are scheduled for deletion, with a 7-day
-      waiting period.
+      groups that hold it.  A data volume is force-detached; a root volume can't be:
+      it fails until its instance is terminated, and is retried within --max-wait
+      while the instance is shutting down.  A volume that EC2 deletes with its
+      instance (DeleteOnTermination) isn't deleted again.  KMS keys are scheduled
+      for deletion, with a 7-day waiting period.
+
+      Secrets are deleted without a recovery window, also those an earlier run
+      scheduled for deletion (see --no-force-secrets).  When a secret's own resource
+      policy denies the delete (the infrahouse/secret/aws module's policy denies
+      account admins), the delete is retried once as the role in the secret's owner
+      tag, assumed with the --aws-profile credentials.  Only an IAM role in the
+      secret's own account is assumed; if there is none, or it can't be assumed, the
+      secret fails with a message naming the role.
 
       Exit status: 1 if a resource's deletion failed, or if discovery failed; 0
       otherwise.  Resources declined at the prompt, resources already being deleted,
@@ -216,19 +227,29 @@ for machine-readable output.
       don't make it 1.
 
     Options:
-      -t, --tag TEXT            Tag filter as key=value or just key (any value).
-                                May be repeated; multiple tags use AND logic.
-      --service TEXT            Shorthand for --tag service=VALUE.
-      --environment TEXT        Shorthand for --tag environment=VALUE.
-      -y, --yes                 Non-interactive mode — delete all matching resources
-                                without prompting.
-      --dry-run                 Show the resources in the order they would be
-                                deleted, without deleting anything.
-      --max-wait INTEGER RANGE  Seconds the run may spend waiting, in all: for
-                                terminated instances, and between the passes that
-                                retry what failed.  0 makes one pass, without
-                                waiting.  [default: 900; x>=0]
-      --help                    Show this message and exit.
+      -t, --tag TEXT                  Tag filter as key=value or just key (any
+                                      value).  May be repeated; multiple tags use
+                                      AND logic.
+      --service TEXT                  Shorthand for --tag service=VALUE.
+      --environment TEXT              Shorthand for --tag environment=VALUE.
+      -y, --yes                       Non-interactive mode — delete all matching
+                                      resources without prompting.
+      --dry-run                       Show the resources in the order they would be
+                                      deleted, without deleting anything.
+      --max-wait INTEGER RANGE        Seconds the run may spend waiting, in all: for
+                                      terminated instances, and between the passes
+                                      that retry what failed.  0 makes one pass,
+                                      without waiting.  [default: 900; x>=0]
+      --force-secrets / --no-force-secrets
+                                      Delete Secrets Manager secrets without a
+                                      recovery window (ForceDeleteWithoutRecovery),
+                                      so that their names can be used again at once.
+                                      --no-force-secrets schedules their deletion
+                                      instead, with the 30-day recovery window; a
+                                      secret already scheduled for deletion then
+                                      counts as deletion in progress.  [default:
+                                      force-secrets]
+      --help                          Show this message and exit.
 
 Interactively delete leftover resources from a Terraform module:
 

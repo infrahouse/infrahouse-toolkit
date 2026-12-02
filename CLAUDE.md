@@ -111,6 +111,16 @@ Entry points are registered in `setup.py` `console_scripts`.
   `--max-wait`. A volume EC2 deletes itself (`DeleteOnTermination` on a terminated instance, or `deleting`) is waited
   for (`volume_deleted`), never deleted; a released one for `volume_available`. That one wait is bounded by
   `wait_timeout` (default `EBS_WAIT_TIMEOUT`)
+- `infrahouse_toolkit/aws/owned_secret.py` — `OwnedSecret`, core's `Secret` as `resource_for_arn()` gives it, with
+  the secret's `owner` tag (from the discovered tags) and `force` (`--no-force-secrets` turns it off). `delete()`
+  uses `ForceDeleteWithoutRecovery` by default, which also deletes a secret an earlier run scheduled for deletion
+  (by its full ARN); without force, a scheduled one is left as it is, and `ResourceDeleter._in_progress` reports
+  it as deletion in progress (`OwnedSecret.force` off and `deletion_scheduled`). When the delete fails with
+  `AccessDeniedException` whose message says `explicit deny in a resource-based policy` (the infrahouse/secret/aws
+  module's policy), it retries once as the owner role, assumed with the `--aws-profile` session's STS client (core's
+  `Secret(role_arn=...)` would assume it from the default credential chain instead). Only an IAM role ARN in the
+  secret's partition and account is assumed; no owner tag, any other value, or a failed AssumeRole raises
+  `IHSecretOwnerRoleError` (also core's `IHAWSException`), naming the role
 - `infrahouse_toolkit/aws/resource_deletion.py` — behind `ih-aws resources delete`: `DeletionPlan` sorts resources by
   `DELETE_ORDER`, the one rank table, keyed on (service, resource type) as `parse_arn()` gives them (a type it doesn't
   name gets `DEFAULT_DELETE_RANK`): give a newly mapped type its rank there. `ResourceDeleter` deletes in that order, in
@@ -118,10 +128,10 @@ Entry points are registered in `setup.py` `console_scripts`.
   `EC2_INSTANCE_RANK` (a group's instances only once its delete succeeded or is in progress), retries failures with
   `PASS_DELAYS` backoff while anything has failed, until `--max-wait` is used up (the only bound on retries). A resource
   whose `delete()` returned isn't retried; one that no longer `exists`, or an auto scaling group / CloudFront
-  distribution already being deleted, isn't deleted. `ClientError`, `BotoCoreError` (e.g. `WaiterError`),
-  `IHAWSException` and `TimeoutError` fail one resource, never the run; an error in the deleter's own lookups fails that
-  lookup for the pass. Its `sleep` / `monotonic` are module-level (patched in tests) or injected. The command exits 1
-  when any resource ends failed
+  distribution already being deleted (or an unforced secret already scheduled for deletion), isn't deleted.
+  `ClientError`, `BotoCoreError` (e.g. `WaiterError`), `IHAWSException` and `TimeoutError` fail one resource, never the
+  run; an error in the deleter's own lookups fails that lookup for the pass. Its `sleep` / `monotonic` are
+  module-level (patched in tests) or injected. The command exits 1 when any resource ends failed
 - `infrahouse_toolkit/github_runner/` — `RunnerRegistration`, behind `ih-github runner register`: runs the actions
   runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
   from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to

@@ -4,7 +4,7 @@ from typing import List
 from unittest.mock import MagicMock
 
 import pytest
-from botocore.exceptions import EndpointConnectionError, WaiterError
+from botocore.exceptions import ClientError, EndpointConnectionError, WaiterError
 from infrahouse_core.aws import ASG
 from infrahouse_core.aws.exceptions import IHEFSMountTargetsTimeout, IHSecretNotFound
 
@@ -183,6 +183,93 @@ def test_exists_that_cant_be_read_still_tries_delete(session, clock) -> None:
 
     unknown.delete.assert_called_once_with()
     assert targets[0].state is DeletionState.DELETED
+
+
+def test_secret_scheduled_for_deletion_is_deleted_on_a_rerun(session, clock) -> None:
+    """
+    A secret an earlier run scheduled for deletion still exists, so a rerun tries it, and its forced delete
+    finishes the deletion.
+    """
+    secretsmanager = MagicMock()
+    secretsmanager.describe_secret.return_value = {"ARN": SECRET_ARN, "DeletedDate": "2026-12-01T00:00:00Z"}
+    secret_session = MagicMock()
+    secret_session.client.return_value = secretsmanager
+    targets = [target(SECRET_ARN, resource_for_arn(SECRET_ARN, session=secret_session))]
+
+    _deleter(session, clock).delete(targets)
+
+    assert targets[0].state is DeletionState.DELETED
+    secretsmanager.delete_secret.assert_called_once_with(SecretId=SECRET_ARN, ForceDeleteWithoutRecovery=True)
+
+
+def _scheduled_secret(force: bool, describe_error: ClientError = None):
+    """
+    A secret an earlier run scheduled for deletion, as resource_for_arn() gives it, and its Secrets Manager client.
+
+    :param describe_error: What DescribeSecret raises instead, e.g. the resource policy's deny.
+    """
+    secretsmanager = MagicMock()
+    secretsmanager.describe_secret.return_value = {"ARN": SECRET_ARN, "DeletedDate": "2026-12-01T00:00:00Z"}
+    secretsmanager.describe_secret.side_effect = describe_error
+    secret_session = MagicMock()
+    secret_session.client.return_value = secretsmanager
+    return resource_for_arn(SECRET_ARN, session=secret_session, force_secrets=force), secretsmanager
+
+
+def test_scheduled_secret_without_force_is_in_progress(session, clock) -> None:
+    """
+    Without force, a secret already scheduled for deletion is in progress: it isn't deleted again, and isn't counted
+    as deleted on every rerun.
+    """
+    secret, secretsmanager = _scheduled_secret(force=False)
+    targets = [target(SECRET_ARN, secret)]
+    lines: List[str] = []
+
+    _deleter(session, clock, lines=lines).delete(targets)
+
+    assert targets[0].state is DeletionState.IN_PROGRESS
+    assert targets[0].last_error is None
+    assert "  Deletion already in progress.\n" in lines
+    secretsmanager.delete_secret.assert_not_called()
+
+
+def test_secret_not_scheduled_without_force_is_scheduled(session, clock) -> None:
+    """Without force, a secret not scheduled for deletion yet is scheduled, and counted as deleted."""
+    secret, secretsmanager = _scheduled_secret(force=False)
+    secretsmanager.describe_secret.return_value = {"ARN": SECRET_ARN}
+    targets = [target(SECRET_ARN, secret)]
+
+    _deleter(session, clock).delete(targets)
+
+    assert targets[0].state is DeletionState.DELETED
+    secretsmanager.delete_secret.assert_called_once_with(SecretId=SECRET_ARN)
+
+
+def test_scheduled_secret_with_force_is_not_in_progress(session, clock) -> None:
+    """With force, the default, a scheduled secret is no deletion in progress: its forced delete finishes it."""
+    secret, secretsmanager = _scheduled_secret(force=True)
+    targets = [target(SECRET_ARN, secret)]
+
+    _deleter(session, clock).delete(targets)
+
+    assert targets[0].state is DeletionState.DELETED
+    secretsmanager.delete_secret.assert_called_once_with(SecretId=SECRET_ARN, ForceDeleteWithoutRecovery=True)
+
+
+def test_secret_whose_policy_denies_describe_goes_on_to_delete(session, clock) -> None:
+    """
+    When the resource policy denies the admin's DescribeSecret, whether the secret is scheduled can't be told: its
+    delete() is tried, where the owner-role path takes over.
+    """
+    denied = client_error("AccessDeniedException", "with an explicit deny in a resource-based policy", "DescribeSecret")
+    secret, secretsmanager = _scheduled_secret(force=False, describe_error=denied)
+    targets = [target(SECRET_ARN, secret)]
+
+    _deleter(session, clock, max_wait=0).delete(targets)
+
+    assert targets[0].state is DeletionState.FAILED
+    assert "no owner tag" in targets[0].last_error
+    secretsmanager.delete_secret.assert_not_called()
 
 
 def test_secret_not_found_counts_as_gone(session, clock) -> None:
