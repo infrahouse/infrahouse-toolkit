@@ -11,8 +11,12 @@ from logging import getLogger
 
 import click
 from botocore.exceptions import ClientError
-from infrahouse_core.aws.exceptions import IHEFSMountTargetsTimeout
 
+from infrahouse_toolkit.aws.resource_deletion import (
+    DEFAULT_MAX_WAIT,
+    DeletionPlan,
+    ResourceDeleter,
+)
 from infrahouse_toolkit.aws.resource_discovery import (
     find_resources_by_tags,
     resource_for_arn,
@@ -51,17 +55,41 @@ LOG = getLogger(__name__)
     "--dry-run",
     is_flag=True,
     default=False,
-    help="Show what would be deleted without actually deleting anything.",
+    help="Show the resources in the order they would be deleted, without deleting anything.",
+)
+@click.option(
+    "--max-wait",
+    type=click.IntRange(min=0),
+    default=DEFAULT_MAX_WAIT,
+    show_default=True,
+    help="Seconds the run may spend waiting, in all: for terminated instances, and between the passes that retry "
+    "what failed.  0 makes one pass, without waiting.",
 )
 @click.pass_context
-def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches,too-many-statements
-    ctx: click.Context, tags: tuple, service: str, environment: str, yes: bool, dry_run: bool
+def cmd_delete(  # pylint: disable=too-many-arguments
+    ctx: click.Context, tags: tuple, service: str, environment: str, yes: bool, dry_run: bool, max_wait: int
 ) -> None:
     """
     Delete AWS resources matching the given tag filters.
 
-    By default the command prompts interactively for each resource.
-    Use ``--yes`` to skip prompts or ``--dry-run`` to preview without deleting.
+    Resources are deleted in dependency order, dependents first: auto
+    scaling groups (force-deleted, with their instances), ECS services and
+    clusters, EC2 instances, Lambda functions, listener rules and listeners,
+    load balancers, target groups, EFS file systems, network interfaces,
+    volumes, security group rules and security groups, launch templates and
+    key pairs, then IAM and everything else, KMS keys last.  Before going on
+    past the instances, the command waits for the instances it terminated to
+    reach the terminated state: until then they hold their volumes, network
+    interfaces and security groups.
+
+    What fails is retried in further passes, 15, 30, then every 60 seconds,
+    until a pass deletes nothing or --max-wait is used up.  A resource that
+    is already gone, or already being deleted, isn't deleted again.  The run
+    ends with the resources left and the last error for each.
+
+    By default the command asks about each resource, in deletion order,
+    before deleting any; q quits without deleting anything.  Use --yes to skip
+    prompts or --dry-run to show the order without deleting.
 
     Auto scaling groups are found with the Auto Scaling API, since the
     Resource Groups Tagging API doesn't return them.  A load balancer
@@ -90,53 +118,20 @@ def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals,too-many-b
 
     click.echo(f"Found {len(existing)} resource(s) to delete.\n")
 
+    plan = DeletionPlan(
+        existing, lambda arn: resource_for_arn(arn, region=aws_session.region_name, session=aws_session)
+    )
     if dry_run:
-        click.echo("Dry run — the following resources would be deleted:\n")
-        for item in existing:
-            click.echo(f"  {item['arn']}")
-            for key, value in sorted(item["tags"].items()):
-                click.echo(f"    {key}: {value}")
-            click.echo("")
+        click.echo("Dry run — the resources would be deleted in this order:\n")
+        plan.describe(click.echo)
         return
 
-    deleted_count = 0
-    failed_count = 0
-    skipped_count = 0
+    if not yes and not plan.confirm(lambda text: click.prompt(text, type=str, default="n"), click.echo):
+        click.echo("Quitting deletion mode; nothing was deleted.")
+        return
 
-    for idx, item in enumerate(existing, 1):
-        arn = item["arn"]
-        click.echo(f"[{idx}/{len(existing)}] {arn}")
-        for key, value in sorted(item["tags"].items()):
-            click.echo(f"    {key}: {value}")
-
-        if not yes:
-            response = click.prompt("  Delete this resource? [y/n/q]", type=str, default="n")
-            response = response.strip().lower()
-            if response in ("q", "quit"):
-                click.echo("  Quitting deletion mode.")
-                break
-            if response not in ("y", "yes"):
-                click.echo("  Skipped.\n")
-                skipped_count += 1
-                continue
-
-        resource = resource_for_arn(arn, region=aws_session.region_name, session=aws_session)
-        if resource is None:
-            click.echo(f"  SKIPPED: no resource class available for {arn}\n")
-            skipped_count += 1
-            continue
-
-        click.echo("  Deleting ...")
-        try:
-            resource.delete()
-            click.echo(f"  OK: {type(resource).__name__} deleted.\n")
-            deleted_count += 1
-        except ClientError as exc:
-            error_msg = exc.response.get("Error", {}).get("Message", str(exc))
-            click.echo(f"  FAILED: {error_msg}\n")
-            failed_count += 1
-        except IHEFSMountTargetsTimeout as exc:
-            click.echo(f"  FAILED: {exc}\n")
-            failed_count += 1
-
-    click.echo(f"Done. Deleted {deleted_count}, failed {failed_count}, skipped {skipped_count}.")
+    to_delete = plan.to_delete
+    if to_delete:
+        click.echo(f"Deleting {len(to_delete)} resource(s) in dependency order.\n")
+        ResourceDeleter(aws_session, max_wait, click.echo).delete(to_delete)
+    plan.summarize(click.echo)
