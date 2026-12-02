@@ -104,6 +104,12 @@ Entry points are registered in `setup.py` `console_scripts`.
   directly, since the Tagging API misses them; `resource_for_arn()` maps an ARN to its infrahouse-core class. A
   listener's default rule is left out of verified results (it goes with its listener), and security groups come as
   `SecurityGroupWithLambdaCleanup`, whose plain `delete()` removes orphaned Lambda network interfaces
+- `infrahouse_toolkit/aws/ebs_volume.py` — `EBSVolume`, what `resource_for_arn()` gives for a volume. `delete()`
+  force-detaches a data volume; a root volume (attachment `Device` == the instance's `RootDeviceName`) can't be
+  detached: it waits for a `shutting-down` instance (`instance_terminated`) and raises `IHRootVolumeInUse` (also
+  core's `IHAWSException`) otherwise. A volume EC2 deletes itself (`DeleteOnTermination` on a terminated instance, or
+  `deleting`) is waited for (`volume_deleted`), never deleted. Its waits share one bound, `wait_timeout` (default
+  `EBS_WAIT_TIMEOUT`), outside `--max-wait`; `monotonic` is module-level (patched in tests)
 - `infrahouse_toolkit/aws/resource_deletion.py` — behind `ih-aws resources delete`: `DeletionPlan` sorts resources by
   `DELETE_ORDER`, the one rank table, keyed on (service, resource type) as `parse_arn()` gives them (a type it doesn't
   name gets `DEFAULT_DELETE_RANK`): give a newly mapped type its rank there. `ResourceDeleter` deletes in that order, in

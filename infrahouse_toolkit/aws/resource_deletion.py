@@ -307,7 +307,8 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
     start after *max_wait* seconds from the start: *max_wait* alone bounds the retries, so a resource that is slow
     to become deletable (a security group whose Lambda network interfaces are still being released) gets all of it.
     Waiting for instances counts against *max_wait* too.  Waits inside a resource's own
-    ``delete()``, such as a CloudFront distribution's deployment, don't.
+    ``delete()``, such as a CloudFront distribution's deployment or an EBS volume's wait for its instance to
+    terminate (bounded by ``EBSVolume``'s ``wait_timeout``), don't.
 
     :param session: Session for the lookups the deleter makes itself: auto scaling groups, CloudFront
         distributions, instance states.

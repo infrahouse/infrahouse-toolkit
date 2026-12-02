@@ -98,7 +98,11 @@ def cmd_delete(  # pylint: disable=too-many-arguments
     listener's default rule isn't listed: it is deleted with its listener.
     A security group that orphaned Lambda network interfaces keep in use is
     deleted after removing them; if it is still in use, the error names the
-    network interfaces and the security groups that hold it.  KMS keys are
+    network interfaces and the security groups that hold it.  A data volume
+    is force-detached; a root volume can't be: the command waits for its
+    instance to terminate (up to 10 minutes, on top of --max-wait), or fails
+    it if the instance isn't terminating.  A volume that EC2 deletes with its
+    instance (DeleteOnTermination) isn't deleted again.  KMS keys are
     scheduled for deletion, with a 7-day waiting period.
 
     Exit status: 1 if a resource's deletion failed, or if discovery failed; 0
