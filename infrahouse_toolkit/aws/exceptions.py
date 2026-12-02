@@ -6,6 +6,8 @@ The module exceptions are inherited from the upper module exceptions.
 
 """
 
+from typing import Optional
+
 from infrahouse_core.aws.exceptions import IHAWSException as IHCoreAWSException
 
 from infrahouse_toolkit.exceptions import IHException
@@ -40,3 +42,21 @@ class IHRootVolumeInUse(IHAWSException, IHCoreAWSException):
         super().__init__(
             f"Volume {volume_id} is the root volume of instance {instance_id}, which is {instance_state}: {action}."
         )
+
+
+class IHSecretOwnerRoleError(IHAWSException, IHCoreAWSException):
+    """
+    A secret's resource policy denies deleting it, and its owner role can't be assumed to retry: the secret has no
+    ``owner`` tag, the tag isn't an IAM role in the secret's account, or AssumeRole failed.
+
+    It is also infrahouse-core's ``IHAWSException``, the error ``ResourceDeleter`` fails one resource on.
+
+    :param message: What happened, naming the role and who else can delete the secret.
+    :param secret_arn: The secret.
+    :param owner: The secret's ``owner`` tag, ``None`` without one.
+    """
+
+    def __init__(self, message: str, secret_arn: str, owner: Optional[str]):
+        self.secret_arn = secret_arn
+        self.owner = owner
+        super().__init__(message)
