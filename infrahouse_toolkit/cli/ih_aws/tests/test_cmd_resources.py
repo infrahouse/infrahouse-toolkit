@@ -166,8 +166,8 @@ def test_delete_retries_what_failed_and_ends_with_what_is_left() -> None:
 
     assert result.exit_code == 1, result.output
     assert security_group.delete.call_count == 2
-    # Retried until nothing has been deleted for 10 minutes: passes at 0, 15, 45, then every 60 s up to 645 s.
-    assert file_system.delete.call_count == 13
+    # Retried until the default --max-wait of 900 s: passes at 0, 15, 45, then every 60 s up to 885 s.
+    assert file_system.delete.call_count == 17
     assert [c.args for c in sleep.call_args_list[:3]] == [(15,), (30,), (60,)]
     assert "Deleted 2, already gone 0, deletion in progress 0, failed 1, skipped 0." in result.output
     assert result.output.endswith(f"Left (1):\n  {EFS_ARN}\n    Mount targets of fs-0123456789abcdef0 still there\n")

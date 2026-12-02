@@ -8,11 +8,7 @@ from botocore.exceptions import EndpointConnectionError, WaiterError
 from infrahouse_core.aws import ASG
 from infrahouse_core.aws.exceptions import IHEFSMountTargetsTimeout, IHSecretNotFound
 
-from infrahouse_toolkit.aws.resource_deletion import (
-    NO_PROGRESS_SPAN,
-    DeletionState,
-    ResourceDeleter,
-)
+from infrahouse_toolkit.aws.resource_deletion import DeletionState, ResourceDeleter
 from infrahouse_toolkit.aws.resource_discovery import resource_for_arn
 from infrahouse_toolkit.aws.tests.resource_deletion.conftest import (
     ACCOUNT,
@@ -91,41 +87,42 @@ def test_lambda_security_group_is_retried_until_it_goes(session, clock) -> None:
     assert clock.sleeps == [15, 30, 60]
 
 
-def test_stops_after_no_progress_span(session, clock) -> None:
-    """A resource that keeps failing is retried until nothing has changed for NO_PROGRESS_SPAN seconds."""
+def test_always_failing_resource_is_retried_until_max_wait(session, clock) -> None:
+    """A resource that keeps failing is retried until the next pass would start after --max-wait."""
     stuck = resource(delete_effect=_in_use("still in use"))
     targets = [target(SG_ARN, stuck)]
     lines: List[str] = []
 
-    _deleter(session, clock, max_wait=3600, lines=lines).delete(targets)
+    _deleter(session, clock, max_wait=900, lines=lines).delete(targets)
 
-    # Passes at 0, 15, 45, 105, then every 60 s; the one at 645 s is the first NO_PROGRESS_SPAN after the start.
-    assert sum(clock.sleeps) == 645
+    # Passes at 0, 15, 45, then every 60 s from 105 s up to 885 s; the next would start at 945 s.
+    assert sum(clock.sleeps) == 885
     assert clock.sleeps[:4] == [15, 30, 60, 60]
-    assert stuck.delete.call_count == 13
+    assert stuck.delete.call_count == 17
     assert targets[0].state is DeletionState.FAILED
     assert targets[0].last_error == "still in use"
-    assert f"Nothing deleted for {NO_PROGRESS_SPAN} s; not retrying.\n" in lines
+    assert "1 resource(s) failed; the --max-wait of 900 s is used up.\n" in lines
 
 
-def test_progress_restarts_the_no_progress_span(session, clock) -> None:
-    """A resource that goes late in the run gives the others another NO_PROGRESS_SPAN."""
+def test_raised_max_wait_lets_a_slow_resource_go_late(session, clock) -> None:
+    """
+    A raised --max-wait is used in full: a security group whose Lambda network interfaces take over half an hour to
+    be released is deleted when they are.
+    """
     start = clock.now
 
-    def _late_delete():
-        if clock.now - start < 500:
+    def _slow_delete():
+        if clock.now - start < 2000:
             raise _in_use()
 
-    late = resource(delete_effect=_late_delete)
-    stuck = resource(delete_effect=_in_use())
-    targets = [target(ALARM_ARN, late), target(SG_ARN, stuck)]
+    group = resource(delete_effect=_slow_delete)
+    targets = [target(SG_ARN, group)]
 
-    _deleter(session, clock, max_wait=3600).delete(targets)
+    _deleter(session, clock, max_wait=2400).delete(targets)
 
     assert targets[0].state is DeletionState.DELETED
-    # The alarm goes in the pass at 525 s; the run ends at the first pass NO_PROGRESS_SPAN after that, at 1125 s.
-    assert sum(clock.sleeps) == 1125
-    assert stuck.delete.call_count == 21
+    # The first pass at or after 2000 s: 105 s + 32 * 60 s.
+    assert sum(clock.sleeps) == 2025
 
 
 def test_stops_when_max_wait_is_used_up(session, clock) -> None:

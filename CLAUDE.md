@@ -104,17 +104,17 @@ Entry points are registered in `setup.py` `console_scripts`.
   directly, since the Tagging API misses them; `resource_for_arn()` maps an ARN to its infrahouse-core class. A
   listener's default rule is left out of verified results (it goes with its listener), and security groups come as
   `SecurityGroupWithLambdaCleanup`, whose plain `delete()` removes orphaned Lambda network interfaces
-- `infrahouse_toolkit/aws/resource_deletion.py` — behind `ih-aws resources delete`: `DeletionPlan` sorts resources
-  by `DELETE_ORDER`, the one rank table, keyed on (service, resource type) as `parse_arn()` gives them (a type it
-  doesn't name gets `DEFAULT_DELETE_RANK`): give a newly mapped type its rank there. `ResourceDeleter` deletes in that
-  order, in passes: it waits for terminated instances (its own and those of deleted auto scaling groups) before going
-  past `EC2_INSTANCE_RANK` (a group's instances only once its delete succeeded or is in progress), retries failures
-  with `PASS_DELAYS` backoff, and stops when no pass has made progress for `NO_PROGRESS_SPAN` seconds or `--max-wait`
-  is used up. A resource whose `delete()` returned isn't retried; one that no longer `exists`, or an auto scaling
-  group / CloudFront distribution already being deleted, isn't deleted. `ClientError`, `BotoCoreError` (e.g.
-  `WaiterError`), `IHAWSException` and `TimeoutError` fail one resource, never the run; an error in the deleter's own
-  lookups fails that lookup for the pass. Its `sleep` / `monotonic` are module-level (patched in tests) or injected.
-  The command exits 1 when any resource ends failed
+- `infrahouse_toolkit/aws/resource_deletion.py` — behind `ih-aws resources delete`: `DeletionPlan` sorts resources by
+  `DELETE_ORDER`, the one rank table, keyed on (service, resource type) as `parse_arn()` gives them (a type it doesn't
+  name gets `DEFAULT_DELETE_RANK`): give a newly mapped type its rank there. `ResourceDeleter` deletes in that order, in
+  passes: it waits for terminated instances (its own and those of deleted auto scaling groups) before going past
+  `EC2_INSTANCE_RANK` (a group's instances only once its delete succeeded or is in progress), retries failures with
+  `PASS_DELAYS` backoff while anything has failed, until `--max-wait` is used up (the only bound on retries). A resource
+  whose `delete()` returned isn't retried; one that no longer `exists`, or an auto scaling group / CloudFront
+  distribution already being deleted, isn't deleted. `ClientError`, `BotoCoreError` (e.g. `WaiterError`),
+  `IHAWSException` and `TimeoutError` fail one resource, never the run; an error in the deleter's own lookups fails that
+  lookup for the pass. Its `sleep` / `monotonic` are module-level (patched in tests) or injected. The command exits 1
+  when any resource ends failed
 - `infrahouse_toolkit/github_runner/` — `RunnerRegistration`, behind `ih-github runner register`: runs the actions
   runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
   from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to

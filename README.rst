@@ -192,9 +192,11 @@ for machine-readable output.
       until then they hold their volumes, network interfaces and security groups.
 
       What fails is retried in further passes, 15, 30, then every 60 seconds, until
-      nothing has been deleted for 10 minutes or --max-wait is used up. A resource
-      that is already gone, or already being deleted, isn't deleted again.  The run
-      ends with the resources left and the last error for each.
+      nothing is left to retry or --max-wait is used up: raise --max-wait to outwait
+      a slow dependency, such as the network interfaces of a deleted Lambda
+      function.  A resource that is already gone, or already being deleted, isn't
+      deleted again.  The run ends with the resources left and the last error for
+      each.
 
       By default the command asks about each resource, in deletion order, before
       deleting any; q quits without deleting anything.  Use --yes to skip prompts or

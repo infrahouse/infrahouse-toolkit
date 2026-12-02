@@ -7,8 +7,8 @@ interface is in.  :class:`DeletionPlan` puts the resources in dependency order,
 by the rank :data:`DELETE_ORDER` gives their service and type, and
 :class:`ResourceDeleter` deletes them in that order.  It waits for the
 instances it terminated to be ``terminated`` before it goes on past them, and
-retries what failed in further passes, until nothing has changed for
-:data:`NO_PROGRESS_SPAN` seconds or the time budget (``--max-wait``) is used up.
+retries what failed in further passes, until nothing is left to retry or the
+time budget (``--max-wait``) is used up.
 """
 
 from dataclasses import dataclass
@@ -66,9 +66,6 @@ EC2_INSTANCE_RANK = DELETE_ORDER[("ec2", "instance")]
 
 # Seconds between passes: the first, the second, then the last one for every later pass.
 PASS_DELAYS: Tuple[int, ...] = (15, 30, 60)
-
-# Passes stop when nothing has been deleted, found gone or found being deleted for this many seconds.
-NO_PROGRESS_SPAN = 600
 
 # Seconds between checks while waiting for instances to terminate; the instance_terminated waiter's delay.
 TERMINATION_POLL_INTERVAL = 15
@@ -306,9 +303,10 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
     or by the auto scaling groups it deleted or found being deleted) are ``terminated``: until then they hold their
     volumes, network interfaces and security groups.
 
-    Passes stop when every resource is done, when no pass has made progress (deleted a resource, or found one gone
-    or being deleted) for :data:`NO_PROGRESS_SPAN` seconds, or when the next pass would start after *max_wait*
-    seconds from the start.  Waiting for instances counts against *max_wait* too.  Waits inside a resource's own
+    Passes go on while a resource has failed, and stop when none is left to retry or when the next pass would
+    start after *max_wait* seconds from the start: *max_wait* alone bounds the retries, so a resource that is slow
+    to become deletable (a security group whose Lambda network interfaces are still being released) gets all of it.
+    Waiting for instances counts against *max_wait* too.  Waits inside a resource's own
     ``delete()``, such as a CloudFront distribution's deployment, don't.
 
     :param session: Session for the lookups the deleter makes itself: auto scaling groups, CloudFront
@@ -344,19 +342,14 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
         :param targets: The resources to delete, in deletion order (:attr:`DeletionPlan.to_delete`).
         """
         deadline = self._clock() + self._max_wait
-        last_progress = self._clock()
         todo = list(targets)
         pass_number = 1
         while todo:
             if pass_number > 1:
                 self._echo(f"Pass {pass_number}: retrying {len(todo)} resource(s).\n")
-            if self._run_pass(todo, deadline):
-                last_progress = self._clock()
+            self._run_pass(todo, deadline)
             todo = [t for t in todo if t.state is DeletionState.FAILED]
             if not todo:
-                return
-            if self._clock() - last_progress >= NO_PROGRESS_SPAN:
-                self._echo(f"Nothing deleted for {NO_PROGRESS_SPAN} s; not retrying.\n")
                 return
             delay = PASS_DELAYS[min(pass_number, len(PASS_DELAYS)) - 1]
             if self._clock() + delay > deadline:
@@ -477,13 +470,8 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
         elif key == ("autoscaling", "autoScalingGroup"):
             self._terminating.update(self._group_instances.pop(target.arn, set()))
 
-    def _run_pass(self, todo: List[DeletionTarget], deadline: float) -> bool:
-        """
-        Try each resource of *todo* once, in order.
-
-        :return: Whether any resource was deleted, found gone or found being deleted.
-        """
-        progress = False
+    def _run_pass(self, todo: List[DeletionTarget], deadline: float) -> None:
+        """Try each resource of *todo* once, in order."""
         waited = False
         for idx, target in enumerate(todo, 1):
             if not waited and target.rank > EC2_INSTANCE_RANK and self._terminating:
@@ -491,8 +479,6 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
                 waited = True
             self._echo(f"[{idx}/{len(todo)}] {target.arn}")
             self._attempt(target)
-            progress = progress or target.state is not DeletionState.FAILED
-        return progress
 
     def _wait_for_instances(self, deadline: float) -> None:
         """
