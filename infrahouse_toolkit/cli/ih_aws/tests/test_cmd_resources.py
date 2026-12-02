@@ -4,6 +4,7 @@ Tests for ``ih-aws resources list`` and ``ih-aws resources delete``.
 Discovery runs against moto. Deletion tests stand in for the resource classes, to give the errors AWS gives.
 """
 
+import importlib
 from unittest import mock
 
 import boto3
@@ -112,9 +113,11 @@ def test_delete_efs_mount_targets_timeout_is_a_failure_and_the_run_goes_on() -> 
 def _delete(arns: list, resources: dict):
     """Run ``resources delete -y`` over *arns*, with ``resource_for_arn`` returning *resources* by ARN."""
     found = [{"arn": arn, "tags": {"created_by": CREATED_BY}, "exists": True} for arn in arns]
-    module = "infrahouse_toolkit.cli.ih_aws.cmd_resources.cmd_delete"
-    with mock.patch(f"{module}.find_resources_by_tags", return_value=found), mock.patch(
-        f"{module}.resource_for_arn", side_effect=lambda arn, **_: resources[arn]
+    # Patched on the module object: by dotted path, Python 3.10's mock resolves ih_aws.cmd_resources to the click
+    # group of that name, not to the package.
+    module = importlib.import_module("infrahouse_toolkit.cli.ih_aws.cmd_resources.cmd_delete")
+    with mock.patch.object(module, "find_resources_by_tags", return_value=found), mock.patch.object(
+        module, "resource_for_arn", side_effect=lambda arn, **_: resources[arn]
     ), mock.patch("infrahouse_toolkit.cli.ih_aws.setup_logging"), mock.patch(
         "infrahouse_toolkit.cli.ih_aws.get_aws_session"
     ):
