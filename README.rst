@@ -182,8 +182,23 @@ for machine-readable output.
 
       Delete AWS resources matching the given tag filters.
 
-      By default the command prompts interactively for each resource. Use --yes
-      to skip prompts or --dry-run to preview without deleting.
+      Resources are deleted in dependency order, dependents first: auto scaling
+      groups (force-deleted, with their instances), ECS services and clusters, EC2
+      instances, Lambda functions, listener rules and listeners, load balancers,
+      target groups, EFS file systems, network interfaces, volumes, security group
+      rules and security groups, launch templates and key pairs, then IAM and
+      everything else, KMS keys last.  Before going on past the instances, the
+      command waits for the instances it terminated to reach the terminated state:
+      until then they hold their volumes, network interfaces and security groups.
+
+      What fails is retried in further passes, 15, 30, then every 60 seconds, until
+      a pass deletes nothing or --max-wait is used up.  A resource that is already
+      gone, or already being deleted, isn't deleted again.  The run ends with the
+      resources left and the last error for each.
+
+      By default the command asks about each resource, in deletion order, before
+      deleting any; q quits without deleting anything.  Use --yes to skip prompts or
+      --dry-run to show the order without deleting.
 
       Auto scaling groups are found with the Auto Scaling API, since the Resource
       Groups Tagging API doesn't return them.  A load balancer listener's default
@@ -194,15 +209,19 @@ for machine-readable output.
       waiting period.
 
     Options:
-      -t, --tag TEXT      Tag filter as key=value or just key (any value).  May be
-                          repeated; multiple tags use AND logic.
-      --service TEXT      Shorthand for --tag service=VALUE.
-      --environment TEXT  Shorthand for --tag environment=VALUE.
-      -y, --yes           Non-interactive mode -- delete all matching resources
-                          without prompting.
-      --dry-run           Show what would be deleted without actually deleting
-                          anything.
-      --help              Show this message and exit.
+      -t, --tag TEXT            Tag filter as key=value or just key (any value).
+                                May be repeated; multiple tags use AND logic.
+      --service TEXT            Shorthand for --tag service=VALUE.
+      --environment TEXT        Shorthand for --tag environment=VALUE.
+      -y, --yes                 Non-interactive mode — delete all matching resources
+                                without prompting.
+      --dry-run                 Show the resources in the order they would be
+                                deleted, without deleting anything.
+      --max-wait INTEGER RANGE  Seconds the run may spend waiting, in all: for
+                                terminated instances, and between the passes that
+                                retry what failed.  0 makes one pass, without
+                                waiting.  [default: 900; x>=0]
+      --help                    Show this message and exit.
 
 Interactively delete leftover resources from a Terraform module:
 
@@ -210,24 +229,35 @@ Interactively delete leftover resources from a Terraform module:
 
     $ ih-aws --aws-region us-west-2 --aws-profile infrahouse-admin-cicd \
         resources delete -t created_by=infrahouse/terraform-aws-http-redirect
-    Found 5 resource(s) to delete.
+    Found 2 resource(s) to delete.
 
-    [1/5] arn:aws:s3:::qwcepb-ci-cd-infrahouse-com-cloudfront-logs
-        Purpose: CloudFront access logs
+    [1/2] arn:aws:cloudfront::123456789012:distribution/E1A2B3C4D5E6F7
         created_by: infrahouse/terraform-aws-http-redirect
       Delete this resource? [y/n/q] [n]: y
+    [2/2] arn:aws:acm:us-west-2:123456789012:certificate/81365c06-...
+        created_by: infrahouse/terraform-aws-http-redirect
+      Delete this resource? [y/n/q] [n]: y
+    Deleting 2 resource(s) in dependency order.
+
+    [1/2] arn:aws:cloudfront::123456789012:distribution/E1A2B3C4D5E6F7
       Deleting ...
-      OK: S3Bucket deleted.
+      OK: CloudFrontDistribution deleted.
 
-    [2/5] arn:aws:acm:us-west-2:303467602807:certificate/81365c06-...
-        created_by: infrahouse/terraform-aws-http-redirect
-      Delete this resource? [y/n/q] [n]: y
+    [2/2] arn:aws:acm:us-west-2:123456789012:certificate/81365c06-...
+      Deleting ...
+      FAILED: Certificate arn:aws:acm:us-west-2:123456789012:certificate/81365c06-... in use.
+
+    1 resource(s) failed; retrying in 15 s.
+
+    Pass 2: retrying 1 resource(s).
+
+    [1/1] arn:aws:acm:us-west-2:123456789012:certificate/81365c06-...
       Deleting ...
       OK: ACMCertificate deleted.
 
-    Done. Deleted 5, failed 0, skipped 0.
+    Done. Deleted 2, already gone 0, deletion in progress 0, failed 0, skipped 0.
 
-Use ``--dry-run`` to preview what would be deleted, or ``--yes`` to skip prompts.
+Use ``--dry-run`` to see the order the resources would be deleted in, or ``--yes`` to skip prompts.
 
 ``ih-aws autoscaling``: autoscaling group helpers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
