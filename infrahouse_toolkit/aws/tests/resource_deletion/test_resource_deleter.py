@@ -4,9 +4,16 @@ from typing import List
 from unittest.mock import MagicMock
 
 import pytest
+from botocore.exceptions import EndpointConnectionError, WaiterError
+from infrahouse_core.aws import ASG
 from infrahouse_core.aws.exceptions import IHEFSMountTargetsTimeout, IHSecretNotFound
 
-from infrahouse_toolkit.aws.resource_deletion import DeletionState, ResourceDeleter
+from infrahouse_toolkit.aws.resource_deletion import (
+    NO_PROGRESS_SPAN,
+    DeletionState,
+    ResourceDeleter,
+)
+from infrahouse_toolkit.aws.resource_discovery import resource_for_arn
 from infrahouse_toolkit.aws.tests.resource_deletion.conftest import (
     ACCOUNT,
     ALARM_ARN,
@@ -68,29 +75,57 @@ def test_passes_back_off(session, clock) -> None:
     assert clock.sleeps == [15, 30, 60, 60]
 
 
-def test_stops_when_a_pass_deletes_nothing(session, clock) -> None:
-    """A pass that deletes nothing ends the run: the failure is kept, with its last error."""
+def test_lambda_security_group_is_retried_until_it_goes(session, clock) -> None:
+    """
+    The issue's Lambda case: the function goes in pass 1, and its security group fails until Lambda releases the
+    network interfaces.  Passes that delete nothing don't end the run.
+    """
+    function = resource()
+    group = resource(delete_effect=[_in_use(), _in_use(), _in_use(), None])
+    targets = [target(f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:pmm-raft", function), target(SG_ARN, group)]
+
+    _deleter(session, clock).delete(targets)
+
+    assert [t.state for t in targets] == [DeletionState.DELETED, DeletionState.DELETED]
+    assert group.delete.call_count == 4
+    assert clock.sleeps == [15, 30, 60]
+
+
+def test_stops_after_no_progress_span(session, clock) -> None:
+    """A resource that keeps failing is retried until nothing has changed for NO_PROGRESS_SPAN seconds."""
     stuck = resource(delete_effect=_in_use("still in use"))
-    targets = [target(ALARM_ARN, resource()), target(SG_ARN, stuck)]
+    targets = [target(SG_ARN, stuck)]
     lines: List[str] = []
 
-    _deleter(session, clock, lines=lines).delete(targets)
+    _deleter(session, clock, max_wait=3600, lines=lines).delete(targets)
 
-    assert stuck.delete.call_count == 2
-    assert clock.sleeps == [15]
-    assert targets[1].state is DeletionState.FAILED
-    assert targets[1].last_error == "still in use"
-    assert "Pass 2 deleted nothing; not retrying.\n" in lines
+    # Passes at 0, 15, 45, 105, then every 60 s; the one at 645 s is the first NO_PROGRESS_SPAN after the start.
+    assert sum(clock.sleeps) == 645
+    assert clock.sleeps[:4] == [15, 30, 60, 60]
+    assert stuck.delete.call_count == 13
+    assert targets[0].state is DeletionState.FAILED
+    assert targets[0].last_error == "still in use"
+    assert f"Nothing deleted for {NO_PROGRESS_SPAN} s; not retrying.\n" in lines
 
 
-def test_first_pass_without_progress_doesnt_wait(session, clock) -> None:
-    """When the first pass deletes nothing, there's no second pass and no waiting."""
+def test_progress_restarts_the_no_progress_span(session, clock) -> None:
+    """A resource that goes late in the run gives the others another NO_PROGRESS_SPAN."""
+    start = clock.now
+
+    def _late_delete():
+        if clock.now - start < 500:
+            raise _in_use()
+
+    late = resource(delete_effect=_late_delete)
     stuck = resource(delete_effect=_in_use())
+    targets = [target(ALARM_ARN, late), target(SG_ARN, stuck)]
 
-    _deleter(session, clock).delete([target(SG_ARN, stuck)])
+    _deleter(session, clock, max_wait=3600).delete(targets)
 
-    assert stuck.delete.call_count == 1
-    assert clock.sleeps == []
+    assert targets[0].state is DeletionState.DELETED
+    # The alarm goes in the pass at 525 s; the run ends at the first pass NO_PROGRESS_SPAN after that, at 1125 s.
+    assert sum(clock.sleeps) == 1125
+    assert stuck.delete.call_count == 21
 
 
 def test_stops_when_max_wait_is_used_up(session, clock) -> None:
@@ -297,6 +332,132 @@ def test_group_instances_are_waited_for(session, clients, clock) -> None:
     first_call = clients["ec2"].get_paginator.return_value.paginate.call_args_list[0]
     assert first_call.kwargs["Filters"][0]["Values"] == ["i-0aaaaaaaaaaaaaaaa", "i-0bbbbbbbbbbbbbbbb"]
     assert clock.sleeps == [15]
+
+
+def test_real_asg_is_force_deleted_and_its_instances_waited_for(session, clients, clock) -> None:
+    """
+    With infrahouse-core's ASG, as resource_for_arn() builds it from the ARN, the group is found by its name,
+    force-deleted, and its instances are waited for before the security group.
+    """
+    autoscaling = clients["autoscaling"]
+
+    def _describe(AutoScalingGroupNames):  # pylint: disable=invalid-name
+        if AutoScalingGroupNames != ["pmm-test"]:
+            return {"AutoScalingGroups": []}
+        return {
+            "AutoScalingGroups": [
+                {"AutoScalingGroupName": "pmm-test", "Instances": [{"InstanceId": "i-0aaaaaaaaaaaaaaaa"}], "Tags": []}
+            ]
+        }
+
+    autoscaling.describe_auto_scaling_groups.side_effect = _describe
+    _instance_states(clients, ["i-0aaaaaaaaaaaaaaaa"], [])
+    group = resource_for_arn(ASG_ARN, region=REGION, session=session)
+    targets = [target(ASG_ARN, group), target(SG_ARN, resource())]
+
+    _deleter(session, clock).delete(targets)
+
+    assert isinstance(group, ASG)
+    assert targets[0].state is DeletionState.DELETED
+    autoscaling.delete_auto_scaling_group.assert_called_once_with(AutoScalingGroupName="pmm-test", ForceDelete=True)
+    first_call = clients["ec2"].get_paginator.return_value.paginate.call_args_list[0]
+    assert first_call.kwargs["Filters"][0]["Values"] == ["i-0aaaaaaaaaaaaaaaa"]
+    assert clock.sleeps == [15]
+
+
+def test_instances_of_a_group_whose_delete_failed_arent_waited_for(session, clients, clock) -> None:
+    """A group whose delete() failed terminates nothing: its instances aren't waited for, and it is retried."""
+    clients["autoscaling"].describe_auto_scaling_groups.return_value = {
+        "AutoScalingGroups": [{"Instances": [{"InstanceId": "i-0aaaaaaaaaaaaaaaa"}]}]
+    }
+    group = resource(delete_effect=[client_error("ScalingActivityInProgress", "Scaling activity in progress"), None])
+    targets = [target(ASG_ARN, group), target(SG_ARN, resource())]
+
+    _deleter(session, clock, max_wait=0).delete(targets)
+
+    clients["ec2"].get_paginator.assert_not_called()
+    assert targets[0].state is DeletionState.FAILED
+    assert targets[1].state is DeletionState.DELETED
+
+
+def test_instances_of_a_group_being_deleted_are_waited_for(session, clients, clock) -> None:
+    """A group already being deleted is terminating its instances: they are waited for."""
+    clients["autoscaling"].describe_auto_scaling_groups.return_value = {
+        "AutoScalingGroups": [{"Status": "Delete in progress", "Instances": [{"InstanceId": "i-0aaaaaaaaaaaaaaaa"}]}]
+    }
+    _instance_states(clients, [])
+
+    _deleter(session, clock).delete([target(ASG_ARN, resource()), target(SG_ARN, resource())])
+
+    first_call = clients["ec2"].get_paginator.return_value.paginate.call_args_list[0]
+    assert first_call.kwargs["Filters"][0]["Values"] == ["i-0aaaaaaaaaaaaaaaa"]
+
+
+def test_waiter_error_fails_one_resource(session, clock) -> None:
+    """A WaiterError (a BotoCoreError) from delete() fails that resource; the next one is still deleted."""
+    error = WaiterError(
+        name="NetworkInterfaceAvailable",
+        reason="Waiter encountered a terminal failure state",
+        last_response={},
+    )
+    interface = resource(delete_effect=error)
+    after = resource()
+    targets = [
+        target(f"arn:aws:ec2:{REGION}:{ACCOUNT}:network-interface/eni-0123456789abcdef0", interface),
+        target(SG_ARN, after),
+    ]
+
+    _deleter(session, clock, max_wait=0).delete(targets)
+
+    after.delete.assert_called_once_with()
+    assert targets[0].state is DeletionState.FAILED
+    assert targets[0].last_error == str(error)
+
+
+def test_connection_error_in_exists_still_tries_delete(session, clock) -> None:
+    """A BotoCoreError from exists doesn't end the run: delete() is tried."""
+    unknown = MagicMock()
+    type(unknown).exists = property(MagicMock(side_effect=EndpointConnectionError(endpoint_url="https://ec2")))
+    targets = [target(SG_ARN, unknown)]
+
+    _deleter(session, clock).delete(targets)
+
+    unknown.delete.assert_called_once_with()
+    assert targets[0].state is DeletionState.DELETED
+
+
+def test_connection_error_in_deletion_check_still_tries_delete(session, clients, clock) -> None:
+    """A BotoCoreError while checking whether a group is being deleted doesn't end the run: delete() is tried."""
+    clients["autoscaling"].describe_auto_scaling_groups.side_effect = EndpointConnectionError(
+        endpoint_url="https://autoscaling"
+    )
+    group = resource()
+
+    _deleter(session, clock).delete([target(ASG_ARN, group)])
+
+    group.delete.assert_called_once_with()
+
+
+def test_instance_state_lookup_error_goes_on_and_retries_the_wait(session, clients, clock) -> None:
+    """If the instances' state can't be read, the pass goes on, and the next pass waits for them again."""
+    calls = []
+
+    def _paginate(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise EndpointConnectionError(endpoint_url="https://ec2")
+        return [{"Reservations": []}]
+
+    clients["ec2"].get_paginator.return_value.paginate.side_effect = _paginate
+    group = resource(delete_effect=[_in_use(), None])
+    lines: List[str] = []
+    targets = [target(INSTANCE_ARN, resource()), target(SG_ARN, group), target(ALARM_ARN, resource())]
+
+    _deleter(session, clock, lines=lines).delete(targets)
+
+    assert len(calls) == 2
+    assert all(t.state is DeletionState.DELETED for t in targets)
+    assert any(line.startswith("  Can't check the instances' state, going on:") for line in lines)
 
 
 def test_instance_wait_is_bounded_by_max_wait(session, clients, clock) -> None:
