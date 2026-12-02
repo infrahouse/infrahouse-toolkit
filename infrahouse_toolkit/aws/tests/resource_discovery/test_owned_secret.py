@@ -147,6 +147,31 @@ def test_denied_by_resource_policy_retries_as_owner(
     assert f"Deleting secret {SECRET_ARN} as its owner role {OWNER}" in caplog.text
 
 
+@pytest.mark.parametrize(
+    "owner",
+    [
+        f"arn:aws:iam::{ACCOUNT}:role/a/b/c",
+        f"arn:aws:iam::{ACCOUNT}:role/aws-reserved/sso.amazonaws.com/AWSReservedSSO_AWSAdministratorAccess_0123456789abcdef",
+        f"arn:aws:iam::{ACCOUNT}:role/aws-reserved/sso.amazonaws.com/us-west-2/AWSReservedSSO_ReadOnly_0123456789abcdef",
+    ],
+    ids=["path", "sso", "sso-regional"],
+)
+def test_owner_role_with_a_path_is_assumed(
+    session, secretsmanager, sts, owner_secretsmanager, owner_session_class, owner: str
+) -> None:
+    """
+    The module's owner tag is the creating role's ARN, path included: a secret created from an SSO session is
+    owned by a role under aws-reserved/sso.amazonaws.com/.  That exact ARN is assumed.
+    """
+    secretsmanager.delete_secret.side_effect = _error("AccessDeniedException", RESOURCE_POLICY_DENY)
+
+    OwnedSecret(SECRET_ARN, region=REGION, session=session, owner=owner).delete()
+
+    sts.assume_role.assert_called_once_with(RoleArn=owner, RoleSessionName=OWNER_SESSION_NAME)
+    owner_secretsmanager.delete_secret.assert_called_once_with(SecretId=SECRET_ARN, ForceDeleteWithoutRecovery=True)
+    owner_session_class.assert_called_once()
+
+
 def test_denied_by_resource_policy_without_force_retries_as_owner(
     session, secretsmanager, owner_secretsmanager, owner_session_class
 ) -> None:
