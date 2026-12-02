@@ -627,9 +627,10 @@ def resource_for_arn(
         queue_url = f"https://sqs.{arn_region}.amazonaws.com/{account}/{resource_id}"
         return SQSQueue(queue_url, region=arn_region, role_arn=role_arn, session=session)
 
-    # Auto Scaling
+    # Auto Scaling.  The resource ID is ``<uuid>:autoScalingGroupName/<name>``; ASG takes the name.
     if service == "autoscaling" and resource_type == "autoScalingGroup":
-        return ASG(resource_id, region=arn_region, role_arn=role_arn, session=session)
+        asg_name = resource_id.split("autoScalingGroupName/", 1)[-1]
+        return ASG(asg_name, region=arn_region, role_arn=role_arn, session=session)
 
     # CloudFront (global — no region in ARN)
     if service == "cloudfront":
