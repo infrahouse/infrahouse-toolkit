@@ -8,6 +8,7 @@ from botocore.exceptions import EndpointConnectionError, WaiterError
 from infrahouse_core.aws import ASG
 from infrahouse_core.aws.exceptions import IHEFSMountTargetsTimeout, IHSecretNotFound
 
+from infrahouse_toolkit.aws.exceptions import IHRootVolumeInUse
 from infrahouse_toolkit.aws.resource_deletion import DeletionState, ResourceDeleter
 from infrahouse_toolkit.aws.resource_discovery import resource_for_arn
 from infrahouse_toolkit.aws.tests.resource_deletion.conftest import (
@@ -201,11 +202,16 @@ def test_secret_not_found_counts_as_gone(session, clock) -> None:
         (TimeoutError("Executing timed out after 1800 seconds"), "Executing timed out after 1800 seconds"),
         (TimeoutError(), "TimeoutError"),
         (IHEFSMountTargetsTimeout("Mount targets still there"), "Mount targets still there"),
+        (
+            IHRootVolumeInUse("vol-0abcdef1234567890", "i-0123456789abcdef0", "running"),
+            "Volume vol-0abcdef1234567890 is the root volume of instance i-0123456789abcdef0, which is running: "
+            "terminate the instance first.",
+        ),
         (client_error("ResourceInUse", "Target group is in use"), "Target group is in use"),
     ],
 )
 def test_one_error_doesnt_stop_the_others(session, clock, error: Exception, message: str) -> None:
-    """ClientError, IHAWSException and TimeoutError fail one resource; the others are still deleted."""
+    """ClientError, IHAWSException (core's, or a toolkit error that is one) and TimeoutError fail one resource."""
     failing = resource(delete_effect=error)
     after = resource()
     targets = [target(DISTRIBUTION_ARN, failing), target(TOPIC_ARN, after)]
