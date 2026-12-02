@@ -108,9 +108,9 @@ Entry points are registered in `setup.py` `console_scripts`.
   (`OwnedSecret`'s owner-role session does). Core's `get_session(role_arn=..., session=...)` makes such a session,
   so `ih-aws` passes no `role_arn` with its session. `ih-aws autoscaling scale-in` (core's `ASGInstance` without
   `session=`) and `mark-unhealthy` (the toolkit's `aws/asg_instance.py`, `get_client()` without a session) don't use
-  the group's session: their clients keep botocore's default retries. The toolkit's wrappers create clients with `client()`: from the
-  session, or, without one, from boto3's default session with the configuration passed explicitly. botocore's
-  adaptive rate limiter is per client, not shared between clients
+  the group's session: their clients keep botocore's default retries. The toolkit's wrappers create clients with
+  `client()`: from the session, or, without one, from boto3's default session with the configuration passed
+  explicitly. botocore's adaptive rate limiter is per client, not shared between clients
 - `infrahouse_toolkit/aws/resource_discovery.py` — behind `ih-aws resources`: finds resources by tags with the
   Resource Groups Tagging API, plus IAM roles and auto scaling groups (`AutoScalingGroupFinder`) searched for
   directly, since the Tagging API misses them; `resource_for_arn()` maps an ARN to its infrahouse-core class. A
