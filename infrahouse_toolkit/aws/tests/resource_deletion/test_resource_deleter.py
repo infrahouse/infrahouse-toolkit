@@ -185,6 +185,23 @@ def test_exists_that_cant_be_read_still_tries_delete(session, clock) -> None:
     assert targets[0].state is DeletionState.DELETED
 
 
+def test_secret_scheduled_for_deletion_is_deleted_on_a_rerun(session, clock) -> None:
+    """
+    A secret an earlier run scheduled for deletion still exists, so a rerun tries it, and its forced delete
+    finishes the deletion.
+    """
+    secretsmanager = MagicMock()
+    secretsmanager.describe_secret.return_value = {"ARN": SECRET_ARN, "DeletedDate": "2026-12-01T00:00:00Z"}
+    secret_session = MagicMock()
+    secret_session.client.return_value = secretsmanager
+    targets = [target(SECRET_ARN, resource_for_arn(SECRET_ARN, session=secret_session))]
+
+    _deleter(session, clock).delete(targets)
+
+    assert targets[0].state is DeletionState.DELETED
+    secretsmanager.delete_secret.assert_called_once_with(SecretId=SECRET_ARN, ForceDeleteWithoutRecovery=True)
+
+
 def test_secret_not_found_counts_as_gone(session, clock) -> None:
     """A secret that disappears between discovery and deletion counts as gone."""
     secret = resource(delete_effect=IHSecretNotFound("Secret not found"))

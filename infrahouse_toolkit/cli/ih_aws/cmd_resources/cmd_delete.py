@@ -65,9 +65,24 @@ LOG = getLogger(__name__)
     help="Seconds the run may spend waiting, in all: for terminated instances, and between the passes that retry "
     "what failed.  0 makes one pass, without waiting.",
 )
+@click.option(
+    "--force-secrets/--no-force-secrets",
+    default=True,
+    show_default=True,
+    help="Delete Secrets Manager secrets without a recovery window (ForceDeleteWithoutRecovery), so that their "
+    "names can be used again at once.  --no-force-secrets schedules their deletion instead, with the 30-day "
+    "recovery window.",
+)
 @click.pass_context
-def cmd_delete(  # pylint: disable=too-many-arguments
-    ctx: click.Context, tags: tuple, service: str, environment: str, yes: bool, dry_run: bool, max_wait: int
+def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals
+    ctx: click.Context,
+    tags: tuple,
+    service: str,
+    environment: str,
+    yes: bool,
+    dry_run: bool,
+    max_wait: int,
+    force_secrets: bool,
 ) -> None:
     """
     Delete AWS resources matching the given tag filters.
@@ -105,6 +120,15 @@ def cmd_delete(  # pylint: disable=too-many-arguments
     (DeleteOnTermination) isn't deleted again.  KMS keys are
     scheduled for deletion, with a 7-day waiting period.
 
+    Secrets are deleted without a recovery window, also those an earlier
+    run scheduled for deletion (see --no-force-secrets).  When a secret's
+    own resource policy denies the delete (the infrahouse/secret/aws
+    module's policy denies account admins), the delete is retried once as
+    the role in the secret's owner tag, assumed with the --aws-profile
+    credentials.  Only an IAM role in the secret's own account
+    is assumed; if there is none, or it can't be assumed, the secret fails
+    with a message naming the role.
+
     Exit status: 1 if a resource's deletion failed, or if discovery failed; 0
     otherwise.  Resources declined at the prompt, resources already being
     deleted, resources with no class to delete them (listed as left) and
@@ -129,8 +153,16 @@ def cmd_delete(  # pylint: disable=too-many-arguments
 
     click.echo(f"Found {len(existing)} resource(s) to delete.\n")
 
+    tags_by_arn = {r["arn"]: r["tags"] for r in existing}
     plan = DeletionPlan(
-        existing, lambda arn: resource_for_arn(arn, region=aws_session.region_name, session=aws_session)
+        existing,
+        lambda arn: resource_for_arn(
+            arn,
+            region=aws_session.region_name,
+            session=aws_session,
+            tags=tags_by_arn[arn],
+            force_secrets=force_secrets,
+        ),
     )
     if dry_run:
         click.echo("Dry run — the resources would be deleted in this order:\n")

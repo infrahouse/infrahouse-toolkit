@@ -1,6 +1,9 @@
 """Tests for :func:`infrahouse_toolkit.aws.resource_discovery.resource_for_arn`."""
 
+from unittest.mock import MagicMock
+
 import pytest
+from botocore.exceptions import ClientError
 from infrahouse_core.aws import (
     ASG,
     ACMCertificate,
@@ -32,6 +35,8 @@ from infrahouse_core.aws import (
     Zone,
 )
 
+from infrahouse_toolkit.aws.exceptions import IHSecretOwnerRoleError
+from infrahouse_toolkit.aws.owned_secret import OwnedSecret
 from infrahouse_toolkit.aws.resource_discovery import (
     EBSVolume,
     ECSCapacityProvider,
@@ -45,6 +50,8 @@ from infrahouse_toolkit.aws.resource_discovery import (
     SecurityGroupWithLambdaCleanup,
     resource_for_arn,
 )
+
+SECRET_ARN = "arn:aws:secretsmanager:us-east-1:123456789012:secret:my-secret-AbCdEf"
 
 LISTENER_ARN = (
     "arn:aws:elasticloadbalancing:us-west-2:123456789012:listener/app/my-lb/50dc6c495c0c9188/f2f7dc8efc522ab2"
@@ -204,3 +211,40 @@ def test_resource_for_arn_auto_scaling_group_gets_the_group_name() -> None:
     # pylint: disable=protected-access
     assert resource._asg_name == "my-asg"
     assert resource._region == "us-west-2"
+
+
+def test_resource_for_arn_secret_gets_owner_tag_and_force() -> None:
+    """
+    A secret's class gets its owner tag, the role it retries a denied delete as, and whether to force:
+    --no-force-secrets schedules the deletion.
+    """
+    owner = "arn:aws:iam::123456789012:role/tester"
+    secretsmanager = MagicMock()
+    secretsmanager.describe_secret.return_value = {"ARN": SECRET_ARN}
+    secretsmanager.delete_secret.side_effect = ClientError(
+        {"Error": {"Code": "AccessDeniedException", "Message": "with an explicit deny in a resource-based policy"}},
+        "DeleteSecret",
+    )
+    sts = MagicMock()
+    sts.assume_role.side_effect = ClientError({"Error": {"Code": "AccessDenied", "Message": "denied"}}, "AssumeRole")
+    session = MagicMock()
+    session.client.side_effect = lambda service, **_: {"secretsmanager": secretsmanager, "sts": sts}[service]
+
+    secret = resource_for_arn(SECRET_ARN, session=session, tags={"owner": owner}, force_secrets=False)
+    with pytest.raises(IHSecretOwnerRoleError):
+        secret.delete()
+
+    assert isinstance(secret, OwnedSecret)
+    secretsmanager.delete_secret.assert_called_once_with(SecretId=SECRET_ARN)
+    assert sts.assume_role.call_args.kwargs["RoleArn"] == owner
+
+
+def test_resource_for_arn_secret_forced_by_default() -> None:
+    """Without tags or force_secrets, a secret is force-deleted and has no owner to retry as."""
+    session = MagicMock()
+
+    resource_for_arn(SECRET_ARN, session=session).delete()
+
+    session.client.return_value.delete_secret.assert_called_once_with(
+        SecretId=SECRET_ARN, ForceDeleteWithoutRecovery=True
+    )

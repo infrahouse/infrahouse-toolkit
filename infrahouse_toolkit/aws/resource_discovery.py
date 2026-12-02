@@ -42,7 +42,6 @@ from infrahouse_core.aws import (
     LambdaFunction,
     NATGateway,
     S3Bucket,
-    Secret,
     SecurityGroup,
     SNSTopic,
     SQSQueue,
@@ -51,6 +50,7 @@ from infrahouse_core.aws import (
 from tabulate import tabulate
 
 from infrahouse_toolkit.aws.ebs_volume import EBSVolume
+from infrahouse_toolkit.aws.owned_secret import OWNER_TAG, OwnedSecret
 
 LOG = getLogger(__name__)
 
@@ -464,8 +464,13 @@ class SecurityGroupWithLambdaCleanup(SecurityGroup):
 # ---------------------------------------------------------------------------
 
 
-def resource_for_arn(
-    arn: str, region: str = None, role_arn: str = None, session: boto3.Session = None
+def resource_for_arn(  # pylint: disable=too-many-arguments
+    arn: str,
+    region: str = None,
+    role_arn: str = None,
+    session: boto3.Session = None,
+    tags: Optional[Dict[str, str]] = None,
+    force_secrets: bool = True,
 ):  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements
     """
     Instantiate an ``infrahouse-core`` resource class for the given ARN.
@@ -476,6 +481,11 @@ def resource_for_arn(
     :param session: Authenticated boto3 session.  When provided the resource
         class uses this session for all API calls (e.g. inheriting
         ``--aws-profile`` credentials).
+    :param tags: The resource's tags, as discovery found them.  A secret's
+        ``owner`` tag is the role :class:`OwnedSecret` retries a delete as
+        when the secret's resource policy denies it.
+    :param force_secrets: Whether a secret's ``delete()`` deletes it without
+        a recovery window (``ForceDeleteWithoutRecovery``).
     :return: An infrahouse-core resource instance with ``exists`` / ``delete()``
         interface, or ``None`` when no matching class is available.
     """
@@ -558,7 +568,14 @@ def resource_for_arn(
 
     # Secrets Manager
     if service == "secretsmanager" and resource_type == "secret":
-        return Secret(arn, region=arn_region, role_arn=role_arn, session=session)
+        return OwnedSecret(
+            arn,
+            region=arn_region,
+            role_arn=role_arn,
+            session=session,
+            owner=(tags or {}).get(OWNER_TAG),
+            force=force_secrets,
+        )
 
     # CloudWatch Logs
     if service == "logs" and resource_type == "log-group":
