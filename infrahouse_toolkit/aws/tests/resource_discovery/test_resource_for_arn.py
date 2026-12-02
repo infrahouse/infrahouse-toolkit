@@ -192,3 +192,15 @@ def test_resource_for_arn_security_group_cleans_up_lambda_leftovers() -> None:
     resource = resource_for_arn("arn:aws:ec2:us-east-1:123456789012:security-group/sg-0abcdef1234567890")
     assert isinstance(resource, SecurityGroupWithLambdaCleanup)
     assert resource.group_id == "sg-0abcdef1234567890"
+
+
+def test_resource_for_arn_auto_scaling_group_gets_the_group_name() -> None:
+    """ASG takes the group name: the part after ``autoScalingGroupName/``, not the ARN's whole resource ID."""
+    resource = resource_for_arn(
+        "arn:aws:autoscaling:us-west-2:123456789012:autoScalingGroup:11111111-2222-3333-4444-555555555555:"
+        "autoScalingGroupName/my-asg"
+    )
+    assert isinstance(resource, ASG)
+    # pylint: disable=protected-access
+    assert resource._asg_name == "my-asg"
+    assert resource._region == "us-west-2"

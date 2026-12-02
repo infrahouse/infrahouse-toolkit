@@ -22,6 +22,28 @@ CREATED_BY = "infrahouse/terraform-aws-pmm-ecs"
 SG_ARN = "arn:aws:ec2:us-east-1:123456789012:security-group/sg-0abcdef1234567890"
 EFS_ARN = "arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-0123456789abcdef0"
 ALARM_ARN = "arn:aws:cloudwatch:us-east-1:123456789012:alarm:my-alarm"
+ELB_PREFIX = "arn:aws:elasticloadbalancing:us-east-1:123456789012"
+LB_ARN = f"{ELB_PREFIX}:loadbalancer/app/pmm/50dc6c495c0c9188"
+LISTENER_ARN = f"{ELB_PREFIX}:listener/app/pmm/50dc6c495c0c9188/f2f7dc8efc522ab2"
+TG_ARN = f"{ELB_PREFIX}:targetgroup/pmm-write/73e2d6bc24d8a067"
+ASG_ARN = (
+    "arn:aws:autoscaling:us-east-1:123456789012:autoScalingGroup:11111111-2222-3333-4444-555555555555:"
+    "autoScalingGroupName/pmm"
+)
+
+
+class _Clock:
+    """Monotonic time for the deleter, which moves only when it sleeps."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        """Move the clock."""
+        self.now += seconds
 
 
 def _tag_group(name: str, tags: dict) -> None:
@@ -90,10 +112,10 @@ def test_delete_security_group_in_use_prints_what_holds_it() -> None:
 
     result = _delete([SG_ARN], {SG_ARN: security_group})
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert f"FAILED: {message}" in result.output
     assert "has a dependent object" not in result.output
-    assert "Deleted 0, failed 1, skipped 0." in result.output
+    assert "Deleted 0, already gone 0, deletion in progress 0, failed 1, skipped 0." in result.output
 
 
 def test_delete_efs_mount_targets_timeout_is_a_failure_and_the_run_goes_on() -> None:
@@ -104,14 +126,154 @@ def test_delete_efs_mount_targets_timeout_is_a_failure_and_the_run_goes_on() -> 
 
     result = _delete([EFS_ARN, ALARM_ARN], {EFS_ARN: file_system, ALARM_ARN: alarm})
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert "FAILED: Mount targets of fs-0123456789abcdef0 still there" in result.output
     alarm.delete.assert_called_once_with()
-    assert "Deleted 1, failed 1, skipped 0." in result.output
+    assert "Deleted 1, already gone 0, deletion in progress 0, failed 1, skipped 0." in result.output
 
 
-def _delete(arns: list, resources: dict):
-    """Run ``resources delete -y`` over *arns*, with ``resource_for_arn`` returning *resources* by ARN."""
+def test_delete_goes_in_dependency_order() -> None:
+    """A target group is deleted after its listener and load balancer, whatever order discovery returns."""
+    calls = []
+    resources = {}
+    for arn in (TG_ARN, ALARM_ARN, LISTENER_ARN, LB_ARN):
+        resources[arn] = mock.MagicMock()
+        resources[arn].delete.side_effect = lambda arn=arn: calls.append(arn)
+
+    result = _delete([TG_ARN, ALARM_ARN, LISTENER_ARN, LB_ARN], resources)
+
+    assert result.exit_code == 0, result.output
+    assert calls == [LISTENER_ARN, LB_ARN, TG_ARN, ALARM_ARN]
+    assert "Deleted 4, already gone 0, deletion in progress 0, failed 0, skipped 0." in result.output
+
+
+def test_delete_retries_what_failed_and_ends_with_what_is_left() -> None:
+    """A failure is retried after a wait; what still fails is listed at the end with its last error."""
+    security_group = mock.MagicMock()
+    security_group.delete.side_effect = [
+        ClientError({"Error": {"Code": "DependencyViolation", "Message": "has a dependent object"}}, "DeleteSG"),
+        None,
+    ]
+    file_system = mock.MagicMock()
+    file_system.delete.side_effect = IHEFSMountTargetsTimeout("Mount targets of fs-0123456789abcdef0 still there")
+
+    sleep = mock.MagicMock()
+    result = _delete(
+        [SG_ARN, EFS_ARN, ALARM_ARN],
+        {SG_ARN: security_group, EFS_ARN: file_system, ALARM_ARN: mock.MagicMock()},
+        sleep=sleep,
+    )
+
+    assert result.exit_code == 1, result.output
+    assert security_group.delete.call_count == 2
+    # Retried until the default --max-wait of 900 s: passes at 0, 15, 45, then every 60 s up to 885 s.
+    assert file_system.delete.call_count == 17
+    assert [c.args for c in sleep.call_args_list[:3]] == [(15,), (30,), (60,)]
+    assert "Deleted 2, already gone 0, deletion in progress 0, failed 1, skipped 0." in result.output
+    assert result.output.endswith(f"Left (1):\n  {EFS_ARN}\n    Mount targets of fs-0123456789abcdef0 still there\n")
+
+
+def test_delete_max_wait_zero_makes_one_pass() -> None:
+    """With --max-wait 0, nothing is retried and nothing waits."""
+    security_group = mock.MagicMock()
+    security_group.delete.side_effect = ClientError(
+        {"Error": {"Code": "DependencyViolation", "Message": "has a dependent object"}}, "DeleteSG"
+    )
+
+    sleep = mock.MagicMock()
+    result = _delete(
+        [ALARM_ARN, SG_ARN], {SG_ARN: security_group, ALARM_ARN: mock.MagicMock()}, "--max-wait", "0", sleep=sleep
+    )
+
+    assert result.exit_code == 1, result.output
+    security_group.delete.assert_called_once_with()
+    sleep.assert_not_called()
+    assert "the --max-wait of 0 s is used up" in result.output
+
+
+def test_delete_dry_run_prints_the_order() -> None:
+    """--dry-run lists the resources in deletion order and deletes nothing."""
+    resources = {arn: mock.MagicMock() for arn in (TG_ARN, LISTENER_ARN, LB_ARN)}
+
+    result = _delete([TG_ARN, LISTENER_ARN, LB_ARN], resources, "--dry-run", yes=False)
+
+    assert result.exit_code == 0, result.output
+    assert result.output.index(f"1. {LISTENER_ARN}") < result.output.index(f"2. {LB_ARN}")
+    assert result.output.index(f"2. {LB_ARN}") < result.output.index(f"3. {TG_ARN}")
+    for resource in resources.values():
+        resource.delete.assert_not_called()
+
+
+def test_delete_interactive_asks_about_all_before_deleting() -> None:
+    """Every question comes before the first deletion; only the confirmed resources are deleted, in order."""
+    resources = {arn: mock.MagicMock() for arn in (TG_ARN, LISTENER_ARN, LB_ARN)}
+
+    result = _delete([TG_ARN, LISTENER_ARN, LB_ARN], resources, yes=False, answers="y\nn\ny\n")
+
+    assert result.exit_code == 0, result.output
+    assert result.output.rindex("Delete this resource?") < result.output.index("Deleting 2 resource(s)")
+    resources[LISTENER_ARN].delete.assert_called_once_with()
+    resources[LB_ARN].delete.assert_not_called()
+    resources[TG_ARN].delete.assert_called_once_with()
+    assert "Deleted 2, already gone 0, deletion in progress 0, failed 0, skipped 1." in result.output
+
+
+def test_delete_interactive_quit_deletes_nothing() -> None:
+    """``q`` quits before anything is deleted, even after a yes."""
+    resources = {arn: mock.MagicMock() for arn in (TG_ARN, LISTENER_ARN, LB_ARN)}
+
+    result = _delete([TG_ARN, LISTENER_ARN, LB_ARN], resources, yes=False, answers="y\nq\n")
+
+    assert result.exit_code == 0, result.output
+    assert "nothing was deleted" in result.output
+    for resource in resources.values():
+        resource.delete.assert_not_called()
+
+
+def test_delete_exit_status_is_0_when_deletion_is_in_progress() -> None:
+    """A group already being deleted is no failure: the run exits 0."""
+    session = mock.MagicMock()
+    session.client.return_value.describe_auto_scaling_groups.return_value = {
+        "AutoScalingGroups": [{"Status": "Delete in progress", "Instances": []}]
+    }
+    group = mock.MagicMock()
+
+    result = _delete([ASG_ARN], {ASG_ARN: group}, session=session)
+
+    assert result.exit_code == 0, result.output
+    group.delete.assert_not_called()
+    assert "deletion in progress 1, failed 0" in result.output
+
+
+def test_delete_exit_status_is_0_for_a_resource_without_class() -> None:
+    """A resource no class can delete is listed as left, but the run exits 0."""
+    result = _delete([ALARM_ARN, SG_ARN], {ALARM_ARN: mock.MagicMock(), SG_ARN: None})
+
+    assert result.exit_code == 0, result.output
+    assert f"Left (1):\n  {SG_ARN}\n    no resource class available\n" in result.output
+
+
+def _delete(
+    arns: list,
+    resources: dict,
+    *options: str,
+    yes: bool = True,
+    answers: str = None,
+    sleep: mock.MagicMock = None,
+    session: mock.MagicMock = None,
+):
+    """
+    Run ``resources delete`` over *arns*, with ``resource_for_arn`` returning *resources* by ARN.
+
+    :param options: More options for the command.
+    :param yes: Pass ``-y``.
+    :param answers: What the user types at the prompts.
+    :param sleep: Stands in for the deleter's sleep, so that no test waits.  It moves the deleter's clock.
+    :param session: The AWS session the command gets.
+    """
+    clock = _Clock()
+    sleep = sleep or mock.MagicMock()
+    sleep.side_effect = clock.sleep
     found = [{"arn": arn, "tags": {"created_by": CREATED_BY}, "exists": True} for arn in arns]
     # Patched on the module object: by dotted path, Python 3.10's mock resolves ih_aws.cmd_resources to the click
     # group of that name, not to the package.
@@ -119,6 +281,11 @@ def _delete(arns: list, resources: dict):
     with mock.patch.object(module, "find_resources_by_tags", return_value=found), mock.patch.object(
         module, "resource_for_arn", side_effect=lambda arn, **_: resources[arn]
     ), mock.patch("infrahouse_toolkit.cli.ih_aws.setup_logging"), mock.patch(
-        "infrahouse_toolkit.cli.ih_aws.get_aws_session"
+        "infrahouse_toolkit.cli.ih_aws.get_aws_session", return_value=session or mock.MagicMock()
+    ), mock.patch(
+        "infrahouse_toolkit.aws.resource_deletion.sleep", sleep
+    ), mock.patch(
+        "infrahouse_toolkit.aws.resource_deletion.monotonic", clock
     ):
-        return CliRunner().invoke(ih_aws, ["resources", "delete", "-t", f"created_by={CREATED_BY}", "-y"])
+        args = ["resources", "delete", "-t", f"created_by={CREATED_BY}", *options] + (["-y"] if yes else [])
+        return CliRunner().invoke(ih_aws, args, input=answers)

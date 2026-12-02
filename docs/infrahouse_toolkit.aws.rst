@@ -52,6 +52,14 @@ infrahouse\_toolkit.aws.exceptions module
    :undoc-members:
    :show-inheritance:
 
+infrahouse\_toolkit.aws.resource\_deletion module
+-------------------------------------------------
+
+.. automodule:: infrahouse_toolkit.aws.resource_deletion
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 infrahouse\_toolkit.aws.resource\_discovery module
 --------------------------------------------------
 
