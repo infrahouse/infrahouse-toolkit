@@ -192,9 +192,9 @@ for machine-readable output.
       until then they hold their volumes, network interfaces and security groups.
 
       What fails is retried in further passes, 15, 30, then every 60 seconds, until
-      a pass deletes nothing or --max-wait is used up.  A resource that is already
-      gone, or already being deleted, isn't deleted again.  The run ends with the
-      resources left and the last error for each.
+      nothing has been deleted for 10 minutes or --max-wait is used up. A resource
+      that is already gone, or already being deleted, isn't deleted again.  The run
+      ends with the resources left and the last error for each.
 
       By default the command asks about each resource, in deletion order, before
       deleting any; q quits without deleting anything.  Use --yes to skip prompts or
@@ -207,6 +207,11 @@ for machine-readable output.
       if it is still in use, the error names the network interfaces and the security
       groups that hold it.  KMS keys are scheduled for deletion, with a 7-day
       waiting period.
+
+      Exit status: 1 if a resource's deletion failed, or if discovery failed; 0
+      otherwise.  Resources declined at the prompt, resources already being deleted,
+      resources with no class to delete them (listed as left) and quitting with q
+      don't make it 1.
 
     Options:
       -t, --tag TEXT            Tag filter as key=value or just key (any value).
@@ -258,6 +263,10 @@ Interactively delete leftover resources from a Terraform module:
     Done. Deleted 2, already gone 0, deletion in progress 0, failed 0, skipped 0.
 
 Use ``--dry-run`` to see the order the resources would be deleted in, or ``--yes`` to skip prompts.
+
+The command exits with 1 if a resource's deletion failed (or if discovery failed), so a script or CI job can tell a
+clean run from one that left resources behind. Resources declined at the prompt, resources already being deleted,
+resources with no class to delete them (listed as left) and quitting with ``q`` exit with 0.
 
 ``ih-aws autoscaling``: autoscaling group helpers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

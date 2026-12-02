@@ -26,6 +26,24 @@ ELB_PREFIX = "arn:aws:elasticloadbalancing:us-east-1:123456789012"
 LB_ARN = f"{ELB_PREFIX}:loadbalancer/app/pmm/50dc6c495c0c9188"
 LISTENER_ARN = f"{ELB_PREFIX}:listener/app/pmm/50dc6c495c0c9188/f2f7dc8efc522ab2"
 TG_ARN = f"{ELB_PREFIX}:targetgroup/pmm-write/73e2d6bc24d8a067"
+ASG_ARN = (
+    "arn:aws:autoscaling:us-east-1:123456789012:autoScalingGroup:11111111-2222-3333-4444-555555555555:"
+    "autoScalingGroupName/pmm"
+)
+
+
+class _Clock:
+    """Monotonic time for the deleter, which moves only when it sleeps."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        """Move the clock."""
+        self.now += seconds
 
 
 def _tag_group(name: str, tags: dict) -> None:
@@ -94,7 +112,7 @@ def test_delete_security_group_in_use_prints_what_holds_it() -> None:
 
     result = _delete([SG_ARN], {SG_ARN: security_group})
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert f"FAILED: {message}" in result.output
     assert "has a dependent object" not in result.output
     assert "Deleted 0, already gone 0, deletion in progress 0, failed 1, skipped 0." in result.output
@@ -108,7 +126,7 @@ def test_delete_efs_mount_targets_timeout_is_a_failure_and_the_run_goes_on() -> 
 
     result = _delete([EFS_ARN, ALARM_ARN], {EFS_ARN: file_system, ALARM_ARN: alarm})
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert "FAILED: Mount targets of fs-0123456789abcdef0 still there" in result.output
     alarm.delete.assert_called_once_with()
     assert "Deleted 1, already gone 0, deletion in progress 0, failed 1, skipped 0." in result.output
@@ -146,10 +164,11 @@ def test_delete_retries_what_failed_and_ends_with_what_is_left() -> None:
         sleep=sleep,
     )
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert security_group.delete.call_count == 2
-    assert file_system.delete.call_count == 3
-    assert [c.args for c in sleep.call_args_list] == [(15,), (30,)]
+    # Retried until nothing has been deleted for 10 minutes: passes at 0, 15, 45, then every 60 s up to 645 s.
+    assert file_system.delete.call_count == 13
+    assert [c.args for c in sleep.call_args_list[:3]] == [(15,), (30,), (60,)]
     assert "Deleted 2, already gone 0, deletion in progress 0, failed 1, skipped 0." in result.output
     assert result.output.endswith(f"Left (1):\n  {EFS_ARN}\n    Mount targets of fs-0123456789abcdef0 still there\n")
 
@@ -166,7 +185,7 @@ def test_delete_max_wait_zero_makes_one_pass() -> None:
         [ALARM_ARN, SG_ARN], {SG_ARN: security_group, ALARM_ARN: mock.MagicMock()}, "--max-wait", "0", sleep=sleep
     )
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     security_group.delete.assert_called_once_with()
     sleep.assert_not_called()
     assert "the --max-wait of 0 s is used up" in result.output
@@ -211,8 +230,37 @@ def test_delete_interactive_quit_deletes_nothing() -> None:
         resource.delete.assert_not_called()
 
 
+def test_delete_exit_status_is_0_when_deletion_is_in_progress() -> None:
+    """A group already being deleted is no failure: the run exits 0."""
+    session = mock.MagicMock()
+    session.client.return_value.describe_auto_scaling_groups.return_value = {
+        "AutoScalingGroups": [{"Status": "Delete in progress", "Instances": []}]
+    }
+    group = mock.MagicMock()
+
+    result = _delete([ASG_ARN], {ASG_ARN: group}, session=session)
+
+    assert result.exit_code == 0, result.output
+    group.delete.assert_not_called()
+    assert "deletion in progress 1, failed 0" in result.output
+
+
+def test_delete_exit_status_is_0_for_a_resource_without_class() -> None:
+    """A resource no class can delete is listed as left, but the run exits 0."""
+    result = _delete([ALARM_ARN, SG_ARN], {ALARM_ARN: mock.MagicMock(), SG_ARN: None})
+
+    assert result.exit_code == 0, result.output
+    assert f"Left (1):\n  {SG_ARN}\n    no resource class available\n" in result.output
+
+
 def _delete(
-    arns: list, resources: dict, *options: str, yes: bool = True, answers: str = None, sleep: mock.MagicMock = None
+    arns: list,
+    resources: dict,
+    *options: str,
+    yes: bool = True,
+    answers: str = None,
+    sleep: mock.MagicMock = None,
+    session: mock.MagicMock = None,
 ):
     """
     Run ``resources delete`` over *arns*, with ``resource_for_arn`` returning *resources* by ARN.
@@ -220,8 +268,12 @@ def _delete(
     :param options: More options for the command.
     :param yes: Pass ``-y``.
     :param answers: What the user types at the prompts.
-    :param sleep: Stands in for the deleter's sleep, so that no test waits.
+    :param sleep: Stands in for the deleter's sleep, so that no test waits.  It moves the deleter's clock.
+    :param session: The AWS session the command gets.
     """
+    clock = _Clock()
+    sleep = sleep or mock.MagicMock()
+    sleep.side_effect = clock.sleep
     found = [{"arn": arn, "tags": {"created_by": CREATED_BY}, "exists": True} for arn in arns]
     # Patched on the module object: by dotted path, Python 3.10's mock resolves ih_aws.cmd_resources to the click
     # group of that name, not to the package.
@@ -229,9 +281,11 @@ def _delete(
     with mock.patch.object(module, "find_resources_by_tags", return_value=found), mock.patch.object(
         module, "resource_for_arn", side_effect=lambda arn, **_: resources[arn]
     ), mock.patch("infrahouse_toolkit.cli.ih_aws.setup_logging"), mock.patch(
-        "infrahouse_toolkit.cli.ih_aws.get_aws_session"
+        "infrahouse_toolkit.cli.ih_aws.get_aws_session", return_value=session or mock.MagicMock()
     ), mock.patch(
-        "infrahouse_toolkit.aws.resource_deletion.sleep", sleep or mock.MagicMock()
+        "infrahouse_toolkit.aws.resource_deletion.sleep", sleep
+    ), mock.patch(
+        "infrahouse_toolkit.aws.resource_deletion.monotonic", clock
     ):
         args = ["resources", "delete", "-t", f"created_by={CREATED_BY}", *options] + (["-y"] if yes else [])
         return CliRunner().invoke(ih_aws, args, input=answers)

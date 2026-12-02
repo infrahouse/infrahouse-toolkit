@@ -83,9 +83,9 @@ def cmd_delete(  # pylint: disable=too-many-arguments
     interfaces and security groups.
 
     What fails is retried in further passes, 15, 30, then every 60 seconds,
-    until a pass deletes nothing or --max-wait is used up.  A resource that
-    is already gone, or already being deleted, isn't deleted again.  The run
-    ends with the resources left and the last error for each.
+    until nothing has been deleted for 10 minutes or --max-wait is used up.
+    A resource that is already gone, or already being deleted, isn't deleted
+    again.  The run ends with the resources left and the last error for each.
 
     By default the command asks about each resource, in deletion order,
     before deleting any; q quits without deleting anything.  Use --yes to skip
@@ -98,6 +98,11 @@ def cmd_delete(  # pylint: disable=too-many-arguments
     deleted after removing them; if it is still in use, the error names the
     network interfaces and the security groups that hold it.  KMS keys are
     scheduled for deletion, with a 7-day waiting period.
+
+    Exit status: 1 if a resource's deletion failed, or if discovery failed; 0
+    otherwise.  Resources declined at the prompt, resources already being
+    deleted, resources with no class to delete them (listed as left) and
+    quitting with q don't make it 1.
     """
     tag_filters = build_tag_filters(tags, service, environment)
     if not tag_filters:
@@ -135,3 +140,5 @@ def cmd_delete(  # pylint: disable=too-many-arguments
         click.echo(f"Deleting {len(to_delete)} resource(s) in dependency order.\n")
         ResourceDeleter(aws_session, max_wait, click.echo).delete(to_delete)
     plan.summarize(click.echo)
+    if plan.failed:
+        sys.exit(1)

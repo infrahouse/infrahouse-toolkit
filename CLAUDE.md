@@ -108,11 +108,13 @@ Entry points are registered in `setup.py` `console_scripts`.
   by `DELETE_ORDER`, the one rank table, keyed on (service, resource type) as `parse_arn()` gives them (a type it
   doesn't name gets `DEFAULT_DELETE_RANK`): give a newly mapped type its rank there. `ResourceDeleter` deletes in that
   order, in passes: it waits for terminated instances (its own and those of deleted auto scaling groups) before going
-  past `EC2_INSTANCE_RANK`, retries failures with `PASS_DELAYS` backoff, and stops when a pass makes no progress or
-  `--max-wait` is used up. A resource whose `delete()` returned isn't retried; one that no longer `exists`, or an
-  auto scaling group / CloudFront distribution already being deleted, isn't deleted. `ClientError`,
-  `IHAWSException` and `TimeoutError` fail one resource, never the run. Its `sleep` / `monotonic` are module-level
-  (patched in tests) or injected
+  past `EC2_INSTANCE_RANK` (a group's instances only once its delete succeeded or is in progress), retries failures
+  with `PASS_DELAYS` backoff, and stops when no pass has made progress for `NO_PROGRESS_SPAN` seconds or `--max-wait`
+  is used up. A resource whose `delete()` returned isn't retried; one that no longer `exists`, or an auto scaling
+  group / CloudFront distribution already being deleted, isn't deleted. `ClientError`, `BotoCoreError` (e.g.
+  `WaiterError`), `IHAWSException` and `TimeoutError` fail one resource, never the run; an error in the deleter's own
+  lookups fails that lookup for the pass. Its `sleep` / `monotonic` are module-level (patched in tests) or injected.
+  The command exits 1 when any resource ends failed
 - `infrahouse_toolkit/github_runner/` — `RunnerRegistration`, behind `ih-github runner register`: runs the actions
   runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
   from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to
