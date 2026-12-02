@@ -15,6 +15,7 @@ from infrahouse_core.aws import get_aws_session
 from infrahouse_core.aws.config import AWSConfig
 from infrahouse_core.logging import setup_logging
 
+from infrahouse_toolkit.aws.client_config import AWSClientConfig
 from infrahouse_toolkit.cli.ih_aws.cmd_autoscaling import cmd_autoscaling
 from infrahouse_toolkit.cli.ih_aws.cmd_credentials import cmd_credentials
 from infrahouse_toolkit.cli.ih_aws.cmd_ecs import cmd_ecs
@@ -56,7 +57,11 @@ LOG = getLogger(__name__)
 @click.version_option()
 @click.pass_context
 def ih_aws(ctx, **kwargs):
-    """AWS helpers."""
+    """
+    AWS helpers.
+
+    Every AWS client the commands create retries a throttled call itself, in botocore's adaptive retry mode.
+    """
     setup_logging(debug=kwargs["debug"], quiet=not kwargs["verbose"])
     aws_profile = kwargs["aws_profile"]
     aws_region = kwargs["aws_region"]
@@ -65,7 +70,7 @@ def ih_aws(ctx, **kwargs):
     try:
         ctx.obj = {
             "debug": kwargs["debug"],
-            "aws_session": get_aws_session(aws_config, aws_profile, aws_region),
+            "aws_session": AWSClientConfig.apply(get_aws_session(aws_config, aws_profile, aws_region)),
             "aws_config": aws_config,
             "aws_profile": aws_profile,
             "aws_region": aws_region,
