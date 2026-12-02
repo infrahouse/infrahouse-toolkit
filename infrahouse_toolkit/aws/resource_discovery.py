@@ -1,6 +1,10 @@
 """
 AWS resource discovery via the Resource Groups Tagging API.
 
+The Tagging API misses some resources: IAM roles at times, and auto scaling
+groups always.  Those are searched for directly, with the IAM and the Auto
+Scaling APIs.
+
 Uses `infrahouse-core <https://pypi.org/project/infrahouse-core/>`_ resource
 classes for existence checks (``resource.exists``) and deletion
 (``resource.delete()``).  This module is thin orchestration — service-specific
@@ -21,15 +25,20 @@ from infrahouse_core.aws import (
     CloudFrontDistribution,
     CloudFrontFunction,
     CloudFrontResponseHeadersPolicy,
+    CloudWatchAlarm,
     CloudWatchLogGroup,
     DynamoDBTable,
     EC2Instance,
+    EFSFileSystem,
+    ELBListener,
+    ELBListenerRule,
     ELBLoadBalancer,
     ELBTargetGroup,
     EventBridgeRule,
     IAMInstanceProfile,
     IAMPolicy,
     IAMRole,
+    KMSKey,
     LambdaFunction,
     NATGateway,
     S3Bucket,
@@ -479,6 +488,27 @@ class ECSTaskDefinition:
         self._client.delete_task_definitions(taskDefinitions=[self._arn])
 
 
+class SecurityGroupWithLambdaCleanup(SecurityGroup):
+    """
+    A :class:`~infrahouse_core.aws.SecurityGroup` whose plain ``delete()``, as
+    ``ih-aws resources delete`` calls it, removes the network interfaces that
+    deleted Lambda functions left behind, and tries once more.  ``in-use``
+    interfaces are never touched.  A group still in use raises
+    :class:`~infrahouse_core.aws.exceptions.IHSecurityGroupInUse`, a
+    ``ClientError`` whose ``Error.Message`` names what holds the group.
+    """
+
+    def delete(self, *, remove_orphaned_lambda_enis: bool = True) -> None:
+        """
+        Delete the security group, removing orphaned Lambda network interfaces if they keep it in use.
+
+        :param remove_orphaned_lambda_enis: Delete the Lambda leftovers that keep the group in use.
+        :raises IHSecurityGroupInUse: If the group is still in use.
+        :raises ClientError: For other AWS API errors.
+        """
+        super().delete(remove_orphaned_lambda_enis=remove_orphaned_lambda_enis)
+
+
 # ---------------------------------------------------------------------------
 # ARN → infrahouse-core resource class mapping
 # ---------------------------------------------------------------------------
@@ -486,7 +516,7 @@ class ECSTaskDefinition:
 
 def resource_for_arn(
     arn: str, region: str = None, role_arn: str = None, session: boto3.Session = None
-):  # pylint: disable=too-many-return-statements,too-many-branches
+):  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements
     """
     Instantiate an ``infrahouse-core`` resource class for the given ARN.
 
@@ -514,7 +544,7 @@ def resource_for_arn(
         if resource_type == "instance":
             return EC2Instance(instance_id=resource_id, region=arn_region, role_arn=role_arn, session=session)
         if resource_type == "security-group":
-            return SecurityGroup(resource_id, region=arn_region, role_arn=role_arn, session=session)
+            return SecurityGroupWithLambdaCleanup(resource_id, region=arn_region, role_arn=role_arn, session=session)
         if resource_type == "natgateway":
             return NATGateway(resource_id, region=arn_region, role_arn=role_arn, session=session)
         if resource_type == "network-interface":
@@ -549,7 +579,24 @@ def resource_for_arn(
             return ELBLoadBalancer(arn, region=arn_region, role_arn=role_arn, session=session)
         if resource_type == "targetgroup":
             return ELBTargetGroup(arn, region=arn_region, role_arn=role_arn, session=session)
+        if resource_type == "listener":
+            return ELBListener(arn, region=arn_region, role_arn=role_arn, session=session)
+        if resource_type == "listener-rule":
+            return ELBListenerRule(arn, region=arn_region, role_arn=role_arn, session=session)
         return None
+
+    # EFS
+    if service == "elasticfilesystem" and resource_type == "file-system":
+        return EFSFileSystem(resource_id, region=arn_region, role_arn=role_arn, session=session)
+
+    # KMS (keys only; an alias is not a key)
+    if service == "kms" and resource_type == "key":
+        return KMSKey(resource_id, region=arn_region, role_arn=role_arn, session=session)
+
+    # CloudWatch alarms.  The ARN is ``...:alarm:<name>``, and the name may itself contain
+    # colons and slashes: parse_arn splits at the first colon only, so resource_id is the whole name.
+    if service == "cloudwatch" and resource_type == "alarm":
+        return CloudWatchAlarm(resource_id, region=arn_region, role_arn=role_arn, session=session)
 
     # Lambda
     if service == "lambda" and resource_type == "function":
@@ -660,6 +707,66 @@ def find_iam_roles_by_tag(session: boto3.Session, tag_key: str, tag_value: Optio
     return roles
 
 
+class AutoScalingGroupFinder:  # pylint: disable=too-few-public-methods
+    """
+    Find auto scaling groups by tags with the Auto Scaling API, which the
+    Resource Groups Tagging API doesn't return.
+
+    :param session: Authenticated boto3 session.  Its region is searched.
+    """
+
+    def __init__(self, session: boto3.Session):
+        self._session = session
+
+    def find(self, tag_filters: List[Dict]) -> List[Dict]:
+        """
+        Return the auto scaling groups that match all *tag_filters*.
+
+        The filters go to ``describe_auto_scaling_groups`` as server-side
+        ``Filters``, and are checked again on each group: the values of one
+        server-side filter are ORed, see :meth:`_api_filters`.
+
+        :param tag_filters: List of ``{"key": "<key>"}`` or
+            ``{"key": "<key>", "value": "<value>"}`` dicts, ANDed.
+        :return: List of dicts with ``arn``, ``tags``, and ``exists`` keys.
+        :raises ClientError: If the groups can't be described.
+        """
+        api_filters = self._api_filters(tag_filters)
+        paginator = self._session.client("autoscaling").get_paginator("describe_auto_scaling_groups")
+        groups: List[Dict] = []
+        for page in paginator.paginate(**({"Filters": api_filters} if api_filters else {})):
+            for group in page.get("AutoScalingGroups", []):
+                tags = {tag["Key"]: tag["Value"] for tag in group.get("Tags", [])}
+                if all(_tag_filter_matches(tags, tag_filter) for tag_filter in tag_filters):
+                    groups.append({"arn": group["AutoScalingGroupARN"], "tags": tags, "exists": True})
+        return groups
+
+    @staticmethod
+    def _api_filters(tag_filters: List[Dict]) -> List[Dict]:
+        """
+        Build the ``Filters`` of ``describe_auto_scaling_groups``.
+
+        ``key=value`` becomes ``tag:<key>``, and a key-only filter
+        ``tag-key``.  AWS ANDs different filters and ORs the values of one, so
+        each filter name is sent once, with all its values: a key-only filter
+        for several keys, or one key with two values, then returns a superset
+        of the groups that match, which :meth:`find` narrows down.
+
+        :param tag_filters: The tag filters, as for :meth:`find`.
+        :return: The ``Filters`` list, empty if there are no tag filters.
+        """
+        values_by_name: Dict[str, List[str]] = {}
+        for tag_filter in tag_filters:
+            if "value" in tag_filter:
+                name, value = f"tag:{tag_filter['key']}", tag_filter["value"]
+            else:
+                name, value = "tag-key", tag_filter["key"]
+            values = values_by_name.setdefault(name, [])
+            if value not in values:
+                values.append(value)
+        return [{"Name": name, "Values": values} for name, values in values_by_name.items()]
+
+
 def _check_exists(arn: str, region: str = None, session: boto3.Session = None) -> bool:
     """
     Check whether a resource still exists using its infrahouse-core class.
@@ -687,6 +794,31 @@ def _check_exists(arn: str, region: str = None, session: boto3.Session = None) -
         return False
 
 
+def _is_default_listener_rule(arn: str, region: str = None, session: boto3.Session = None) -> bool:
+    """
+    Check whether an ARN is a load balancer listener's default rule.
+
+    AWS doesn't delete a default rule on its own; it goes with its listener.
+    ``ELBListenerRule.delete()`` on one does nothing, and it ``exists`` until
+    the listener is deleted.
+
+    :param arn: Amazon Resource Name.
+    :param region: AWS region override.
+    :param session: Authenticated boto3 session.
+    :return: ``True`` for a default rule.  ``False`` for anything else, and
+        for a rule that can't be described: like :func:`_check_exists`, a
+        rule that can't be checked is kept.
+    """
+    resource = resource_for_arn(arn, region=region, session=session)
+    if not isinstance(resource, ELBListenerRule):
+        return False
+    try:
+        return resource.is_default
+    except ClientError as exc:
+        LOG.debug("Error checking whether %s is a default rule: %s", arn, exc)
+        return False
+
+
 def _tag_filter_matches(tags: Dict[str, str], tag_filter: Dict) -> bool:
     """Check whether a resource's tags satisfy a single filter.
 
@@ -708,9 +840,14 @@ def find_resources_by_tags(  # pylint: disable=too-many-locals
     """
     Find all resources matching one or more tag key/value pairs.
 
-    Uses the Resource Groups Tagging API with supplemental direct IAM
-    enumeration.  When multiple tag filters are provided they are
-    combined with AND logic.
+    Uses the Resource Groups Tagging API, with supplemental direct IAM
+    role and auto scaling group searches.  When multiple tag filters are
+    provided they are combined with AND logic.  A resource found more
+    than once is listed once.
+
+    With *verify*, a load balancer listener's default rule is left out:
+    it is deleted with its listener, not on its own, so it is neither
+    something to delete nor something left over.
 
     Each filter dict must contain ``"key"`` and may contain ``"value"``.
     When ``"value"`` is omitted the filter matches any resource that
@@ -738,6 +875,13 @@ def find_resources_by_tags(  # pylint: disable=too-many-locals
                 resources.append(role)
                 seen_arns.add(role["arn"])
 
+    # The Tagging API doesn't return auto scaling groups — search directly.
+    LOG.info("Searching auto scaling groups directly ...")
+    for group in AutoScalingGroupFinder(session).find(tag_filters):
+        if group["arn"] not in seen_arns:
+            resources.append(group)
+            seen_arns.add(group["arn"])
+
     api_tag_filters = []
     for tag_filter in tag_filters:
         api_filter = {"Key": tag_filter["key"]}
@@ -751,7 +895,11 @@ def find_resources_by_tags(  # pylint: disable=too-many-locals
             arn = mapping["ResourceARN"]
             if arn in seen_arns:
                 continue
+            seen_arns.add(arn)
             exists = _check_exists(arn, region=region, session=session) if verify else True
+            if exists and verify and _is_default_listener_rule(arn, region=region, session=session):
+                LOG.info("Leaving out %s: a listener's default rule is deleted with its listener.", arn)
+                continue
             resources.append(
                 {
                     "arn": arn,
@@ -759,7 +907,6 @@ def find_resources_by_tags(  # pylint: disable=too-many-locals
                     "exists": exists,
                 }
             )
-            seen_arns.add(arn)
 
     return resources
 

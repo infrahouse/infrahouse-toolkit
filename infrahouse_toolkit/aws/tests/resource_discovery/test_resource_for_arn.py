@@ -8,15 +8,20 @@ from infrahouse_core.aws import (
     CloudFrontDistribution,
     CloudFrontFunction,
     CloudFrontResponseHeadersPolicy,
+    CloudWatchAlarm,
     CloudWatchLogGroup,
     DynamoDBTable,
     EC2Instance,
+    EFSFileSystem,
+    ELBListener,
+    ELBListenerRule,
     ELBLoadBalancer,
     ELBTargetGroup,
     EventBridgeRule,
     IAMInstanceProfile,
     IAMPolicy,
     IAMRole,
+    KMSKey,
     LambdaFunction,
     NATGateway,
     S3Bucket,
@@ -37,7 +42,16 @@ from infrahouse_toolkit.aws.resource_discovery import (
     LaunchTemplate,
     NetworkInterface,
     SecurityGroupRule,
+    SecurityGroupWithLambdaCleanup,
     resource_for_arn,
+)
+
+LISTENER_ARN = (
+    "arn:aws:elasticloadbalancing:us-west-2:123456789012:listener/app/my-lb/50dc6c495c0c9188/f2f7dc8efc522ab2"
+)
+LISTENER_RULE_ARN = (
+    "arn:aws:elasticloadbalancing:us-west-2:123456789012:"
+    "listener-rule/app/my-lb/50dc6c495c0c9188/f2f7dc8efc522ab2/9683b2d02a6cabee"
 )
 
 
@@ -64,6 +78,11 @@ from infrahouse_toolkit.aws.resource_discovery import (
             "arn:aws:elasticloadbalancing:us-west-2:123456789012:targetgroup/my-tg/50dc6c495c0c9188",
             ELBTargetGroup,
         ),
+        (LISTENER_ARN, ELBListener),
+        (LISTENER_RULE_ARN, ELBListenerRule),
+        ("arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab", KMSKey),
+        ("arn:aws:cloudwatch:us-east-1:123456789012:alarm:my-alarm", CloudWatchAlarm),
+        ("arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-0123456789abcdef0", EFSFileSystem),
         ("arn:aws:lambda:us-east-1:123456789012:function:my-func", LambdaFunction),
         ("arn:aws:dynamodb:us-east-1:123456789012:table/my-table", DynamoDBTable),
         ("arn:aws:secretsmanager:us-east-1:123456789012:secret:my-secret-AbCdEf", Secret),
@@ -119,6 +138,12 @@ def test_resource_for_arn_returns_correct_class(arn: str, expected_class: type) 
         # Unsupported EC2 sub-types
         "arn:aws:ec2:us-east-1:123456789012:vpc/vpc-12345",
         "arn:aws:ec2:us-east-1:123456789012:subnet/subnet-12345",
+        # A KMS alias is not a key
+        "arn:aws:kms:us-east-1:123456789012:alias/my-key",
+        # CloudWatch resources other than alarms
+        "arn:aws:cloudwatch::123456789012:dashboard/my-dashboard",
+        # EFS access points go with their file system
+        "arn:aws:elasticfilesystem:us-east-1:123456789012:access-point/fsap-0123456789abcdef0",
         # Unsupported service
         "arn:aws:redshift:us-east-1:123456789012:cluster:my-cluster",
     ],
@@ -126,3 +151,44 @@ def test_resource_for_arn_returns_correct_class(arn: str, expected_class: type) 
 def test_resource_for_arn_returns_none_for_unsupported(arn: str) -> None:
     """Unsupported ARNs return None."""
     assert resource_for_arn(arn) is None
+
+
+@pytest.mark.parametrize(
+    "arn, identifier, expected",
+    [
+        # KMSKey takes the key ID.
+        (
+            "arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+            "key_id",
+            "1234abcd-12ab-34cd-56ef-1234567890ab",
+        ),
+        # CloudWatchAlarm takes the name, which can contain colons and slashes.
+        (
+            "arn:aws:cloudwatch:us-east-1:123456789012:alarm:TargetTracking-my-asg-AlarmHigh-1a2b:cpu/high",
+            "alarm_name",
+            "TargetTracking-my-asg-AlarmHigh-1a2b:cpu/high",
+        ),
+        # ELBListener and ELBListenerRule take the full ARN.
+        (LISTENER_ARN, "listener_arn", LISTENER_ARN),
+        (LISTENER_RULE_ARN, "rule_arn", LISTENER_RULE_ARN),
+        # EFSFileSystem takes the file system ID.
+        (
+            "arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-0123456789abcdef0",
+            "file_system_id",
+            "fs-0123456789abcdef0",
+        ),
+    ],
+)
+def test_resource_for_arn_passes_identifier(arn: str, identifier: str, expected: str) -> None:
+    """Each class gets the identifier its constructor expects, in the ARN's region."""
+    resource = resource_for_arn(arn)
+    assert getattr(resource, identifier) == expected
+    # pylint: disable=protected-access
+    assert resource._region == arn.split(":")[3]
+
+
+def test_resource_for_arn_security_group_cleans_up_lambda_leftovers() -> None:
+    """A security group comes as the SecurityGroup whose delete() removes orphaned Lambda interfaces."""
+    resource = resource_for_arn("arn:aws:ec2:us-east-1:123456789012:security-group/sg-0abcdef1234567890")
+    assert isinstance(resource, SecurityGroupWithLambdaCleanup)
+    assert resource.group_id == "sg-0abcdef1234567890"

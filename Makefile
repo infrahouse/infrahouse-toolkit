@@ -180,7 +180,7 @@ plan-fixtures: ## regenerate the Terraform plan fixtures of ih-plan publish's te
 # The integration test (IH-192) boots a jumphost with a toolkit candidate in AWS and checks it; see "Integration test"
 # in packaging/README.md. KEEP_AFTER=1 keeps the resources, TOOLKIT_VERSION=<version> tests that candidate instead of
 # the newest one. It runs in a virtualenv of its own, from tests/integration/requirements.txt: pytest-infrahouse needs
-# isort 8, which the pylint in requirements_dev.txt doesn't allow. INTEGRATION_PYTHON makes it, 3.10 or newer.
+# isort 8, which the pylint in requirements_dev.txt doesn't allow. INTEGRATION_PYTHON makes it, 3.11 or newer.
 TEST_REGION ?= us-west-2
 TEST_ROLE ?= arn:aws:iam::303467602807:role/toolkit-tester
 INTEGRATION_PYTHON ?= python3
@@ -189,8 +189,8 @@ KEEP_AFTER ?=
 TOOLKIT_VERSION ?=
 
 $(INTEGRATION_VENV)/.installed: tests/integration/requirements.txt
-	@$(INTEGRATION_PYTHON) -c 'import sys; sys.exit(sys.version_info < (3, 10))' \
-		|| { echo "$(INTEGRATION_PYTHON) is older than 3.10. Run with INTEGRATION_PYTHON=<python 3.10 or newer>."; exit 1; }
+	@$(INTEGRATION_PYTHON) -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
+		|| { echo "$(INTEGRATION_PYTHON) is older than 3.11. Run with INTEGRATION_PYTHON=<python 3.11 or newer>."; exit 1; }
 	$(INTEGRATION_PYTHON) -m venv $(INTEGRATION_VENV)
 	$(INTEGRATION_VENV)/bin/pip install --quiet --upgrade "pip ~= 26.1"
 	$(INTEGRATION_VENV)/bin/pip install --quiet -r tests/integration/requirements.txt
@@ -289,7 +289,7 @@ release-major: ## Release a major version (MAJOR.0.0)
 # python3 of ubuntu-24.04. It's no part of the package. uv runs in its directory, so its header names short paths.
 .PHONY: lock
 lock: ## Regenerate requirements.lock from requirements.txt, and packaging/homebrew/requirements.lock
-	uv pip compile --universal --python-version 3.10 --generate-hashes --quiet requirements.txt -o requirements.lock
+	uv pip compile --universal --python-version 3.11 --generate-hashes --quiet requirements.txt -o requirements.lock
 	cd packaging/homebrew && uv pip compile --universal --python-version 3.12 --generate-hashes --quiet \
 		requirements.in -o requirements.lock
 

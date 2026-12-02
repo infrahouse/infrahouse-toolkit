@@ -116,6 +116,9 @@ then you can get credentials for a specific profile.
 
 ``ih-aws resources`` finds AWS resources by tag key/value pairs using the
 `Resource Groups Tagging API <https://docs.aws.amazon.com/resourcegroupstagging/latest/APIReference/overview.html>`_.
+The Tagging API doesn't return auto scaling groups and sometimes misses IAM roles, so those are also searched for
+with the Auto Scaling and IAM APIs. A load balancer listener's default rule is not listed (unless ``--no-verify`` is
+given): AWS deletes it with its listener, never on its own.
 
 ``ih-aws resources list``: list tagged resources
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -127,17 +130,22 @@ then you can get credentials for a specific profile.
 
       List AWS resources matching the given tag filters.
 
+      Auto scaling groups are found with the Auto Scaling API, since the Resource
+      Groups Tagging API doesn't return them.  Unless --no-verify is given, a load
+      balancer listener's default rule isn't listed: it is deleted with its
+      listener.
+
     Options:
-      -t, --tag TEXT                Tag filter in key=value format.  May be
-                                    repeated; multiple tags use AND logic.
-      --service TEXT                Shorthand for --tag service=VALUE.
-      --environment TEXT            Shorthand for --tag environment=VALUE.
-      -o, --output [table|json|arns]
-                                    Output format.  [default: table]
-      --no-verify                   Skip per-resource existence checks (faster,
-                                    may show stale entries).
-      --no-tags                     Hide tags column in table output.
-      --help                        Show this message and exit.
+      -t, --tag TEXT                  Tag filter as key=value or just key (any
+                                      value).  May be repeated; multiple tags use
+                                      AND logic.
+      --service TEXT                  Shorthand for --tag service=VALUE.
+      --environment TEXT              Shorthand for --tag environment=VALUE.
+      -o, --output [table|json|arns]  Output format.  [default: table]
+      --no-verify                     Skip per-resource existence checks (faster,
+                                      may show stale entries).
+      --no-tags                       Hide tags column in table output.
+      --help                          Show this message and exit.
 
 Find all resources created by a specific Terraform module:
 
@@ -177,16 +185,24 @@ for machine-readable output.
       By default the command prompts interactively for each resource. Use --yes
       to skip prompts or --dry-run to preview without deleting.
 
+      Auto scaling groups are found with the Auto Scaling API, since the Resource
+      Groups Tagging API doesn't return them.  A load balancer listener's default
+      rule isn't listed: it is deleted with its listener. A security group that
+      orphaned Lambda network interfaces keep in use is deleted after removing them;
+      if it is still in use, the error names the network interfaces and the security
+      groups that hold it.  KMS keys are scheduled for deletion, with a 7-day
+      waiting period.
+
     Options:
-      -t, --tag TEXT       Tag filter in key=value format.  May be repeated;
-                           multiple tags use AND logic.
-      --service TEXT       Shorthand for --tag service=VALUE.
-      --environment TEXT   Shorthand for --tag environment=VALUE.
-      -y, --yes            Non-interactive mode -- delete all matching resources
-                           without prompting.
-      --dry-run            Show what would be deleted without actually deleting
-                           anything.
-      --help               Show this message and exit.
+      -t, --tag TEXT      Tag filter as key=value or just key (any value).  May be
+                          repeated; multiple tags use AND logic.
+      --service TEXT      Shorthand for --tag service=VALUE.
+      --environment TEXT  Shorthand for --tag environment=VALUE.
+      -y, --yes           Non-interactive mode -- delete all matching resources
+                          without prompting.
+      --dry-run           Show what would be deleted without actually deleting
+                          anything.
+      --help              Show this message and exit.
 
 Interactively delete leftover resources from a Terraform module:
 

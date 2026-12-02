@@ -99,6 +99,11 @@ Entry points are registered in `setup.py` `console_scripts`.
 - `infrahouse_toolkit/cli/utils.py` — Subprocess execution, S3 mounting, retry logic, dependency checking
 - `infrahouse_toolkit/cli/exceptions.py` — Custom `IHCLIError` exception hierarchy
 - `infrahouse_toolkit/aws/` — AWS utility classes and their tests
+- `infrahouse_toolkit/aws/resource_discovery.py` — behind `ih-aws resources`: finds resources by tags with the
+  Resource Groups Tagging API, plus IAM roles and auto scaling groups (`AutoScalingGroupFinder`) searched for
+  directly, since the Tagging API misses them; `resource_for_arn()` maps an ARN to its infrahouse-core class. A
+  listener's default rule is left out of verified results (it goes with its listener), and security groups come as
+  `SecurityGroupWithLambdaCleanup`, whose plain `delete()` removes orphaned Lambda network interfaces
 - `infrahouse_toolkit/github_runner/` — `RunnerRegistration`, behind `ih-github runner register`: runs the actions
   runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
   from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to

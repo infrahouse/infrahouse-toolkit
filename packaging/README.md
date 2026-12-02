@@ -220,7 +220,7 @@ make test-integration
 ```
 
 It runs in a virtualenv of its own, `.venv-integration`, which the target makes from
-`tests/integration/requirements.txt` with `INTEGRATION_PYTHON` (`python3` by default, 3.10 or newer): pytest-infrahouse
+`tests/integration/requirements.txt` with `INTEGRATION_PYTHON` (`python3` by default, 3.11 or newer): pytest-infrahouse
 needs isort 8, which the pylint in `requirements_dev.txt` doesn't allow.
 
 ## macOS tarball
