@@ -99,6 +99,19 @@ from infrahouse_toolkit.aws.resource_discovery import parse_arn
                 "resource_id": "app/my-lb/50dc6c495c0c9188",
             },
         ),
+        # CloudWatch alarm — colon separator; the name keeps its own colons and slashes
+        (
+            "arn:aws:cloudwatch:us-east-1:123456789012:alarm:TargetTracking-my-asg-AlarmHigh-1a2b:cpu/high",
+            {
+                "partition": "aws",
+                "service": "cloudwatch",
+                "region": "us-east-1",
+                "account": "123456789012",
+                "resource": "alarm:TargetTracking-my-asg-AlarmHigh-1a2b:cpu/high",
+                "resource_type": "alarm",
+                "resource_id": "TargetTracking-my-asg-AlarmHigh-1a2b:cpu/high",
+            },
+        ),
     ],
 )
 def test_parse_arn(arn: str, expected: dict) -> None:

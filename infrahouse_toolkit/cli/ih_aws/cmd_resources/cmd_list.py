@@ -74,6 +74,11 @@ def cmd_list(  # pylint: disable=too-many-arguments
 ) -> None:
     """
     List AWS resources matching the given tag filters.
+
+    Auto scaling groups are found with the Auto Scaling API, since the
+    Resource Groups Tagging API doesn't return them.  Unless --no-verify is
+    given, a load balancer listener's default rule isn't listed: it is
+    deleted with its listener.
     """
     tag_filters = build_tag_filters(tags, service, environment)
     if not tag_filters:

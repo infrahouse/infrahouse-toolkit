@@ -11,6 +11,7 @@ from logging import getLogger
 
 import click
 from botocore.exceptions import ClientError
+from infrahouse_core.aws.exceptions import IHEFSMountTargetsTimeout
 
 from infrahouse_toolkit.aws.resource_discovery import (
     find_resources_by_tags,
@@ -53,7 +54,7 @@ LOG = getLogger(__name__)
     help="Show what would be deleted without actually deleting anything.",
 )
 @click.pass_context
-def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches
+def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches,too-many-statements
     ctx: click.Context, tags: tuple, service: str, environment: str, yes: bool, dry_run: bool
 ) -> None:
     """
@@ -61,6 +62,14 @@ def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals,too-many-b
 
     By default the command prompts interactively for each resource.
     Use ``--yes`` to skip prompts or ``--dry-run`` to preview without deleting.
+
+    Auto scaling groups are found with the Auto Scaling API, since the
+    Resource Groups Tagging API doesn't return them.  A load balancer
+    listener's default rule isn't listed: it is deleted with its listener.
+    A security group that orphaned Lambda network interfaces keep in use is
+    deleted after removing them; if it is still in use, the error names the
+    network interfaces and the security groups that hold it.  KMS keys are
+    scheduled for deletion, with a 7-day waiting period.
     """
     tag_filters = build_tag_filters(tags, service, environment)
     if not tag_filters:
@@ -125,6 +134,9 @@ def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals,too-many-b
         except ClientError as exc:
             error_msg = exc.response.get("Error", {}).get("Message", str(exc))
             click.echo(f"  FAILED: {error_msg}\n")
+            failed_count += 1
+        except IHEFSMountTargetsTimeout as exc:
+            click.echo(f"  FAILED: {exc}\n")
             failed_count += 1
 
     click.echo(f"Done. Deleted {deleted_count}, failed {failed_count}, skipped {skipped_count}.")
