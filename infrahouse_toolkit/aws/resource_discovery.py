@@ -50,6 +50,8 @@ from infrahouse_core.aws import (
 )
 from tabulate import tabulate
 
+from infrahouse_toolkit.aws.ebs_volume import EBSVolume
+
 LOG = getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -215,58 +217,6 @@ class NetworkInterface:
             waiter = self._client.get_waiter("network_interface_available")
             waiter.wait(NetworkInterfaceIds=[self._eni_id])
         self._client.delete_network_interface(NetworkInterfaceId=self._eni_id)
-
-
-class EBSVolume:
-    """Minimal wrapper for EBS volumes."""
-
-    def __init__(self, volume_id: str, region: str = None, session: boto3.Session = None):
-        self._volume_id = volume_id
-        self._region = region
-        self._session = session
-        self._client_instance = None
-
-    @property
-    def _client(self):
-        """Lazy-initialise the EC2 client."""
-        if self._client_instance is None:
-            self._client_instance = (self._session or boto3).client("ec2", region_name=self._region)
-        return self._client_instance
-
-    def _describe(self) -> Optional[Dict]:
-        """Return the volume description dict or ``None`` if not found."""
-        try:
-            resp = self._client.describe_volumes(VolumeIds=[self._volume_id])
-            volumes = resp.get("Volumes", [])
-            return volumes[0] if volumes else None
-        except ClientError as exc:
-            if exc.response["Error"]["Code"] == "InvalidVolume.NotFound":
-                return None
-            raise
-
-    @property
-    def exists(self) -> bool:
-        """Return ``True`` if the volume still exists and is not deleted."""
-        info = self._describe()
-        if info is None:
-            return False
-        return info.get("State") != "deleted"
-
-    def delete(self) -> None:
-        """Detach (if attached) and delete the volume."""
-        info = self._describe()
-        if info is None:
-            return
-        if info.get("State") == "in-use":
-            for attachment in info.get("Attachments", []):
-                self._client.detach_volume(
-                    VolumeId=self._volume_id,
-                    InstanceId=attachment["InstanceId"],
-                    Force=True,
-                )
-            waiter = self._client.get_waiter("volume_available")
-            waiter.wait(VolumeIds=[self._volume_id])
-        self._client.delete_volume(VolumeId=self._volume_id)
 
 
 class SecurityGroupRule:
