@@ -245,8 +245,10 @@ for machine-readable output.
                                       recovery window (ForceDeleteWithoutRecovery),
                                       so that their names can be used again at once.
                                       --no-force-secrets schedules their deletion
-                                      instead, with the 30-day recovery window.
-                                      [default: force-secrets]
+                                      instead, with the 30-day recovery window; a
+                                      secret already scheduled for deletion then
+                                      counts as deletion in progress.  [default:
+                                      force-secrets]
       --help                          Show this message and exit.
 
 Interactively delete leftover resources from a Terraform module:

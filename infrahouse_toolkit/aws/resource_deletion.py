@@ -21,6 +21,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from infrahouse_core.aws.exceptions import IHAWSException, IHSecretNotFound
 
+from infrahouse_toolkit.aws.owned_secret import OwnedSecret
 from infrahouse_toolkit.aws.resource_discovery import parse_arn
 
 LOG = getLogger(__name__)
@@ -293,11 +294,12 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
 
     Each pass tries the resources left, in :class:`DeletionPlan` order.  Before a resource's ``delete()``, a
     resource that no longer ``exists`` counts as already gone, and an auto scaling group or a CloudFront
-    distribution that is already being deleted counts as in progress: neither is deleted again.  A resource whose
-    ``delete()`` returned is not tried again, so a delete that AWS completes in the background (a KMS key's
-    scheduled deletion, a force-deleted group) doesn't loop.  Errors (``ClientError``, ``BotoCoreError`` such as a
-    ``WaiterError``, ``IHAWSException``, ``TimeoutError``) fail that resource only; it is tried again in the next
-    pass.  An error in the deleter's own lookups fails that lookup for this pass, never the run.
+    distribution that is already being deleted, or a secret scheduled for deletion when secrets aren't forced,
+    counts as in progress: none is deleted again.  A resource whose ``delete()`` returned is not tried again, so a
+    delete that AWS completes in the background (a KMS key's scheduled deletion, a force-deleted group) doesn't
+    loop.  Errors (``ClientError``, ``BotoCoreError`` such as a ``WaiterError``, ``IHAWSException``,
+    ``TimeoutError``) fail that resource only; it is tried again in the next pass.  An error in the deleter's own
+    lookups fails that lookup for this pass, never the run.
 
     Before going on past the EC2 instances, a pass waits until the instances that were terminated (by this run,
     or by the auto scaling groups it deleted or found being deleted) are ``terminated``: until then they hold their
@@ -445,8 +447,9 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
     def _in_progress(self, target: DeletionTarget) -> bool:
         """
         Whether AWS is already deleting the resource, for the types whose deletion takes a while and can't be
-        asked for again: an auto scaling group (its ``Status``), a CloudFront distribution.  ``False`` when that
-        can't be told: then ``delete()`` is tried.
+        asked for again: an auto scaling group (its ``Status``), a CloudFront distribution, and a secret scheduled
+        for deletion when secrets aren't forced (a forced delete finishes a scheduled one).  ``False`` when that
+        can't be told, e.g. when a secret's resource policy denies ``DescribeSecret``: then ``delete()`` is tried.
         """
         parsed = parse_arn(target.arn) or {}
         key = (parsed.get("service"), parsed.get("resource_type"))
@@ -455,6 +458,8 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
                 return self._group_deletion_in_progress(target.arn)
             if key == ("cloudfront", "distribution"):
                 return self._distribution_deletion_in_progress(parsed["resource_id"])
+            if isinstance(target.resource, OwnedSecret) and not target.resource.force:
+                return target.resource.deletion_scheduled
         except (ClientError, BotoCoreError) as exc:
             LOG.debug("Can't tell whether %s is being deleted: %s", target.arn, exc)
         return False

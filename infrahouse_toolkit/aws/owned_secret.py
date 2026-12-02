@@ -75,6 +75,14 @@ class OwnedSecret(Secret):
         """
         return "DeletedDate" in self._client().describe_secret(SecretId=self.name)
 
+    @property
+    def force(self) -> bool:
+        """
+        Whether ``delete()`` deletes without a recovery window by default.  Without it, a secret already scheduled
+        for deletion has nothing left to do: its deletion is in progress.
+        """
+        return self._force
+
     def delete(self, force: Optional[bool] = None, recovery_window_days: Optional[int] = None) -> None:
         """
         Delete the secret; when its resource policy denies that, retry once as its owner role.

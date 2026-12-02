@@ -331,6 +331,25 @@ def test_delete_secret_whose_owner_role_cant_be_assumed_fails_naming_the_role() 
     assert "Deleted 1, already gone 0, deletion in progress 0, failed 1, skipped 0." in result.output
 
 
+def test_delete_no_force_secrets_reports_a_scheduled_secret_as_in_progress() -> None:
+    """
+    With --no-force-secrets, a rerun over a secret an earlier run scheduled for deletion reports it as deletion in
+    progress, not as deleted, and doesn't call DeleteSecret.
+    """
+    secretsmanager = mock.MagicMock()
+    secretsmanager.describe_secret.return_value = {"ARN": SECRET_ARN, "DeletedDate": "2026-12-01T00:00:00Z"}
+    profile = mock.MagicMock()
+    profile.client.return_value = secretsmanager
+    secret = OwnedSecret(SECRET_ARN, region="us-east-1", session=profile, owner=OWNER_ROLE, force=False)
+
+    result = _delete([SECRET_ARN], {SECRET_ARN: secret}, "--no-force-secrets")
+
+    assert result.exit_code == 0, result.output
+    assert "Deletion already in progress." in result.output
+    assert "Deleted 0, already gone 0, deletion in progress 1, failed 0, skipped 0." in result.output
+    secretsmanager.delete_secret.assert_not_called()
+
+
 def _delete(
     arns: list,
     resources: dict,

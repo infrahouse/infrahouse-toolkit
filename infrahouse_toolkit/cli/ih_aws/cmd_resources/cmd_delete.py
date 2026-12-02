@@ -71,7 +71,7 @@ LOG = getLogger(__name__)
     show_default=True,
     help="Delete Secrets Manager secrets without a recovery window (ForceDeleteWithoutRecovery), so that their "
     "names can be used again at once.  --no-force-secrets schedules their deletion instead, with the 30-day "
-    "recovery window.",
+    "recovery window; a secret already scheduled for deletion then counts as deletion in progress.",
 )
 @click.pass_context
 def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals
