@@ -17,7 +17,10 @@ class IHAWSException(IHException):
 
 class IHRootVolumeInUse(IHAWSException, IHCoreAWSException):
     """
-    An EBS volume is the root volume of an instance that isn't terminating, so it can't be detached.
+    An EBS volume is the root volume of an instance that isn't terminated, so it can't be detached.
+
+    While the instance is ``shutting-down``, the volume is released (or deleted, with ``DeleteOnTermination``)
+    once it terminates: try again later.  In any other state, the instance has to be terminated first.
 
     It is also infrahouse-core's ``IHAWSException``, the error ``ResourceDeleter`` fails one resource on.
 
@@ -30,7 +33,10 @@ class IHRootVolumeInUse(IHAWSException, IHCoreAWSException):
         self.volume_id = volume_id
         self.instance_id = instance_id
         self.instance_state = instance_state
+        if instance_state == "shutting-down":
+            action = "wait for it to terminate"
+        else:
+            action = "terminate the instance first"
         super().__init__(
-            f"Volume {volume_id} is the root volume of instance {instance_id}, which is {instance_state}: "
-            f"terminate the instance first."
+            f"Volume {volume_id} is the root volume of instance {instance_id}, which is {instance_state}: {action}."
         )

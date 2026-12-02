@@ -106,10 +106,11 @@ Entry points are registered in `setup.py` `console_scripts`.
   `SecurityGroupWithLambdaCleanup`, whose plain `delete()` removes orphaned Lambda network interfaces
 - `infrahouse_toolkit/aws/ebs_volume.py` — `EBSVolume`, what `resource_for_arn()` gives for a volume. `delete()`
   force-detaches a data volume; a root volume (attachment `Device` == the instance's `RootDeviceName`) can't be
-  detached: it waits for a `shutting-down` instance (`instance_terminated`) and raises `IHRootVolumeInUse` (also
-  core's `IHAWSException`) otherwise. A volume EC2 deletes itself (`DeleteOnTermination` on a terminated instance, or
-  `deleting`) is waited for (`volume_deleted`), never deleted. Its waits share one bound, `wait_timeout` (default
-  `EBS_WAIT_TIMEOUT`), outside `--max-wait`; `monotonic` is module-level (patched in tests)
+  detached: while its instance isn't terminated (`shutting-down` included) it raises `IHRootVolumeInUse` (also
+  core's `IHAWSException`) at once, never waiting for the instance: `ResourceDeleter`'s passes retry it within
+  `--max-wait`. A volume EC2 deletes itself (`DeleteOnTermination` on a terminated instance, or `deleting`) is waited
+  for (`volume_deleted`), never deleted; a released one for `volume_available`. That one wait is bounded by
+  `wait_timeout` (default `EBS_WAIT_TIMEOUT`)
 - `infrahouse_toolkit/aws/resource_deletion.py` — behind `ih-aws resources delete`: `DeletionPlan` sorts resources by
   `DELETE_ORDER`, the one rank table, keyed on (service, resource type) as `parse_arn()` gives them (a type it doesn't
   name gets `DEFAULT_DELETE_RANK`): give a newly mapped type its rank there. `ResourceDeleter` deletes in that order, in

@@ -207,6 +207,11 @@ def test_secret_not_found_counts_as_gone(session, clock) -> None:
             "Volume vol-0abcdef1234567890 is the root volume of instance i-0123456789abcdef0, which is running: "
             "terminate the instance first.",
         ),
+        (
+            IHRootVolumeInUse("vol-0abcdef1234567890", "i-0123456789abcdef0", "shutting-down"),
+            "Volume vol-0abcdef1234567890 is the root volume of instance i-0123456789abcdef0, which is shutting-down: "
+            "wait for it to terminate.",
+        ),
         (client_error("ResourceInUse", "Target group is in use"), "Target group is in use"),
     ],
 )

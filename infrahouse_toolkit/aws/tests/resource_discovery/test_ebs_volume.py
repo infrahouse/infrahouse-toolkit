@@ -2,7 +2,6 @@
 
 from collections import defaultdict
 from typing import Dict, List, Optional
-from unittest import mock
 from unittest.mock import MagicMock
 
 import pytest
@@ -144,22 +143,41 @@ def test_delete_data_volume(
     mock_ec2_client.delete_volume.assert_called_once_with(VolumeId=VOLUME_ID)
 
 
-@pytest.mark.parametrize("instance_state", ["pending", "running", "stopping", "stopped"])
-def test_delete_root_volume_of_live_instance(
-    vol: EBSVolume, mock_ec2_client: MagicMock, waiters: Dict[str, MagicMock], instance_state: str
+@pytest.mark.parametrize(
+    "instance_state, action",
+    [
+        ("pending", "terminate the instance first"),
+        ("running", "terminate the instance first"),
+        ("stopping", "terminate the instance first"),
+        ("stopped", "terminate the instance first"),
+        ("shutting-down", "wait for it to terminate"),
+    ],
+)
+@pytest.mark.parametrize("delete_on_termination", [False, True])
+def test_delete_root_volume_of_instance_not_terminated(
+    vol: EBSVolume,
+    mock_ec2_client: MagicMock,
+    waiters: Dict[str, MagicMock],
+    instance_state: str,
+    action: str,
+    delete_on_termination: bool,
 ) -> None:
-    """A root volume of an instance that isn't terminating can't be detached: the error names the instance."""
-    mock_ec2_client.describe_volumes.return_value = _volume("in-use", [_attachment(ROOT_DEVICE, True)])
+    """
+    A root volume of an instance that isn't terminated can't be detached: raise at once, naming the instance and
+    what to do.  Nothing is waited for, not even a shutting-down instance: the caller retries later.
+    """
+    mock_ec2_client.describe_volumes.return_value = _volume("in-use", [_attachment(ROOT_DEVICE, delete_on_termination)])
     mock_ec2_client.describe_instances.return_value = _instance(instance_state)
 
     with pytest.raises(IHRootVolumeInUse) as exc_info:
         vol.delete()
 
+    assert exc_info.value.volume_id == VOLUME_ID
     assert exc_info.value.instance_id == INSTANCE_ID
     assert exc_info.value.instance_state == instance_state
-    assert INSTANCE_ID in str(exc_info.value)
-    assert VOLUME_ID in str(exc_info.value)
-    assert instance_state in str(exc_info.value)
+    assert str(exc_info.value) == (
+        f"Volume {VOLUME_ID} is the root volume of instance {INSTANCE_ID}, which is {instance_state}: {action}."
+    )
     # ResourceDeleter fails one resource on infrahouse-core's IHAWSException.
     assert isinstance(exc_info.value, IHAWSException)
     mock_ec2_client.detach_volume.assert_not_called()
@@ -167,53 +185,48 @@ def test_delete_root_volume_of_live_instance(
     assert not waiters
 
 
-def test_delete_root_volume_of_terminating_instance_deleted_with_it(
-    vol: EBSVolume, mock_ec2_client: MagicMock, waiters: Dict[str, MagicMock]
+@pytest.mark.parametrize(
+    "delete_on_termination, waiter, deleted_by_us",
+    [(True, "volume_deleted", False), (False, "volume_available", True)],
+)
+def test_delete_root_volume_retried_once_instance_terminated(  # pylint: disable=too-many-arguments
+    vol: EBSVolume,
+    mock_ec2_client: MagicMock,
+    waiters: Dict[str, MagicMock],
+    delete_on_termination: bool,
+    waiter: str,
+    deleted_by_us: bool,
 ) -> None:
     """
-    A root volume with DeleteOnTermination of a shutting-down instance: wait for the instance to terminate, then
-    for EC2 to delete the volume.  It is never detached nor deleted by us.
+    The first try, while the instance is shutting down, fails; the retry, once it is terminated, succeeds: EC2
+    deletes the volume with DeleteOnTermination, otherwise it is deleted once available.  Never detached.
     """
-    mock_ec2_client.describe_volumes.return_value = _volume("in-use", [_attachment(ROOT_DEVICE, True)])
-    mock_ec2_client.describe_instances.return_value = _instance("shutting-down")
+    mock_ec2_client.describe_volumes.return_value = _volume("in-use", [_attachment(ROOT_DEVICE, delete_on_termination)])
+    mock_ec2_client.describe_instances.side_effect = [_instance("shutting-down"), _instance("terminated")]
 
+    with pytest.raises(IHRootVolumeInUse):
+        vol.delete()
+    assert not waiters
     vol.delete()
 
-    waiters["instance_terminated"].wait.assert_called_once_with(InstanceIds=[INSTANCE_ID], WaiterConfig=_config())
-    waiters["volume_deleted"].wait.assert_called_once_with(VolumeIds=[VOLUME_ID], WaiterConfig=_config())
-    assert "volume_available" not in waiters
+    waiters[waiter].wait.assert_called_once_with(VolumeIds=[VOLUME_ID], WaiterConfig=_config())
+    assert "instance_terminated" not in waiters
     mock_ec2_client.detach_volume.assert_not_called()
-    mock_ec2_client.delete_volume.assert_not_called()
+    assert mock_ec2_client.delete_volume.called is deleted_by_us
 
 
-def test_delete_root_volume_of_terminating_instance_kept_after_it(
-    vol: EBSVolume, mock_ec2_client: MagicMock, waiters: Dict[str, MagicMock]
+@pytest.mark.parametrize("delete_on_termination, waiter", [(True, "volume_deleted"), (False, "volume_available")])
+def test_delete_volume_wait_runs_out(
+    vol: EBSVolume,
+    mock_ec2_client: MagicMock,
+    waiters: Dict[str, MagicMock],
+    delete_on_termination: bool,
+    waiter: str,
 ) -> None:
-    """
-    A root volume without DeleteOnTermination of a shutting-down instance: wait for the instance to terminate,
-    then for the volume to be available, then delete it.  It is never detached.
-    """
-    mock_ec2_client.describe_volumes.return_value = _volume("in-use", [_attachment(ROOT_DEVICE, False)])
-    mock_ec2_client.describe_instances.return_value = _instance("shutting-down")
-
-    vol.delete()
-
-    waiters["instance_terminated"].wait.assert_called_once_with(InstanceIds=[INSTANCE_ID], WaiterConfig=_config())
-    waiters["volume_available"].wait.assert_called_once_with(VolumeIds=[VOLUME_ID], WaiterConfig=_config())
-    assert "volume_deleted" not in waiters
-    mock_ec2_client.detach_volume.assert_not_called()
-    mock_ec2_client.delete_volume.assert_called_once_with(VolumeId=VOLUME_ID)
-
-
-def test_delete_root_volume_instance_doesnt_terminate_in_time(
-    vol: EBSVolume, mock_ec2_client: MagicMock, waiters: Dict[str, MagicMock]
-) -> None:
-    """The instance_terminated wait running out fails the delete; the volume is left alone."""
-    mock_ec2_client.describe_volumes.return_value = _volume("in-use", [_attachment(ROOT_DEVICE, False)])
-    mock_ec2_client.describe_instances.return_value = _instance("shutting-down")
-    waiters["instance_terminated"].wait.side_effect = WaiterError(
-        name="InstanceTerminated", reason="Max attempts exceeded", last_response={}
-    )
+    """A volume wait that runs out fails the delete; the volume is left alone."""
+    mock_ec2_client.describe_volumes.return_value = _volume("in-use", [_attachment(ROOT_DEVICE, delete_on_termination)])
+    mock_ec2_client.describe_instances.return_value = _instance("terminated")
+    waiters[waiter].wait.side_effect = WaiterError(name=waiter, reason="Max attempts exceeded", last_response={})
 
     with pytest.raises(WaiterError):
         vol.delete()
@@ -299,26 +312,22 @@ def test_delete_deleted_volume(vol: EBSVolume, mock_ec2_client: MagicMock, waite
     mock_ec2_client.delete_volume.assert_not_called()
 
 
-def test_delete_waits_share_one_bound(mock_ec2_client: MagicMock, waiters: Dict[str, MagicMock]) -> None:
-    """delete()'s waits together take at most wait_timeout: a later wait gets what an earlier one left."""
+def test_delete_wait_bounded_by_wait_timeout(mock_ec2_client: MagicMock, waiters: Dict[str, MagicMock]) -> None:
+    """delete()'s wait checks every EBS_WAIT_DELAY seconds for up to wait_timeout."""
     vol = EBSVolume(VOLUME_ID, region="us-east-1", wait_timeout=120)
     vol._client_instance = mock_ec2_client
-    mock_ec2_client.describe_volumes.return_value = _volume("in-use", [_attachment(ROOT_DEVICE, True)])
-    mock_ec2_client.describe_instances.return_value = _instance("shutting-down")
+    mock_ec2_client.describe_volumes.return_value = _volume("in-use", [_attachment(DATA_DEVICE)])
+    mock_ec2_client.describe_instances.return_value = _instance("running")
 
-    # delete() starts at 1000; the first wait starts then, the second 100 s later.
-    with mock.patch("infrahouse_toolkit.aws.ebs_volume.monotonic", side_effect=[1000.0, 1000.0, 1100.0]):
-        vol.delete()
+    vol.delete()
 
-    waiters["instance_terminated"].wait.assert_called_once_with(
-        InstanceIds=[INSTANCE_ID], WaiterConfig=_config(120 // EBS_WAIT_DELAY)
+    waiters["volume_available"].wait.assert_called_once_with(
+        VolumeIds=[VOLUME_ID], WaiterConfig=_config(120 // EBS_WAIT_DELAY)
     )
-    # 20 s left: two checks, 15 s apart.
-    waiters["volume_deleted"].wait.assert_called_once_with(VolumeIds=[VOLUME_ID], WaiterConfig=_config(2))
 
 
 def test_delete_wait_checks_at_least_once(mock_ec2_client: MagicMock, waiters: Dict[str, MagicMock]) -> None:
-    """With the bound used up, a wait still checks once, without sleeping."""
+    """With a wait_timeout of 0, the wait still checks once, without sleeping."""
     vol = EBSVolume(VOLUME_ID, region="us-east-1", wait_timeout=0)
     vol._client_instance = mock_ec2_client
     mock_ec2_client.describe_volumes.return_value = _volume("deleting")
