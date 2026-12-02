@@ -60,7 +60,10 @@ def ih_aws(ctx, **kwargs):
     """
     AWS helpers.
 
-    Every AWS client the commands create retries a throttled call itself, in botocore's adaptive retry mode.
+    AWS clients created from the session that --aws-profile and --aws-region give retry a throttled call
+    themselves, in botocore's adaptive retry mode, 10 attempts in all.  This overrides AWS_RETRY_MODE,
+    AWS_MAX_ATTEMPTS and the retry settings in the AWS config file.  autoscaling scale-in and autoscaling
+    mark-unhealthy don't use that session: their clients keep botocore's default retries.
     """
     setup_logging(debug=kwargs["debug"], quiet=not kwargs["verbose"])
     aws_profile = kwargs["aws_profile"]
