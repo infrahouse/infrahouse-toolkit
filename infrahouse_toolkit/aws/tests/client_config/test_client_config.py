@@ -5,6 +5,7 @@ A client's retry configuration is what ``client.meta.config.retries`` says: boto
 handler from it.
 """
 
+import inspect
 from typing import Callable
 from unittest import mock
 
@@ -58,6 +59,10 @@ def test_session_resources_are_adaptive(plain_session) -> None:
     assert _retries(plain_session.resource("dynamodb").meta.client) == ADAPTIVE
 
 
+@pytest.mark.skipif(
+    "session" not in inspect.signature(get_client).parameters,
+    reason="get_client() and get_resource() take session= since infrahouse-core 1.7.0",
+)
 def test_core_get_client_and_get_resource_with_session(plain_session) -> None:
     """infrahouse-core's get_client() and get_resource() use a given session as it is, without role_arn."""
     AWSClientConfig.apply(plain_session)
