@@ -78,7 +78,8 @@ def cmd_list(  # pylint: disable=too-many-arguments
     Auto scaling groups are found with the Auto Scaling API, since the
     Resource Groups Tagging API doesn't return them.  Unless --no-verify is
     given, a load balancer listener's default rule isn't listed: it is
-    deleted with its listener.
+    deleted with its listener.  Nor are a VPC's default security group, main
+    route table and default network ACL: they are deleted with the VPC.
     """
     tag_filters = build_tag_filters(tags, service, environment)
     if not tag_filters:

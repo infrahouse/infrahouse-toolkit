@@ -118,7 +118,9 @@ then you can get credentials for a specific profile.
 `Resource Groups Tagging API <https://docs.aws.amazon.com/resourcegroupstagging/latest/APIReference/overview.html>`_.
 The Tagging API doesn't return auto scaling groups and sometimes misses IAM roles, so those are also searched for
 with the Auto Scaling and IAM APIs. A load balancer listener's default rule is not listed (unless ``--no-verify`` is
-given): AWS deletes it with its listener, never on its own.
+given): AWS deletes it with its listener, never on its own. Nor are a VPC's default security group, main route table
+and default network ACL, told apart by EC2's own markers (the group's name ``default``, the main association, the
+ACL's ``IsDefault``), not by their tags: EC2 deletes them with their VPC.
 
 ``ih-aws resources list``: list tagged resources
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -133,7 +135,8 @@ given): AWS deletes it with its listener, never on its own.
       Auto scaling groups are found with the Auto Scaling API, since the Resource
       Groups Tagging API doesn't return them.  Unless --no-verify is given, a load
       balancer listener's default rule isn't listed: it is deleted with its
-      listener.
+      listener.  Nor are a VPC's default security group, main route table and
+      default network ACL: they are deleted with the VPC.
 
     Options:
       -t, --tag TEXT                  Tag filter as key=value or just key (any
@@ -184,22 +187,30 @@ for machine-readable output.
 
       Resources are deleted in dependency order, dependents first: auto scaling
       groups (force-deleted, with their instances), ECS services and clusters, EC2
-      instances, Lambda functions, EMR Serverless applications, listener rules and
-      listeners, load balancers, target groups, EFS file systems, network
-      interfaces, volumes, security group rules and security groups, launch
-      templates and key pairs, then IAM and everything else, KMS keys last.  Before
-      going on past the instances, the command waits for the instances it terminated
-      to reach the terminated state: until then they hold their volumes, network
-      interfaces and security groups.
+      instances, Lambda functions, EMR Serverless applications, RDS clusters and
+      instances, listener rules and listeners, load balancers, target groups, EFS
+      file systems, VPC endpoints and flow logs, NAT gateways, network interfaces,
+      volumes, security group rules and security groups, DB subnet groups, elastic
+      IPs, internet gateways, subnets, route tables, VPCs, launch templates and key
+      pairs, then IAM and everything else, KMS keys last.  Before going on past the
+      instances, the command waits for the instances it terminated to reach the
+      terminated state: until then they hold their volumes, network interfaces and
+      security groups.
 
       What fails is retried in further passes, 15, 30, then every 60 seconds, until
       nothing is left to retry or --max-wait is used up: raise --max-wait to outwait
-      a slow dependency, such as the network interfaces of a deleted Lambda
-      function.  A resource that is already gone, or already being deleted, isn't
-      deleted again.  The run ends with the resources left and the last error for
-      each.  A throttled AWS call ("Rate exceeded") is retried by the AWS client
-      itself, with backoff, up to 10 attempts in all (botocore's adaptive retry
-      mode), before it fails a resource.
+      a slow dependency, such as the network interfaces of a deleted Lambda function
+      or an RDS instance being deleted.  A resource that is already gone, or already
+      being deleted, isn't deleted again.  A failure that waiting can't fix isn't
+      retried: it is reported at once, with the reason, and the run ends when
+      nothing else is left to retry.  Those are a VPC's default security group
+      (CannotDelete), deletion protection, a secret whose owner role can't be
+      assumed or is denied the delete too, and a security group that an RDS instance
+      or an EC2 instance holds when the run doesn't delete it and it isn't being
+      deleted.  Any other failure is retried.  The run ends with the resources left
+      and the last error for each.  A throttled AWS call ("Rate exceeded") is
+      retried by the AWS client itself, with backoff, up to 10 attempts in all
+      (botocore's adaptive retry mode), before it fails a resource.
 
       By default the command asks about each resource, in deletion order, before
       deleting any; q quits without deleting anything.  Use --yes to skip prompts or
@@ -207,7 +218,11 @@ for machine-readable output.
 
       Auto scaling groups are found with the Auto Scaling API, since the Resource
       Groups Tagging API doesn't return them.  A load balancer listener's default
-      rule isn't listed: it is deleted with its listener. A security group that
+      rule isn't listed: it is deleted with its listener. Nor are a VPC's default
+      security group, main route table and default network ACL: they are deleted
+      with the VPC.  An internet gateway is detached before it is deleted.  RDS
+      instances and clusters are deleted without a final snapshot; one with deletion
+      protection on fails, and the protection is left on. A security group that
       orphaned Lambda network interfaces keep in use is deleted after removing them;
       if it is still in use, the error names the network interfaces and the security
       groups that hold it.  A data volume is force-detached; a root volume can't be:
@@ -292,6 +307,18 @@ Interactively delete leftover resources from a Terraform module:
     Done. Deleted 2, already gone 0, deletion in progress 0, failed 0, skipped 0.
 
 Use ``--dry-run`` to see the order the resources would be deleted in, or ``--yes`` to skip prompts.
+
+A failure that waiting can't fix isn't retried: the resource is reported at once, and the summary says why, e.g. a
+security group that an RDS instance outside the run holds:
+
+.. code-block:: bash
+
+    Left (1):
+      arn:aws:ec2:us-east-1:123456789012:security-group/sg-06f2dd8f7bd764f6e
+        Security group sg-06f2dd8f7bd764f6e is in use by 1 network interface: eni-0e47c89313a5b922f (in-use, RDSNetworkInterface).
+        Not retried: the group is held by RDS DB instance pytest-postgres-942b4991 (available), which this run doesn't delete.
+
+When only such failures are left, the run ends without waiting out ``--max-wait``.
 
 The command exits with 1 if a resource's deletion failed (or if discovery failed), so a script or CI job can tell a
 clean run from one that left resources behind. Resources declined at the prompt, resources already being deleted,
