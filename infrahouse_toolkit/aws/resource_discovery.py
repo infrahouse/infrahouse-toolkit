@@ -14,10 +14,10 @@ logic lives in infrahouse-core.
 import json
 import re
 from logging import getLogger
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import boto3
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 from infrahouse_core.aws import (
     ASG,
     VPC,
@@ -846,6 +846,82 @@ def _is_default_listener_rule(arn: str, region: str = None, session: boto3.Sessi
         return False
 
 
+class VPCDefaults:  # pylint: disable=too-few-public-methods
+    """
+    Tell a VPC's defaults apart: its default security group, its main route table and its default network ACL.
+
+    EC2 doesn't delete them on their own: they go with their VPC.  Deleting the default security group fails with
+    ``CannotDelete``, and the main route table with ``DependencyViolation``, however long one waits.  They are told
+    apart by EC2's own markers, never by their names or tags: the security group's ``GroupName`` is ``default``
+    (EC2 reserves that name for a VPC's default group), the route table has the main association
+    (``Associations[].Main``), the network ACL has ``IsDefault``.
+
+    :param session: Authenticated boto3 session.
+    """
+
+    def __init__(self, session: boto3.Session):
+        self._session = session
+        self._clients: Dict[Optional[str], Any] = {}
+
+    def reason(self, arn: str) -> Optional[str]:
+        """
+        Why a resource is left to its VPC, if it is one of a VPC's defaults.
+
+        :param arn: Amazon Resource Name.
+        :return: The reason, e.g. ``a VPC's default security group is deleted with its VPC``.  ``None`` for any
+            other resource, and for one that can't be described: like :func:`_check_exists`, a resource that can't
+            be checked is kept.
+        """
+        parsed = parse_arn(arn)
+        if not parsed or parsed["service"] != "ec2":
+            return None
+        checks: Dict[str, Callable[[Any, str], bool]] = {
+            "security-group": self._is_default_security_group,
+            "route-table": self._is_main_route_table,
+            "network-acl": self._is_default_network_acl,
+        }
+        names = {
+            "security-group": "default security group",
+            "route-table": "main route table",
+            "network-acl": "default network ACL",
+        }
+        check = checks.get(parsed["resource_type"])
+        if check is None:
+            return None
+        try:
+            is_default = check(self._client(parsed["region"] or None), parsed["resource_id"])
+        except (ClientError, BotoCoreError) as exc:
+            LOG.debug("Error checking whether %s is one of a VPC's defaults: %s", arn, exc)
+            return None
+        if not is_default:
+            return None
+        return f"a VPC's {names[parsed['resource_type']]} is deleted with its VPC"
+
+    def _client(self, region: Optional[str]) -> Any:
+        """The EC2 client of *region*, created once."""
+        if region not in self._clients:
+            self._clients[region] = AWSClientConfig.client("ec2", self._session, region)
+        return self._clients[region]
+
+    @staticmethod
+    def _is_default_network_acl(client: Any, network_acl_id: str) -> bool:
+        """Whether the network ACL is its VPC's default one: ``IsDefault``."""
+        acls = client.describe_network_acls(NetworkAclIds=[network_acl_id]).get("NetworkAcls", [])
+        return any(acl.get("IsDefault") for acl in acls)
+
+    @staticmethod
+    def _is_default_security_group(client: Any, group_id: str) -> bool:
+        """Whether the security group is its VPC's default one: EC2 names only that one ``default``."""
+        groups = client.describe_security_groups(GroupIds=[group_id]).get("SecurityGroups", [])
+        return any(group.get("GroupName") == "default" for group in groups)
+
+    @staticmethod
+    def _is_main_route_table(client: Any, route_table_id: str) -> bool:
+        """Whether the route table is its VPC's main one: it has the main association."""
+        tables = client.describe_route_tables(RouteTableIds=[route_table_id]).get("RouteTables", [])
+        return any(association.get("Main") for table in tables for association in table.get("Associations", []))
+
+
 def _tag_filter_matches(tags: Dict[str, str], tag_filter: Dict) -> bool:
     """Check whether a resource's tags satisfy a single filter.
 
@@ -874,7 +950,9 @@ def find_resources_by_tags(  # pylint: disable=too-many-locals
 
     With *verify*, a load balancer listener's default rule is left out:
     it is deleted with its listener, not on its own, so it is neither
-    something to delete nor something left over.
+    something to delete nor something left over.  So are a VPC's default
+    security group, main route table and default network ACL (see
+    :class:`VPCDefaults`): they are deleted with their VPC.
 
     Each filter dict must contain ``"key"`` and may contain ``"value"``.
     When ``"value"`` is omitted the filter matches any resource that
@@ -891,6 +969,7 @@ def find_resources_by_tags(  # pylint: disable=too-many-locals
     resources: List[Dict] = []
     seen_arns: set = set()
     region = session.region_name
+    vpc_defaults = VPCDefaults(session)
 
     # IAM roles are often missed by the Tagging API — search directly.
     if tag_filters:
@@ -926,6 +1005,10 @@ def find_resources_by_tags(  # pylint: disable=too-many-locals
             exists = _check_exists(arn, region=region, session=session) if verify else True
             if exists and verify and _is_default_listener_rule(arn, region=region, session=session):
                 LOG.info("Leaving out %s: a listener's default rule is deleted with its listener.", arn)
+                continue
+            left_to_vpc = vpc_defaults.reason(arn) if exists and verify else None
+            if left_to_vpc:
+                LOG.info("Leaving out %s: %s.", arn, left_to_vpc)
                 continue
             resources.append(
                 {
