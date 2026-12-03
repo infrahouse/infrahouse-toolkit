@@ -138,6 +138,12 @@ ACL's ``IsDefault``), not by their tags: EC2 deletes them with their VPC.
       listener.  Nor are a VPC's default security group, main route table and
       default network ACL: they are deleted with the VPC.
 
+      A resource of a type the command has no class for can't be checked: the table
+      lists it last, under "Not checked", since it may already be deleted (the
+      Resource Groups Tagging API keeps returning some resources after they are
+      gone).  JSON marks it with "has_resource_class": false; the bare ARN list
+      includes it.
+
     Options:
       -t, --tag TEXT                  Tag filter as key=value or just key (any
                                       value).  May be repeated; multiple tags use
@@ -192,10 +198,10 @@ for machine-readable output.
       file systems, VPC endpoints and flow logs, NAT gateways, network interfaces,
       volumes, security group rules and security groups, DB subnet groups, elastic
       IPs, internet gateways, subnets, route tables, VPCs, launch templates and key
-      pairs, then IAM and everything else, KMS keys last.  Before going on past the
-      instances, the command waits for the instances it terminated to reach the
-      terminated state: until then they hold their volumes, network interfaces and
-      security groups.
+      pairs, Cognito user pools (with their domains), then IAM and everything else,
+      KMS keys last.  Before going on past the instances, the command waits for the
+      instances it terminated to reach the terminated state: until then they hold
+      their volumes, network interfaces and security groups.
 
       What fails is retried in further passes, 15, 30, then every 60 seconds, until
       nothing is left to retry or --max-wait is used up: raise --max-wait to outwait
@@ -207,15 +213,22 @@ for machine-readable output.
       (CannotDelete), deletion protection, a secret whose owner role can't be
       assumed or is denied the delete too, and a security group that an RDS
       instance, or an EC2 instance by its primary network interface, holds when the
-      run doesn't delete it and it isn't being deleted.  Any other failure is
-      retried.  The run ends with the resources left and the last error for each.  A
-      throttled AWS call ("Rate exceeded") is retried by the AWS client itself, with
-      backoff, up to 10 attempts in all (botocore's adaptive retry mode), before it
-      fails a resource.
+      run doesn't delete it and it isn't being deleted.  So is a Cognito user pool
+      with deletion protection active: the command never turns it off.  Any other
+      failure is retried.  The run ends with the resources left and the last error
+      for each.  A throttled AWS call ("Rate exceeded") is retried by the AWS client
+      itself, with backoff, up to 10 attempts in all (botocore's adaptive retry
+      mode), before it fails a resource.
 
       By default the command asks about each resource, in deletion order, before
       deleting any; q quits without deleting anything.  Use --yes to skip prompts or
       --dry-run to show the order without deleting.
+
+      A resource found by its tags that AWS no longer has is counted as already
+      gone.  A resource of a type the command has no class for can be neither
+      checked nor deleted: it is listed at the end, under "Not checked", and may
+      already be deleted, since the Resource Groups Tagging API keeps returning some
+      resources after they are gone.
 
       Auto scaling groups are found with the Auto Scaling API, since the Resource
       Groups Tagging API doesn't return them.  A load balancer listener's default
@@ -246,8 +259,7 @@ for machine-readable output.
 
       Exit status: 1 if a resource's deletion failed, or if discovery failed; 0
       otherwise.  Resources declined at the prompt, resources already being deleted,
-      resources with no class to delete them (listed as left) and quitting with q
-      don't make it 1.
+      resources not checked (no resource class) and quitting with q don't make it 1.
 
     Options:
       -t, --tag TEXT                  Tag filter as key=value or just key (any
@@ -306,7 +318,7 @@ Interactively delete leftover resources from a Terraform module:
       Deleting ...
       OK: ACMCertificate deleted.
 
-    Done. Deleted 2, already gone 0, deletion in progress 0, failed 0, skipped 0.
+    Done. Deleted 2, already gone 0, deletion in progress 0, failed 0, skipped 0, not checked 0.
 
 Use ``--dry-run`` to see the order the resources would be deleted in, or ``--yes`` to skip prompts.
 
@@ -322,9 +334,25 @@ security group that an RDS instance outside the run holds:
 
 When only such failures are left, the run ends without waiting out ``--max-wait``.
 
+The Resource Groups Tagging API keeps returning some resources after they are deleted. A resource the command has a
+class for is checked: one AWS no longer has counts as already gone. A resource of a type it has no class for can be
+neither checked nor deleted, so it isn't reported as left either: it is listed under its own heading, because it may
+already be deleted:
+
+.. code-block:: bash
+
+    Done. Deleted 20, already gone 18, deletion in progress 0, failed 0, skipped 0, not checked 1.
+
+    Not checked (1): no resource class to check whether they exist, or to delete them.
+    They may already be deleted: the Resource Groups Tagging API keeps returning some resources after they are gone.
+      arn:aws:redshift:us-east-1:123456789012:cluster:my-cluster
+
+``resources list`` lists such resources last, under the same heading; ``-o json`` marks them with
+``"has_resource_class": false``.
+
 The command exits with 1 if a resource's deletion failed (or if discovery failed), so a script or CI job can tell a
 clean run from one that left resources behind. Resources declined at the prompt, resources already being deleted,
-resources with no class to delete them (listed as left) and quitting with ``q`` exit with 0.
+resources not checked (no resource class) and quitting with ``q`` exit with 0.
 
 ``ih-aws autoscaling``: autoscaling group helpers
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -116,12 +116,18 @@ Entry points are registered in `setup.py` `console_scripts`.
   directly, since the Tagging API misses them; `resource_for_arn()` maps an ARN to its infrahouse-core class. A
   listener's default rule is left out of verified results (it goes with its listener), and so are a VPC's defaults
   (`VPCDefaults`), and security groups come as `SecurityGroupWithLambdaCleanup`, whose plain `delete()` removes
-  orphaned Lambda network interfaces.
+  orphaned Lambda network interfaces. A Cognito user pool (`cognito-idp` `userpool/<id>`) maps to core's
+  `CognitoUserPool`. A resource with no class can't be checked: it is kept with `exists` `True` and
+  `has_resource_class` `False`, and listed under "Not checked" (it may already be deleted: the Tagging API returns
+  resources long gone), never as left.
   `parse_arn()` splits the resource part at its first colon or slash, whichever comes first; one that starts with
   a slash (EMR Serverless: `/applications/<id>`) is read after it, so the type is `applications` and the ID `<id>`.
   An application maps to core's `EMRServerlessApplication`, whose `delete()` stops a `STARTED` one first (a
   `timeout()` wait, `SIGALRM`: main thread only); a job run (`<id>/jobruns/<id>`) maps to nothing, it goes with
   its application
+- `infrahouse_toolkit/aws/resource_listing.py` — `resources list`'s output: a table (the resources without a class
+  last, under "Not checked"), JSON (keeps `has_resource_class`) or bare ARNs (lists them too); and `NOT_CHECKED_NOTE`,
+  what both commands say of those resources
 - `infrahouse_toolkit/aws/vpc_resources.py` — `VPC_RESOURCE_CLASSES`, core's class for each EC2 type of a VPC
   (`vpc`, `subnet`, `route-table`, `internet-gateway`, `elastic-ip` by allocation ID, `vpc-endpoint`,
   `vpc-flow-log`; `InternetGateway.delete()` detaches first). `VPCDefaults` tells apart what goes with the VPC and is
@@ -160,10 +166,14 @@ Entry points are registered in `setup.py` `console_scripts`.
   `PASS_DELAYS` backoff while anything has failed, until `--max-wait` is used up (the only bound on retries). A resource
   whose `delete()` returned isn't retried; one that no longer `exists`, or an auto scaling group / CloudFront
   distribution already being deleted (or an unforced secret already scheduled for deletion), isn't deleted.
+  `DeletionPlan` takes every discovered resource: one found gone (`exists` `False`) is `GONE` from the start, one with
+  no class `NOT_CHECKED` (counted and listed under its own heading, exit code unaffected); neither is asked about,
+  shown in the dry run's numbered order, or deleted.
   `ClientError`, `BotoCoreError` (e.g. `WaiterError`), `IHAWSException` and `TimeoutError` fail one resource, never the
   run; an error in the deleter's own lookups fails that lookup for the pass. An RDS instance or cluster being deleted
   is in progress. `FailureTriage` tells a failure no pass can fix: the errors in `PERMANENT_ERROR_TYPES` /
-  `PERMANENT_ERROR_CODES` (by service; the one documented list: add to it only when sure), or an
+  `PERMANENT_ERROR_CODES` (by service; the one documented list: add to it only when sure; core's
+  `IHCognitoUserPoolDeletionProtected` is there), or an
   `IHSecurityGroupInUse` whose interfaces belong to an RDS instance (`RDSNetworkInterface`; the instances in the group
   are looked up) or to an EC2 instance as its primary interface (`DeviceIndex` 0; an ECS task's secondary interface,
   or an interface the run deletes itself, never counts), that the run doesn't delete and isn't being deleted. It sets
