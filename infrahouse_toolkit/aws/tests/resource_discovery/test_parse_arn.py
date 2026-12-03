@@ -122,6 +122,31 @@ def test_parse_arn(arn: str, expected: dict) -> None:
 @pytest.mark.parametrize(
     "arn, resource_type, resource_id",
     [
+        # An EMR Serverless application: the resource part starts with a slash.
+        (
+            "arn:aws:emr-serverless:us-east-1:123456789012:/applications/00g8l7unu75opr09",
+            "applications",
+            "00g8l7unu75opr09",
+        ),
+        # A job run of the application: the rest of the path stays in the ID.
+        (
+            "arn:aws:emr-serverless:us-east-1:123456789012:/applications/00g8l7unu75opr09/jobruns/00fabcdef1234567",
+            "applications",
+            "00g8l7unu75opr09/jobruns/00fabcdef1234567",
+        ),
+    ],
+)
+def test_parse_arn_leading_slash(arn: str, resource_type: str, resource_id: str) -> None:
+    """For a resource part that starts with a slash, the type is the first path segment and the ID the rest."""
+    parsed = parse_arn(arn)
+
+    assert parsed["resource"] == arn.split(":", 5)[5]
+    assert (parsed["resource_type"], parsed["resource_id"]) == (resource_type, resource_id)
+
+
+@pytest.mark.parametrize(
+    "arn, resource_type, resource_id",
+    [
         # S3: a bucket has no type; an object's key keeps its slashes.
         ("arn:aws:s3:::my-bucket", None, "my-bucket"),
         ("arn:aws:s3:::my-bucket/path/to/key", "my-bucket", "path/to/key"),

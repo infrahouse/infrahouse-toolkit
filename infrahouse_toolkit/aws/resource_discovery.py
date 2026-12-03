@@ -66,6 +66,13 @@ def parse_arn(arn: str) -> Optional[Dict[str, Optional[str]]]:
 
     ARN format: ``arn:partition:service:region:account-id:resource-type/resource-id``
     or: ``arn:partition:service:region:account-id:resource-type:resource-id``
+    or, as EMR Serverless writes it, with a leading slash:
+    ``arn:partition:service:region:account-id:/resource-type/resource-id``.
+
+    The type is what comes before the first colon or slash, whichever is
+    first, and the ID is the rest.  A resource part that starts with a slash
+    is read after that slash: ``/applications/00g8l7unu75opr09`` is type
+    ``applications``, ID ``00g8l7unu75opr09``.
 
     :param arn: Amazon Resource Name string.
     :return: Dictionary with keys ``partition``, ``service``, ``region``,
@@ -80,6 +87,10 @@ def parse_arn(arn: str) -> Optional[Dict[str, Optional[str]]]:
     result = match.groupdict()
 
     resource = result["resource"]
+    if resource.startswith("/"):
+        result["resource_type"], _, result["resource_id"] = resource[1:].partition("/")
+        return result
+
     colon_pos = resource.find(":")
     slash_pos = resource.find("/")
 
