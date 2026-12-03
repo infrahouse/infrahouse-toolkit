@@ -132,7 +132,8 @@ Entry points are registered in `setup.py` `console_scripts`.
   `RDSInstanceWithProtectionCheck` / `RDSClusterWithProtectionCheck`) and `subgrp:` (core's `RDSDBSubnetGroup`,
   whose `IHRDSDBSubnetGroupInUse` is retried). `deleting` is status `deleting`, which the deleter counts as in
   progress; `delete()` raises `IHDeletionProtected` for deletion protection, never turns it off, and deletes no
-  cluster member then. Both delete without a final snapshot
+  cluster member then. An instance in a DB cluster (Aurora) is refused when the cluster is protected: AWS deletes
+  a protected cluster's instances. Both delete without a final snapshot
 - `infrahouse_toolkit/aws/ebs_volume.py` — `EBSVolume`, what `resource_for_arn()` gives for a volume. `delete()`
   force-detaches a data volume; a root volume (attachment `Device` == the instance's `RootDeviceName`) can't be
   detached: while its instance isn't terminated (`shutting-down` included) it raises `IHRootVolumeInUse` (also
@@ -164,10 +165,11 @@ Entry points are registered in `setup.py` `console_scripts`.
   is in progress. `FailureTriage` tells a failure no pass can fix: the errors in `PERMANENT_ERROR_TYPES` /
   `PERMANENT_ERROR_CODES` (by service; the one documented list: add to it only when sure), or an
   `IHSecurityGroupInUse` whose interfaces belong to an RDS instance (`RDSNetworkInterface`; the instances in the group
-  are looked up) or an EC2 instance that the run doesn't delete and isn't being deleted. It sets `permanent_reason`:
-  reported at once and in the summary, not retried; the run ends when nothing retryable is left. Anything else, or a
-  failed lookup, is retried. Its `sleep` / `monotonic` are module-level (patched in tests) or injected. The command
-  exits 1 when any resource ends failed
+  are looked up) or to an EC2 instance as its primary interface (`DeviceIndex` 0; an ECS task's secondary interface,
+  or an interface the run deletes itself, never counts), that the run doesn't delete and isn't being deleted. It sets
+  `permanent_reason`: reported at once and in the summary, not retried; the run ends when nothing retryable is left.
+  Anything else, or a failed lookup, is retried. Its `sleep` / `monotonic` are module-level (patched in tests) or
+  injected. The command exits 1 when any resource ends failed
 - `infrahouse_toolkit/github_runner/` — `RunnerRegistration`, behind `ih-github runner register`: runs the actions
   runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
   from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to

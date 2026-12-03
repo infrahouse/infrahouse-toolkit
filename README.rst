@@ -205,12 +205,13 @@ for machine-readable output.
       retried: it is reported at once, with the reason, and the run ends when
       nothing else is left to retry.  Those are a VPC's default security group
       (CannotDelete), deletion protection, a secret whose owner role can't be
-      assumed or is denied the delete too, and a security group that an RDS instance
-      or an EC2 instance holds when the run doesn't delete it and it isn't being
-      deleted.  Any other failure is retried.  The run ends with the resources left
-      and the last error for each.  A throttled AWS call ("Rate exceeded") is
-      retried by the AWS client itself, with backoff, up to 10 attempts in all
-      (botocore's adaptive retry mode), before it fails a resource.
+      assumed or is denied the delete too, and a security group that an RDS
+      instance, or an EC2 instance by its primary network interface, holds when the
+      run doesn't delete it and it isn't being deleted.  Any other failure is
+      retried.  The run ends with the resources left and the last error for each.  A
+      throttled AWS call ("Rate exceeded") is retried by the AWS client itself, with
+      backoff, up to 10 attempts in all (botocore's adaptive retry mode), before it
+      fails a resource.
 
       By default the command asks about each resource, in deletion order, before
       deleting any; q quits without deleting anything.  Use --yes to skip prompts or
@@ -222,7 +223,8 @@ for machine-readable output.
       security group, main route table and default network ACL: they are deleted
       with the VPC.  An internet gateway is detached before it is deleted.  RDS
       instances and clusters are deleted without a final snapshot; one with deletion
-      protection on fails, and the protection is left on. A security group that
+      protection on fails, and the protection is left on.  So does an Aurora
+      instance whose cluster has deletion protection on. A security group that
       orphaned Lambda network interfaces keep in use is deleted after removing them;
       if it is still in use, the error names the network interfaces and the security
       groups that hold it.  A data volume is force-detached; a root volume can't be:

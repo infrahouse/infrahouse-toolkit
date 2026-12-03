@@ -109,9 +109,9 @@ def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals
     reason, and the run ends when nothing else is left to retry.  Those are
     a VPC's default security group (CannotDelete), deletion protection, a
     secret whose owner role can't be assumed or is denied the delete too, and
-    a security group that an RDS instance or an EC2 instance holds when the
-    run doesn't delete it and it isn't being deleted.  Any other failure is
-    retried.  The run ends with the resources left and the last error for
+    a security group that an RDS instance, or an EC2 instance by its primary
+    network interface, holds when the run doesn't delete it and it isn't
+    being deleted.  Any other failure is retried.  The run ends with the resources left and the last error for
     each.  A throttled AWS call ("Rate exceeded") is retried by the AWS
     client itself, with backoff, up to 10 attempts in all (botocore's
     adaptive retry mode), before it fails a resource.
@@ -127,7 +127,8 @@ def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals
     network ACL: they are deleted with the VPC.  An internet gateway is
     detached before it is deleted.  RDS instances and clusters are deleted
     without a final snapshot; one with deletion protection on fails, and the
-    protection is left on.
+    protection is left on.  So does an Aurora instance whose cluster has
+    deletion protection on.
     A security group that orphaned Lambda network interfaces keep in use is
     deleted after removing them; if it is still in use, the error names the
     network interfaces and the security groups that hold it.  A data volume
