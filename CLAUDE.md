@@ -124,7 +124,13 @@ Entry points are registered in `setup.py` `console_scripts`.
   a slash (EMR Serverless: `/applications/<id>`) is read after it, so the type is `applications` and the ID `<id>`.
   An application maps to core's `EMRServerlessApplication`, whose `delete()` stops a `STARTED` one first (a
   `timeout()` wait, `SIGALRM`: main thread only); a job run (`<id>/jobruns/<id>`) maps to nothing, it goes with
-  its application
+  its application.
+  An ECS task definition revision maps to the toolkit's `ECSTaskDefinition`. Its `delete()` goes by the revision's
+  status (botocore's `TaskDefinitionStatus`), never by a message: ECS returns the generic `ClientException` for most
+  errors and doesn't model `DeleteTaskDefinitions`' failure reasons. It describes the revision, deregisters only an
+  `ACTIVE` one (any error raised) and does nothing for one `DELETE_IN_PROGRESS`. A revision listed under `failures`
+  counts as deleted only if it is `DELETE_IN_PROGRESS` afterwards; otherwise `IHECSTaskDefinitionDeletionRefused`
+  (also core's `IHAWSException`, not a `ClientError`: ECS gives no code) names the failure's reason, and is retried
 - `infrahouse_toolkit/aws/resource_listing.py` — `resources list`'s output: a table (the resources without a class
   last, under "Not checked"), JSON (keeps `has_resource_class`) or bare ARNs (lists them too); and `NOT_CHECKED_NOTE`,
   what both commands say of those resources
@@ -173,7 +179,8 @@ Entry points are registered in `setup.py` `console_scripts`.
   run; an error in the deleter's own lookups fails that lookup for the pass. An RDS instance or cluster being deleted
   is in progress. `FailureTriage` tells a failure no pass can fix: the errors in `PERMANENT_ERROR_TYPES` /
   `PERMANENT_ERROR_CODES` (by service; the one documented list: add to it only when sure; core's
-  `IHCognitoUserPoolDeletionProtected` is there), or an
+  `IHCognitoUserPoolDeletionProtected` is there; core's `IHVPCEndpointDeletionRefused` and the toolkit's
+  `IHECSTaskDefinitionDeletionRefused` aren't: a later pass may get past them), or an
   `IHSecurityGroupInUse` whose interfaces belong to an RDS instance (`RDSNetworkInterface`; the instances in the group
   are looked up) or to an EC2 instance as its primary interface (`DeviceIndex` 0; an ECS task's secondary interface,
   or an interface the run deletes itself, never counts), that the run doesn't delete and isn't being deleted. It sets
