@@ -38,6 +38,9 @@ DELETE_ORDER: Dict[Tuple[str, Optional[str]], int] = {
     # ResourceDeleter waits here until the instances are terminated.
     ("ec2", "instance"): 30,
     ("lambda", "function"): 40,
+    # Like a Lambda function, an application in a VPC holds network interfaces in its security groups.  Its IAM
+    # role and its log groups (the default rank) go after it too.
+    ("emr-serverless", "applications"): 41,
     ("elasticloadbalancing", "listener-rule"): 50,
     ("elasticloadbalancing", "listener"): 51,
     ("elasticloadbalancing", "loadbalancer"): 60,
@@ -311,7 +314,11 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
     start after *max_wait* seconds from the start: *max_wait* alone bounds the retries, so a resource that is slow
     to become deletable (a security group whose Lambda network interfaces are still being released) gets all of it.
     Waiting for instances counts against *max_wait* too.  Waits inside a resource's own
-    ``delete()``, such as a CloudFront distribution's deployment, don't.  A root volume whose instance is still
+    ``delete()``, such as a CloudFront distribution's deployment or an EMR Serverless application's stop, don't.
+    infrahouse-core bounds those with its ``timeout()``, which uses ``SIGALRM``: the deleter calls ``delete()`` in
+    the thread that calls :meth:`delete`, so that must be the main thread, as it is in the CLI.  An EMR Serverless
+    application that is being created, starting or stopping can't be deleted yet: its ``delete()`` fails with a
+    ``ValidationException``, and the passes retry it.  A root volume whose instance is still
     ``shutting-down`` (one this run didn't terminate, or one its wait gave up on) fails, without waiting, and is
     retried by the passes, within *max_wait*.
 

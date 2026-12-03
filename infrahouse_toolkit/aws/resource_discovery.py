@@ -34,6 +34,7 @@ from infrahouse_core.aws import (
     ELBListenerRule,
     ELBLoadBalancer,
     ELBTargetGroup,
+    EMRServerlessApplication,
     EventBridgeRule,
     IAMInstanceProfile,
     IAMPolicy,
@@ -573,6 +574,13 @@ def resource_for_arn(  # pylint: disable=too-many-arguments
     # Lambda
     if service == "lambda" and resource_type == "function":
         return LambdaFunction(resource_id, region=arn_region, role_arn=role_arn, session=session)
+
+    # EMR Serverless.  The ARN is ``.../applications/<id>``; a job run's (``.../applications/<id>/jobruns/<id>``)
+    # goes with its application.
+    if service == "emr-serverless" and resource_type == "applications":
+        if "/" in resource_id:
+            return None
+        return EMRServerlessApplication(resource_id, region=arn_region, role_arn=role_arn, session=session)
 
     # DynamoDB
     if service == "dynamodb" and resource_type == "table":

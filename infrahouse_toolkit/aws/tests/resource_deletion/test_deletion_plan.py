@@ -22,6 +22,7 @@ ORDERED_ARNS = [
     f"arn:aws:ecs:{REGION}:{ACCOUNT}:capacity-provider/pmm",
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:instance/i-0123456789abcdef0",
     f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:pmm-raft",
+    f"arn:aws:emr-serverless:{REGION}:{ACCOUNT}:/applications/00g8l7unu75opr09",
     f"arn:aws:elasticloadbalancing:{REGION}:{ACCOUNT}:listener-rule/app/pmm/50dc6c495c0c9188/f2f7dc8efc522ab2/9683",
     f"arn:aws:elasticloadbalancing:{REGION}:{ACCOUNT}:listener/app/pmm/50dc6c495c0c9188/f2f7dc8efc522ab2",
     f"arn:aws:elasticloadbalancing:{REGION}:{ACCOUNT}:loadbalancer/app/pmm/50dc6c495c0c9188",
@@ -77,6 +78,19 @@ def test_unknown_types_get_the_default_rank() -> None:
     assert DeletionPlan.rank(topic) == DEFAULT_DELETE_RANK
     assert DeletionPlan.rank("not-an-arn") == DEFAULT_DELETE_RANK
     assert DELETE_ORDER[("iam", "policy")] < DEFAULT_DELETE_RANK < DELETE_ORDER[("kms", "key")]
+
+
+def test_emr_serverless_application_goes_before_what_it_uses() -> None:
+    """
+    An application goes before the network interfaces and the security groups it holds in a VPC, its IAM role,
+    and its log groups (the default rank).
+    """
+    application = DeletionPlan.rank(f"arn:aws:emr-serverless:{REGION}:{ACCOUNT}:/applications/00g8l7unu75opr09")
+
+    assert application < DELETE_ORDER[("ec2", "network-interface")]
+    assert application < DELETE_ORDER[("ec2", "security-group")]
+    assert application < DELETE_ORDER[("iam", "role")]
+    assert application < DeletionPlan.rank(f"arn:aws:logs:{REGION}:{ACCOUNT}:log-group:/aws/emr-serverless/pmm")
 
 
 def test_resource_without_class_is_skipped() -> None:

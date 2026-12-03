@@ -20,6 +20,7 @@ from infrahouse_core.aws import (
     ELBListenerRule,
     ELBLoadBalancer,
     ELBTargetGroup,
+    EMRServerlessApplication,
     EventBridgeRule,
     IAMInstanceProfile,
     IAMPolicy,
@@ -52,6 +53,8 @@ from infrahouse_toolkit.aws.resource_discovery import (
 )
 
 SECRET_ARN = "arn:aws:secretsmanager:us-east-1:123456789012:secret:my-secret-AbCdEf"
+
+EMR_APPLICATION_ARN = "arn:aws:emr-serverless:us-east-1:123456789012:/applications/00g8l7unu75opr09"
 
 LISTENER_ARN = (
     "arn:aws:elasticloadbalancing:us-west-2:123456789012:listener/app/my-lb/50dc6c495c0c9188/f2f7dc8efc522ab2"
@@ -91,6 +94,7 @@ LISTENER_RULE_ARN = (
         ("arn:aws:cloudwatch:us-east-1:123456789012:alarm:my-alarm", CloudWatchAlarm),
         ("arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-0123456789abcdef0", EFSFileSystem),
         ("arn:aws:lambda:us-east-1:123456789012:function:my-func", LambdaFunction),
+        (EMR_APPLICATION_ARN, EMRServerlessApplication),
         ("arn:aws:dynamodb:us-east-1:123456789012:table/my-table", DynamoDBTable),
         ("arn:aws:secretsmanager:us-east-1:123456789012:secret:my-secret-AbCdEf", Secret),
         ("arn:aws:logs:us-east-1:123456789012:log-group:/aws/lambda/my-func", CloudWatchLogGroup),
@@ -151,6 +155,8 @@ def test_resource_for_arn_returns_correct_class(arn: str, expected_class: type) 
         "arn:aws:cloudwatch::123456789012:dashboard/my-dashboard",
         # EFS access points go with their file system
         "arn:aws:elasticfilesystem:us-east-1:123456789012:access-point/fsap-0123456789abcdef0",
+        # An EMR Serverless job run goes with its application
+        f"{EMR_APPLICATION_ARN}/jobruns/00fabcdef1234567",
         # Unsupported service
         "arn:aws:redshift:us-east-1:123456789012:cluster:my-cluster",
     ],
@@ -184,6 +190,8 @@ def test_resource_for_arn_returns_none_for_unsupported(arn: str) -> None:
             "file_system_id",
             "fs-0123456789abcdef0",
         ),
+        # EMRServerlessApplication takes the application ID, without the ARN's "/applications/".
+        (EMR_APPLICATION_ARN, "application_id", "00g8l7unu75opr09"),
     ],
 )
 def test_resource_for_arn_passes_identifier(arn: str, identifier: str, expected: str) -> None:
@@ -192,6 +200,18 @@ def test_resource_for_arn_passes_identifier(arn: str, identifier: str, expected:
     assert getattr(resource, identifier) == expected
     # pylint: disable=protected-access
     assert resource._region == arn.split(":")[3]
+
+
+def test_resource_for_arn_emr_application_uses_the_session() -> None:
+    """An EMR Serverless application's client comes from the given session, in the ARN's region."""
+    session = MagicMock()
+    session.client.return_value.get_application.return_value = {"application": {"state": "STOPPED"}}
+
+    resource = resource_for_arn(EMR_APPLICATION_ARN, session=session)
+
+    assert resource.exists is True
+    session.client.assert_called_once_with("emr-serverless", region_name="us-east-1")
+    session.client.return_value.get_application.assert_called_once_with(applicationId="00g8l7unu75opr09")
 
 
 def test_resource_for_arn_security_group_cleans_up_lambda_leftovers() -> None:
