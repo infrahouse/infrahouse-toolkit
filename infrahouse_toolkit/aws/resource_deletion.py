@@ -135,7 +135,11 @@ PERMANENT_ERROR_CODES: Dict[Tuple[str, str], str] = {
     ("ec2", "CannotDelete"): "EC2 deletes it only with what it belongs to, as a VPC's default security group with "
     "its VPC",
 }
-# Errors by type: what the resource classes raise when their delete can't succeed.
+# Errors by type: what the resource classes raise when their delete can't succeed.  Refusals that a batch call
+# returns in a successful response aren't here, since a later pass may get past them: infrahouse-core's
+# IHVPCEndpointDeletionRefused (a Gateway Load Balancer endpoint can be refused while routes to it exist; route tables
+# go after VPC endpoints in DELETE_ORDER; EC2 doesn't model its codes, so none is known to be for good) and
+# IHECSTaskDefinitionDeletionRefused (ECS doesn't model its failure reasons).
 PERMANENT_ERROR_TYPES: Dict[type, str] = {
     IHDeletionProtected: "deletion protection is on, and this command never turns it off",
     IHCognitoUserPoolDeletionProtected: "deletion protection is on, and this command never turns it off",

@@ -104,7 +104,8 @@ def test_throttled_calls_retried_by_the_client_do_not_fail(clock) -> None:
     assert "  OK: ECSTaskDefinition deleted.\n" in output
     assert f"state: {DeletionState.DELETED.value}" in output
     assert not [line for line in output if line.startswith("Pass ")], output
-    assert ecs.requests == {"DescribeTaskDefinition": 1, "DeregisterTaskDefinition": 3, "DeleteTaskDefinitions": 4}
+    # One describe for exists, one in delete(), which deregisters only an ACTIVE revision.
+    assert ecs.requests == {"DescribeTaskDefinition": 2, "DeregisterTaskDefinition": 3, "DeleteTaskDefinitions": 4}
     assert not clock.sleeps
 
 

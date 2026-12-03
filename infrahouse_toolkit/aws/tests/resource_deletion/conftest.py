@@ -94,6 +94,13 @@ def client_error(code: str, message: str, operation: str = "Delete") -> ClientEr
     return ClientError({"Error": {"Code": code, "Message": message}}, operation)
 
 
+def ecs_error(shape: str, message: str, operation: str) -> ClientError:
+    """A ``ClientError`` with the code botocore's ECS model gives the error *shape*."""
+    model = botocore.session.get_session().get_service_model("ecs").shape_for(shape)
+    code = model.metadata.get("error", {}).get("code", model.name)
+    return ClientError({"Error": {"Code": code, "Message": message}}, operation)
+
+
 def rds_error(shape: str, message: str, operation: str) -> ClientError:
     """A ``ClientError`` with the code botocore's RDS model gives the error *shape*."""
     model = botocore.session.get_session().get_service_model("rds").shape_for(shape)

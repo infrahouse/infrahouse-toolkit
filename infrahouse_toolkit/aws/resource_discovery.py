@@ -51,11 +51,17 @@ from infrahouse_core.aws import (
 
 from infrahouse_toolkit.aws.client_config import AWSClientConfig
 from infrahouse_toolkit.aws.ebs_volume import EBSVolume
+from infrahouse_toolkit.aws.exceptions import IHECSTaskDefinitionDeletionRefused
 from infrahouse_toolkit.aws.owned_secret import OWNER_TAG, OwnedSecret
 from infrahouse_toolkit.aws.rds_deletion import RDS_RESOURCE_CLASSES
 from infrahouse_toolkit.aws.vpc_resources import VPC_RESOURCE_CLASSES, VPCDefaults
 
 LOG = getLogger(__name__)
+
+# The statuses of an ECS task definition revision that ECSTaskDefinition acts on: botocore's ecs model,
+# TaskDefinitionStatus (ACTIVE, INACTIVE, DELETE_IN_PROGRESS).
+ECS_TASK_DEFINITION_ACTIVE = "ACTIVE"
+ECS_TASK_DEFINITION_DELETE_IN_PROGRESS = "DELETE_IN_PROGRESS"
 
 # ---------------------------------------------------------------------------
 # ARN parsing
@@ -402,10 +408,15 @@ class ECSService:
 class ECSTaskDefinition:
     """Minimal wrapper for ECS task definitions.
 
-    Deletion is a two-step process: deregister (ACTIVE -> INACTIVE),
+    Deletion is a two-step process: deregister (``ACTIVE`` -> ``INACTIVE``),
     then ``delete_task_definitions`` to permanently remove.  No
     dependency teardown needed, so a full infrahouse-core class would
     be overkill.
+
+    ``delete()`` goes by the revision's status, an enum of botocore's ``ecs``
+    model, never by an error message or a failure reason: ECS returns the
+    generic ``ClientException`` for most errors, and doesn't model the reasons
+    ``DeleteTaskDefinitions`` lists under ``failures``.
     """
 
     def __init__(self, arn: str, region: str = None, session: boto3.Session = None):
@@ -433,23 +444,57 @@ class ECSTaskDefinition:
         because the deletion has already been requested.
         """
         try:
-            resp = self._client.describe_task_definition(taskDefinition=self._arn)
-            return resp["taskDefinition"]["status"] != "DELETE_IN_PROGRESS"
+            return self._status() != ECS_TASK_DEFINITION_DELETE_IN_PROGRESS
         except ClientError:
             return False
 
     def delete(self) -> None:
-        """Deregister and then permanently delete the task definition.
-
-        AWS requires deregistration (ACTIVE -> INACTIVE) before a task
-        definition can be deleted.  Already-INACTIVE revisions skip
-        straight to deletion.
         """
-        try:
+        Deregister and then permanently delete the task definition.
+
+        AWS requires deregistration (``ACTIVE`` -> ``INACTIVE``) before a task definition can be deleted.  The
+        revision is described first: only an ``ACTIVE`` one is deregistered, and one already
+        ``DELETE_IN_PROGRESS`` counts as deleted, so nothing is called for it.  ``DeleteTaskDefinitions`` doesn't
+        fail when it can't delete the revision, it lists it under ``failures``: the revision is then described
+        again, and counts as deleted only if it is ``DELETE_IN_PROGRESS``.
+
+        If another caller deregisters the revision between the describe and the deregister, the deregister's error
+        is raised; ``ResourceDeleter``'s next pass finds the revision ``INACTIVE`` and deletes it.
+
+        :raises IHECSTaskDefinitionDeletionRefused: If ``DeleteTaskDefinitions`` lists the revision under
+            ``failures`` and it isn't ``DELETE_IN_PROGRESS`` afterwards, or can't be described then (chained to that
+            error).
+        :raises ClientError: On any error of ``DescribeTaskDefinition``, ``DeregisterTaskDefinition`` or
+            ``DeleteTaskDefinitions``, raised as ECS returned it.
+        """
+        status = self._status()
+        if status == ECS_TASK_DEFINITION_DELETE_IN_PROGRESS:
+            LOG.info("Task definition %s is already being deleted.", self._arn)
+            return
+        if status == ECS_TASK_DEFINITION_ACTIVE:
             self._client.deregister_task_definition(taskDefinition=self._arn)
-        except ClientError:
-            pass  # Already INACTIVE — proceed to delete.
-        self._client.delete_task_definitions(taskDefinitions=[self._arn])
+        response = self._client.delete_task_definitions(taskDefinitions=[self._arn])
+        # The request names this revision only, so every entry under ``failures`` is about it.
+        failures = response.get("failures", [])
+        if not failures:
+            LOG.info("Deleted task definition %s", self._arn)
+            return
+        failure = failures[0]
+        try:
+            status = self._status()
+        except ClientError as err:
+            raise IHECSTaskDefinitionDeletionRefused(self._arn, failure.get("reason"), failure.get("detail")) from err
+        if status != ECS_TASK_DEFINITION_DELETE_IN_PROGRESS:
+            raise IHECSTaskDefinitionDeletionRefused(self._arn, failure.get("reason"), failure.get("detail"))
+        LOG.info("Task definition %s is already being deleted.", self._arn)
+
+    def _status(self) -> str:
+        """
+        The revision's status: ``ACTIVE``, ``INACTIVE`` or ``DELETE_IN_PROGRESS``.
+
+        :raises ClientError: If ``DescribeTaskDefinition`` fails.
+        """
+        return self._client.describe_task_definition(taskDefinition=self._arn)["taskDefinition"]["status"]
 
 
 class SecurityGroupWithLambdaCleanup(SecurityGroup):
