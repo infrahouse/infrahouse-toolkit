@@ -53,6 +53,8 @@ from tabulate import tabulate
 from infrahouse_toolkit.aws.client_config import AWSClientConfig
 from infrahouse_toolkit.aws.ebs_volume import EBSVolume
 from infrahouse_toolkit.aws.owned_secret import OWNER_TAG, OwnedSecret
+from infrahouse_toolkit.aws.rds_deletion import RDS_RESOURCE_CLASSES
+from infrahouse_toolkit.aws.vpc_resources import VPC_RESOURCE_CLASSES, VPCDefaults
 
 LOG = getLogger(__name__)
 
@@ -484,7 +486,7 @@ def resource_for_arn(  # pylint: disable=too-many-arguments
     session: boto3.Session = None,
     tags: Optional[Dict[str, str]] = None,
     force_secrets: bool = True,
-):  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements
+):  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements,too-many-locals
     """
     Instantiate an ``infrahouse-core`` resource class for the given ARN.
 
@@ -511,6 +513,11 @@ def resource_for_arn(  # pylint: disable=too-many-arguments
     resource_id = parsed["resource_id"]
     arn_region = region or parsed["region"] or None
     account = parsed["account"]
+
+    # A VPC's resources, and RDS: classes that take the ID in the ARN.
+    resource_class = {"ec2": VPC_RESOURCE_CLASSES, "rds": RDS_RESOURCE_CLASSES}.get(service, {}).get(resource_type)
+    if resource_class is not None:
+        return resource_class(resource_id, region=arn_region, role_arn=role_arn, session=session)
 
     # EC2 resources
     if service == "ec2":
@@ -835,7 +842,9 @@ def find_resources_by_tags(  # pylint: disable=too-many-locals
 
     With *verify*, a load balancer listener's default rule is left out:
     it is deleted with its listener, not on its own, so it is neither
-    something to delete nor something left over.
+    something to delete nor something left over.  So are a VPC's default
+    security group, main route table and default network ACL (see
+    :class:`VPCDefaults`): they are deleted with their VPC.
 
     Each filter dict must contain ``"key"`` and may contain ``"value"``.
     When ``"value"`` is omitted the filter matches any resource that
@@ -852,6 +861,7 @@ def find_resources_by_tags(  # pylint: disable=too-many-locals
     resources: List[Dict] = []
     seen_arns: set = set()
     region = session.region_name
+    vpc_defaults = VPCDefaults(session)
 
     # IAM roles are often missed by the Tagging API — search directly.
     if tag_filters:
@@ -887,6 +897,10 @@ def find_resources_by_tags(  # pylint: disable=too-many-locals
             exists = _check_exists(arn, region=region, session=session) if verify else True
             if exists and verify and _is_default_listener_rule(arn, region=region, session=session):
                 LOG.info("Leaving out %s: a listener's default rule is deleted with its listener.", arn)
+                continue
+            left_to_vpc = vpc_defaults.reason(arn) if exists and verify else None
+            if left_to_vpc:
+                LOG.info("Leaving out %s: %s.", arn, left_to_vpc)
                 continue
             resources.append(
                 {

@@ -23,16 +23,26 @@ ORDERED_ARNS = [
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:instance/i-0123456789abcdef0",
     f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:pmm-raft",
     f"arn:aws:emr-serverless:{REGION}:{ACCOUNT}:/applications/00g8l7unu75opr09",
+    f"arn:aws:rds:{REGION}:{ACCOUNT}:cluster:pmm-aurora",
+    f"arn:aws:rds:{REGION}:{ACCOUNT}:db:pytest-postgres-942b4991",
     f"arn:aws:elasticloadbalancing:{REGION}:{ACCOUNT}:listener-rule/app/pmm/50dc6c495c0c9188/f2f7dc8efc522ab2/9683",
     f"arn:aws:elasticloadbalancing:{REGION}:{ACCOUNT}:listener/app/pmm/50dc6c495c0c9188/f2f7dc8efc522ab2",
     f"arn:aws:elasticloadbalancing:{REGION}:{ACCOUNT}:loadbalancer/app/pmm/50dc6c495c0c9188",
     f"arn:aws:elasticloadbalancing:{REGION}:{ACCOUNT}:targetgroup/pmm-write/73e2d6bc24d8a067",
     f"arn:aws:elasticfilesystem:{REGION}:{ACCOUNT}:file-system/fs-0123456789abcdef0",
+    f"arn:aws:ec2:{REGION}:{ACCOUNT}:vpc-endpoint/vpce-0c2b65c4ab21fb36f",
+    f"arn:aws:ec2:{REGION}:{ACCOUNT}:vpc-flow-log/fl-006edb865c97f836c",
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:natgateway/nat-0123456789abcdef0",
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:network-interface/eni-0123456789abcdef0",
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:volume/vol-0123456789abcdef0",
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:security-group-rule/sgr-0123456789abcdef0",
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:security-group/sg-0123456789abcdef0",
+    f"arn:aws:rds:{REGION}:{ACCOUNT}:subgrp:pytest-postgres-9e2b3f3b44ea7a1c9ae0887939",
+    f"arn:aws:ec2:{REGION}:{ACCOUNT}:elastic-ip/eipalloc-08b4698003d9bf1b6",
+    f"arn:aws:ec2:{REGION}:{ACCOUNT}:internet-gateway/igw-0c17103ba50d331ec",
+    f"arn:aws:ec2:{REGION}:{ACCOUNT}:subnet/subnet-01948c4b743456cdb",
+    f"arn:aws:ec2:{REGION}:{ACCOUNT}:route-table/rtb-0df112dead1400b10",
+    f"arn:aws:ec2:{REGION}:{ACCOUNT}:vpc/vpc-026855e1f21157f1b",
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:launch-template/lt-0123456789abcdef0",
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:key-pair/key-0123456789abcdef0",
     f"arn:aws:cloudfront::{ACCOUNT}:distribution/E1A2B3C4D5E6F7",
@@ -91,6 +101,39 @@ def test_emr_serverless_application_goes_before_what_it_uses() -> None:
     assert application < DELETE_ORDER[("ec2", "security-group")]
     assert application < DELETE_ORDER[("iam", "role")]
     assert application < DeletionPlan.rank(f"arn:aws:logs:{REGION}:{ACCOUNT}:log-group:/aws/emr-serverless/pmm")
+
+
+@pytest.mark.parametrize(
+    "first, then",
+    [
+        # An RDS instance's network interfaces hold its security groups; its subnet group is in use until it goes.
+        (("rds", "db"), ("ec2", "security-group")),
+        (("rds", "db"), ("rds", "subgrp")),
+        (("rds", "cluster"), ("rds", "db")),
+        (("rds", "cluster"), ("rds", "subgrp")),
+        # A DB subnet group holds its subnets.
+        (("rds", "subgrp"), ("ec2", "subnet")),
+        # An interface endpoint's network interfaces are in subnets and security groups.
+        (("ec2", "vpc-endpoint"), ("ec2", "security-group")),
+        (("ec2", "vpc-endpoint"), ("ec2", "subnet")),
+        # A NAT gateway holds its elastic IP, which keeps the internet gateway attached.
+        (("ec2", "natgateway"), ("ec2", "elastic-ip")),
+        (("ec2", "elastic-ip"), ("ec2", "internet-gateway")),
+        # A route table goes once no subnet is associated with it.
+        (("ec2", "subnet"), ("ec2", "route-table")),
+        # The VPC goes after everything in it.
+        (("ec2", "security-group"), ("ec2", "vpc")),
+        (("ec2", "internet-gateway"), ("ec2", "vpc")),
+        (("ec2", "route-table"), ("ec2", "vpc")),
+        (("ec2", "vpc-flow-log"), ("ec2", "vpc")),
+        (("ec2", "network-interface"), ("ec2", "subnet")),
+        (("ec2", "instance"), ("ec2", "subnet")),
+        (("lambda", "function"), ("ec2", "subnet")),
+    ],
+)
+def test_vpc_and_rds_resources_go_before_what_they_use(first, then) -> None:
+    """Each resource of a VPC goes before what EC2 or RDS won't delete while it is there."""
+    assert DELETE_ORDER[first] < DELETE_ORDER[then]
 
 
 def test_resource_without_class_is_skipped() -> None:

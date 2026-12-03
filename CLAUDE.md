@@ -114,13 +114,26 @@ Entry points are registered in `setup.py` `console_scripts`.
 - `infrahouse_toolkit/aws/resource_discovery.py` — behind `ih-aws resources`: finds resources by tags with the
   Resource Groups Tagging API, plus IAM roles and auto scaling groups (`AutoScalingGroupFinder`) searched for
   directly, since the Tagging API misses them; `resource_for_arn()` maps an ARN to its infrahouse-core class. A
-  listener's default rule is left out of verified results (it goes with its listener), and security groups come as
-  `SecurityGroupWithLambdaCleanup`, whose plain `delete()` removes orphaned Lambda network interfaces.
+  listener's default rule is left out of verified results (it goes with its listener), and so are a VPC's defaults
+  (`VPCDefaults`), and security groups come as `SecurityGroupWithLambdaCleanup`, whose plain `delete()` removes
+  orphaned Lambda network interfaces.
   `parse_arn()` splits the resource part at its first colon or slash, whichever comes first; one that starts with
   a slash (EMR Serverless: `/applications/<id>`) is read after it, so the type is `applications` and the ID `<id>`.
   An application maps to core's `EMRServerlessApplication`, whose `delete()` stops a `STARTED` one first (a
   `timeout()` wait, `SIGALRM`: main thread only); a job run (`<id>/jobruns/<id>`) maps to nothing, it goes with
   its application
+- `infrahouse_toolkit/aws/vpc_resources.py` — `VPC_RESOURCE_CLASSES`, core's class for each EC2 type of a VPC
+  (`vpc`, `subnet`, `route-table`, `internet-gateway`, `elastic-ip` by allocation ID, `vpc-endpoint`,
+  `vpc-flow-log`; `InternetGateway.delete()` detaches first). `VPCDefaults` tells apart what goes with the VPC and is
+  left out of verified results: the default security group (`GroupName` `default`, a name EC2 reserves), the main
+  route table (`Associations[].Main`, it can be tagged) and the default network ACL (`IsDefault`), by those markers,
+  never by names or tags. A resource that can't be described is kept
+- `infrahouse_toolkit/aws/rds_deletion.py` — `RDS_RESOURCE_CLASSES` for `rds` `db:`, `cluster:` (the toolkit's
+  `RDSInstanceWithProtectionCheck` / `RDSClusterWithProtectionCheck`) and `subgrp:` (core's `RDSDBSubnetGroup`,
+  whose `IHRDSDBSubnetGroupInUse` is retried). `deleting` is status `deleting`, which the deleter counts as in
+  progress; `delete()` raises `IHDeletionProtected` for deletion protection, never turns it off, and deletes no
+  cluster member then. An instance in a DB cluster (Aurora) is refused when the cluster is protected: AWS deletes
+  a protected cluster's instances. Both delete without a final snapshot
 - `infrahouse_toolkit/aws/ebs_volume.py` — `EBSVolume`, what `resource_for_arn()` gives for a volume. `delete()`
   force-detaches a data volume; a root volume (attachment `Device` == the instance's `RootDeviceName`) can't be
   detached: while its instance isn't terminated (`shutting-down` included) it raises `IHRootVolumeInUse` (also
@@ -137,7 +150,8 @@ Entry points are registered in `setup.py` `console_scripts`.
   module's policy), it retries once as the owner role, assumed with the `--aws-profile` session's STS client (core's
   `Secret(role_arn=...)` would assume it from the default credential chain instead). Only an IAM role ARN in the
   secret's partition and account is assumed; no owner tag, any other value, or a failed AssumeRole raises
-  `IHSecretOwnerRoleError` (also core's `IHAWSException`), naming the role
+  `IHSecretOwnerRoleError` (also core's `IHAWSException`), naming the role. The owner role's own
+  `AccessDeniedException` is raised as `IHSecretOwnerRoleDenied`, which still is that `ClientError`, chained
 - `infrahouse_toolkit/aws/resource_deletion.py` — behind `ih-aws resources delete`: `DeletionPlan` sorts resources by
   `DELETE_ORDER`, the one rank table, keyed on (service, resource type) as `parse_arn()` gives them (a type it doesn't
   name gets `DEFAULT_DELETE_RANK`): give a newly mapped type its rank there. `ResourceDeleter` deletes in that order, in
@@ -147,8 +161,15 @@ Entry points are registered in `setup.py` `console_scripts`.
   whose `delete()` returned isn't retried; one that no longer `exists`, or an auto scaling group / CloudFront
   distribution already being deleted (or an unforced secret already scheduled for deletion), isn't deleted.
   `ClientError`, `BotoCoreError` (e.g. `WaiterError`), `IHAWSException` and `TimeoutError` fail one resource, never the
-  run; an error in the deleter's own lookups fails that lookup for the pass. Its `sleep` / `monotonic` are
-  module-level (patched in tests) or injected. The command exits 1 when any resource ends failed
+  run; an error in the deleter's own lookups fails that lookup for the pass. An RDS instance or cluster being deleted
+  is in progress. `FailureTriage` tells a failure no pass can fix: the errors in `PERMANENT_ERROR_TYPES` /
+  `PERMANENT_ERROR_CODES` (by service; the one documented list: add to it only when sure), or an
+  `IHSecurityGroupInUse` whose interfaces belong to an RDS instance (`RDSNetworkInterface`; the instances in the group
+  are looked up) or to an EC2 instance as its primary interface (`DeviceIndex` 0; an ECS task's secondary interface,
+  or an interface the run deletes itself, never counts), that the run doesn't delete and isn't being deleted. It sets
+  `permanent_reason`: reported at once and in the summary, not retried; the run ends when nothing retryable is left.
+  Anything else, or a failed lookup, is retried. Its `sleep` / `monotonic` are module-level (patched in tests) or
+  injected. The command exits 1 when any resource ends failed
 - `infrahouse_toolkit/github_runner/` — `RunnerRegistration`, behind `ih-github runner register`: runs the actions
   runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
   from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to

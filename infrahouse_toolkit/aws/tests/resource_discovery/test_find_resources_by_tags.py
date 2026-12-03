@@ -123,3 +123,95 @@ def test_listener_rule_that_cannot_be_described_is_kept() -> None:
     resources = find_resources_by_tags(session, TAG_FILTERS, verify=True)
 
     assert resources == [{"arn": LISTENER_RULE_ARN, "tags": TAGS, "exists": True}]
+
+
+DEFAULT_SG_ARN = "arn:aws:ec2:us-east-1:123456789012:security-group/sg-018c0b27a7691925a"
+MAIN_ROUTE_TABLE_ARN = "arn:aws:ec2:us-east-1:123456789012:route-table/rtb-0df112dead1400b10"
+DEFAULT_ACL_ARN = "arn:aws:ec2:us-east-1:123456789012:network-acl/acl-0abcdef1234567890"
+VPC_ARN = "arn:aws:ec2:us-east-1:123456789012:vpc/vpc-026855e1f21157f1b"
+
+
+def _vpc_session(group_name: str = "default", main: bool = True, acl_default: bool = True) -> FakeSession:
+    """
+    A session whose Tagging API returns a VPC, a security group, a route table and a network ACL, as the issue's
+    run found them: the group named *group_name*, the route table with or without the main association, the network
+    ACL default or not.
+    """
+    session = FakeSession(tagging_arns=[VPC_ARN, DEFAULT_SG_ARN, MAIN_ROUTE_TABLE_ARN, DEFAULT_ACL_ARN], asg_arns=[])
+    ec2 = session.clients["ec2"]
+    ec2.describe_security_groups.return_value = {
+        "SecurityGroups": [{"GroupId": "sg-018c0b27a7691925a", "GroupName": group_name}]
+    }
+    associations = [{"SubnetId": "subnet-01948c4b743456cdb", "Main": False}]
+    if main:
+        associations.append({"Main": True, "RouteTableAssociationId": "rtbassoc-0abcdef1234567890"})
+    ec2.describe_route_tables.return_value = {
+        "RouteTables": [{"RouteTableId": "rtb-0df112dead1400b10", "Associations": associations}]
+    }
+    ec2.describe_network_acls.return_value = {
+        "NetworkAcls": [{"NetworkAclId": "acl-0abcdef1234567890", "IsDefault": acl_default}]
+    }
+    return session
+
+
+def test_vpc_defaults_left_out() -> None:
+    """
+    The issue's case: a VPC's default security group, its main route table (tagged too) and its default network
+    ACL go with the VPC, so they aren't listed, nor attempted on their own.  The VPC is.
+    """
+    session = _vpc_session()
+
+    resources = find_resources_by_tags(session, TAG_FILTERS, verify=True)
+
+    assert _arns(resources) == [VPC_ARN]
+    ec2 = session.clients["ec2"]
+    ec2.describe_route_tables.assert_called_with(RouteTableIds=["rtb-0df112dead1400b10"])
+    ec2.describe_network_acls.assert_called_with(NetworkAclIds=["acl-0abcdef1234567890"])
+
+
+def test_vpc_resources_that_arent_defaults_are_listed() -> None:
+    """
+    A security group not named default, a route table without the main association (one associated with a
+    subnet only) and a network ACL that isn't the default are listed.
+    """
+    session = _vpc_session(group_name="pytest-postgres", main=False, acl_default=False)
+
+    resources = find_resources_by_tags(session, TAG_FILTERS, verify=True)
+
+    assert sorted(_arns(resources)) == sorted([VPC_ARN, DEFAULT_SG_ARN, MAIN_ROUTE_TABLE_ARN, DEFAULT_ACL_ARN])
+
+
+def test_route_table_without_associations_is_listed() -> None:
+    """A route table with no association at all isn't the main one."""
+    session = _vpc_session(main=False)
+    session.clients["ec2"].describe_route_tables.return_value = {
+        "RouteTables": [{"RouteTableId": "rtb-0df112dead1400b10", "Associations": []}]
+    }
+
+    resources = find_resources_by_tags(session, TAG_FILTERS, verify=True)
+
+    assert MAIN_ROUTE_TABLE_ARN in _arns(resources)
+
+
+def test_vpc_default_that_cannot_be_described_is_kept() -> None:
+    """If whether a resource is a VPC default can't be told, it's listed, as an unverifiable resource is."""
+    session = _vpc_session()
+    session.clients["ec2"].describe_network_acls.side_effect = ClientError(
+        {"Error": {"Code": "UnauthorizedOperation", "Message": "not authorized"}}, "DescribeNetworkAcls"
+    )
+
+    resources = find_resources_by_tags(session, TAG_FILTERS, verify=True)
+
+    assert sorted(_arns(resources)) == sorted([VPC_ARN, DEFAULT_ACL_ARN])
+
+
+def test_vpc_defaults_listed_without_verify() -> None:
+    """--no-verify makes no per-resource calls: VPC defaults are listed."""
+    session = _vpc_session()
+
+    resources = find_resources_by_tags(session, TAG_FILTERS, verify=False)
+
+    assert len(resources) == 4
+    session.clients["ec2"].describe_security_groups.assert_not_called()
+    session.clients["ec2"].describe_route_tables.assert_not_called()
+    session.clients["ec2"].describe_network_acls.assert_not_called()
