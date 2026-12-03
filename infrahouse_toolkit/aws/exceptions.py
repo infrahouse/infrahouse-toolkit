@@ -119,3 +119,30 @@ class IHDeletionProtected(IHAWSException, IHCoreAWSException):
         else:
             what = f"{kind} {resource_id} has deletion protection on: turn it off"
         super().__init__(f"{what} to delete it.  ih-aws resources delete doesn't change it.")
+
+
+class IHECSTaskDefinitionDeletionRefused(IHAWSException, IHCoreAWSException):
+    """
+    ECS refused to delete a task definition revision.
+
+    ``DeleteTaskDefinitions`` is a batch call: when it can't delete a revision, it doesn't fail, it succeeds and
+    lists the revision under ``failures`` with a reason and a detail.  ECS doesn't model the reasons (botocore's
+    ``Failure`` shape has a free-form ``reason``), so this is raised when the revision is listed there and isn't
+    ``DELETE_IN_PROGRESS`` afterwards.  It isn't a ``ClientError``: ECS gave no error code, and returned the failure
+    in a successful response, so there is no AWS exception to chain to.
+
+    It is also infrahouse-core's ``IHAWSException``, the error ``ResourceDeleter`` fails one resource on.
+
+    :param task_definition_arn: The revision.
+    :param reason: The failure's ``reason``.
+    :param detail: The failure's ``detail``, ``None`` without one.
+    """
+
+    def __init__(self, task_definition_arn: str, reason: Optional[str], detail: Optional[str] = None):
+        self.task_definition_arn = task_definition_arn
+        self.reason = reason
+        self.detail = detail
+        message = f"ECS refused to delete task definition {task_definition_arn}: {reason or 'no reason given'}"
+        if detail:
+            message = f"{message} ({detail})"
+        super().__init__(f"{message}.")
