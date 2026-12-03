@@ -34,6 +34,7 @@ from infrahouse_toolkit.aws.exceptions import (
 )
 from infrahouse_toolkit.aws.owned_secret import OwnedSecret
 from infrahouse_toolkit.aws.rds_deletion import (
+    DELETING_STATUS,
     RDSClusterWithProtectionCheck,
     RDSInstanceWithProtectionCheck,
 )
@@ -136,9 +137,6 @@ PERMANENT_ERROR_TYPES: Dict[type, str] = {
 
 # How RDS describes the network interfaces of its DB instances.
 RDS_INTERFACE_DESCRIPTION = "RDSNetworkInterface"
-
-# The status of an RDS DB instance being deleted.
-_RDS_DELETING = "deleting"
 
 # Instance states in which an instance keeps its network interfaces until someone terminates it.
 _LIVE_INSTANCE_STATES = ["pending", "running", "stopping", "stopped"]
@@ -423,7 +421,7 @@ class FailureTriage:  # pylint: disable=too-few-public-methods
             instance_key = ("rds", "db", instance["DBInstanceIdentifier"])
             cluster_key = ("rds", "cluster", instance.get("DBClusterIdentifier"))
             status = instance.get("DBInstanceStatus", "")
-            if status == _RDS_DELETING or self._may_remove(*instance_key) or self._may_remove(*cluster_key):
+            if status == DELETING_STATUS or self._may_remove(*instance_key) or self._may_remove(*cluster_key):
                 continue
             held.append(self._holder(f"RDS DB instance {instance_key[2]} ({status})", instance_key, cluster_key))
         return held
