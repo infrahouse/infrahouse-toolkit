@@ -295,11 +295,29 @@ def test_group_held_by_a_lambda_deleted_in_the_run_is_retried(session, clients, 
     clients["rds"].get_paginator.assert_not_called()
 
 
-def test_group_held_by_a_running_instance_outside_the_run_fails_at_once(session, clients, clock) -> None:
-    """A running instance the run doesn't terminate holds the group for good."""
+def _attachments(clients, interface: NetworkInterface, device_index: int) -> None:
+    """Make DescribeNetworkInterfaces give *interface* attached to its instance at *device_index*."""
+    clients["ec2"].describe_network_interfaces.return_value = {
+        "NetworkInterfaces": [
+            {
+                "NetworkInterfaceId": interface.network_interface_id,
+                "Attachment": {"InstanceId": interface.instance_id, "DeviceIndex": device_index},
+            }
+        ]
+    }
+
+
+def _running(clients, instance_id: str = "i-0123456789abcdef0") -> None:
+    """Make DescribeInstances give *instance_id* as running."""
     clients["ec2"].get_paginator.return_value.paginate.return_value = [
-        {"Reservations": [{"Instances": [{"InstanceId": "i-0123456789abcdef0", "State": {"Name": "running"}}]}]}
+        {"Reservations": [{"Instances": [{"InstanceId": instance_id, "State": {"Name": "running"}}]}]}
     ]
+
+
+def test_group_held_by_a_running_instance_outside_the_run_fails_at_once(session, clients, clock) -> None:
+    """A running instance the run doesn't terminate holds the group for good, by its primary interface."""
+    _attachments(clients, INSTANCE_INTERFACE, device_index=0)
+    _running(clients)
     group = resource(delete_effect=_in_use(INSTANCE_INTERFACE))
     targets = [target(GROUP_ARN, group)]
 
@@ -308,6 +326,9 @@ def test_group_held_by_a_running_instance_outside_the_run_fails_at_once(session,
     assert targets[0].permanent_reason == (
         "the group is held by instance i-0123456789abcdef0 (running), which this run doesn't delete"
     )
+    clients["ec2"].describe_network_interfaces.assert_called_once_with(
+        Filters=[{"Name": "network-interface-id", "Values": ["eni-0bbbbbbbbbbbbbbbb"]}]
+    )
     filters = clients["ec2"].get_paginator.return_value.paginate.call_args.kwargs["Filters"]
     assert filters == [
         {"Name": "instance-id", "Values": ["i-0123456789abcdef0"]},
@@ -315,8 +336,63 @@ def test_group_held_by_a_running_instance_outside_the_run_fails_at_once(session,
     ]
 
 
-def test_group_held_by_an_instance_shutting_down_is_retried(session, clock) -> None:
+def test_group_held_by_an_ecs_task_interface_is_retried(session, clients, clock) -> None:
+    """
+    An ECS awsvpc task's interface is attached to its running container instance, outside the run, as a secondary
+    interface.  ECS deletes it when the task stops: while the run deletes the service, the group is retried.
+    """
+    task_interface = NetworkInterface(
+        network_interface_id="eni-0cccccccccccccccc",
+        status="in-use",
+        interface_type="interface",
+        description=f"arn:aws:ecs:{REGION}:{ACCOUNT}:attachment/11111111-2222-3333-4444-555555555555",
+        attachment_id="eni-attach-0cccccccccccccccc",
+        instance_id="i-0123456789abcdef0",
+    )
+    _attachments(clients, task_interface, device_index=1)
+    _running(clients)
+    group = resource(delete_effect=[_in_use(task_interface), None])
+    targets = [target(f"arn:aws:ecs:{REGION}:{ACCOUNT}:service/pmm-cluster/pmm", resource()), target(GROUP_ARN, group)]
+
+    _deleter(session, clock).delete(targets)
+
+    assert [t.state for t in targets] == [DeletionState.DELETED, DeletionState.DELETED]
+    assert targets[1].permanent_reason is None
+    clients["ec2"].get_paginator.assert_not_called()
+
+
+def test_group_held_by_the_runs_own_interface_is_retried(session, clients, clock) -> None:
+    """
+    A network interface the run deletes itself, the secondary interface of an instance outside the run, may still
+    be detaching when the group fails: the group is retried, without looking the interface up.
+    """
+    interface_arn = f"arn:aws:ec2:{REGION}:{ACCOUNT}:network-interface/{INSTANCE_INTERFACE.network_interface_id}"
+    detaching = resource(delete_effect=[client_error("InvalidNetworkInterface.InUse", "still attached"), None])
+    _attachments(clients, INSTANCE_INTERFACE, device_index=0)
+    _running(clients)
+    group = resource(delete_effect=[_in_use(INSTANCE_INTERFACE), None])
+    targets = [target(interface_arn, detaching), target(GROUP_ARN, group)]
+
+    _deleter(session, clock).delete(targets)
+
+    assert [t.state for t in targets] == [DeletionState.DELETED, DeletionState.DELETED]
+    clients["ec2"].describe_network_interfaces.assert_not_called()
+
+
+def test_group_held_when_interfaces_cant_be_described_is_retried(session, clients, clock) -> None:
+    """If the interfaces can't be described, which instance's primary interface holds the group isn't known."""
+    clients["ec2"].describe_network_interfaces.side_effect = EndpointConnectionError(endpoint_url="https://ec2")
+    _running(clients)
+    group = resource(delete_effect=[_in_use(INSTANCE_INTERFACE), None])
+
+    _deleter(session, clock).delete([target(GROUP_ARN, group)])
+
+    assert group.delete.call_count == 2
+
+
+def test_group_held_by_an_instance_shutting_down_is_retried(session, clients, clock) -> None:
     """An instance that isn't pending, running, stopping or stopped (shutting down) will release the group."""
+    _attachments(clients, INSTANCE_INTERFACE, device_index=0)
     group = resource(delete_effect=[_in_use(INSTANCE_INTERFACE), None])
     targets = [target(GROUP_ARN, group)]
 

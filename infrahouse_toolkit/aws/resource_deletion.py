@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from enum import Enum
 from logging import getLogger
 from time import monotonic, sleep
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
@@ -26,6 +26,7 @@ from infrahouse_core.aws.exceptions import (
     IHSecretNotFound,
     IHSecurityGroupInUse,
 )
+from infrahouse_core.aws.security_group import NetworkInterface
 
 from infrahouse_toolkit.aws.exceptions import (
     IHDeletionProtected,
@@ -316,10 +317,13 @@ class FailureTriage:  # pylint: disable=too-few-public-methods
       so the RDS instances whose VPC security groups include the group are looked up.  One holds the group for good
       when RDS isn't deleting it (status ``deleting``) and the run doesn't delete it: neither it nor its cluster is in
       the run, or its deletion there failed for good.
-    - An instance's interface, attached to an instance.  The instance holds the group for good when the run didn't
-      terminate it, doesn't delete it (or its termination failed for good) and its state is ``pending``,
-      ``running``, ``stopping`` or ``stopped``.  While the run has an auto scaling group it may still delete, the
-      instances that group will terminate aren't all known: then no instance is taken to hold a group for good.
+    - An instance's primary interface (device index 0, read with ``DescribeNetworkInterfaces``): it goes only with
+      its instance.  The instance holds the group for good when the run didn't terminate it, doesn't delete it (or
+      its termination failed for good) and its state is ``pending``, ``running``, ``stopping`` or ``stopped``.  A
+      secondary interface, such as an ECS ``awsvpc`` task's on its container instance, goes when what attached it
+      detaches it, and an interface the run deletes itself may still go: neither counts.  While the run has an
+      auto scaling group it may still delete, the instances that group will terminate aren't all known: then no
+      instance is taken to hold a group for good.
 
     Anything else is retried: a Lambda function's interfaces (AWS releases them in its own time, and one interface
     can serve several functions), an EFS mount target's, a load balancer's, a VPC endpoint's, an interface nothing
@@ -368,17 +372,26 @@ class FailureTriage:  # pylint: disable=too-few-public-methods
                 return target
         return None
 
-    def _held_by_instances(self, instance_ids: List[str]) -> List[str]:
+    def _held_by_instances(self, interfaces: Sequence[NetworkInterface]) -> List[str]:
         """
-        :return: For each of the instances that holds a group for good, what holds it; empty if none does, or if
-            that can't be told.
+        :param interfaces: The interfaces in the group.
+        :return: For each instance that holds the group for good, what holds it; empty if none does, or if that
+            can't be told.
         """
+        attached = [
+            interface.network_interface_id
+            for interface in interfaces
+            if interface.instance_id
+            and not self._may_remove("ec2", "network-interface", interface.network_interface_id)
+        ]
+        if not attached or self._may_remove_a_group():
+            return []
         candidates = [
             instance_id
-            for instance_id in instance_ids
+            for instance_id in self._primary_interface_instances(attached)
             if instance_id not in self._terminated_instances and not self._may_remove("ec2", "instance", instance_id)
         ]
-        if not candidates or self._may_remove_a_group():
+        if not candidates:
             return []
         states: Dict[str, str] = {}
         try:
@@ -432,11 +445,7 @@ class FailureTriage:  # pylint: disable=too-few-public-methods
         held: List[str] = []
         if any(interface.description == RDS_INTERFACE_DESCRIPTION for interface in interfaces):
             held.extend(self._held_by_rds(error.group_id))
-        held.extend(
-            self._held_by_instances(
-                sorted({interface.instance_id for interface in interfaces if interface.instance_id})
-            )
-        )
+        held.extend(self._held_by_instances(interfaces))
         if not held:
             return None
         return f"the group is held by {'; '.join(held)}"
@@ -463,6 +472,27 @@ class FailureTriage:  # pylint: disable=too-few-public-methods
                 if target.permanent_reason is None:
                     return True
         return False
+
+    def _primary_interface_instances(self, interface_ids: List[str]) -> List[str]:
+        """
+        The instances whose primary interface (device index 0) is one of *interface_ids*, sorted.  Only a primary
+        interface goes with its instance alone: a secondary one, such as an ECS ``awsvpc`` task's on its container
+        instance, goes when what attached it detaches it.  Empty when the interfaces can't be described.
+        """
+        try:
+            # A filter, unlike NetworkInterfaceIds, doesn't fail on an interface that is already gone.
+            response = self._client("ec2").describe_network_interfaces(
+                Filters=[{"Name": "network-interface-id", "Values": interface_ids}]
+            )
+        except (ClientError, BotoCoreError) as exc:
+            LOG.debug("Can't describe network interfaces %s: %s", ", ".join(interface_ids), exc)
+            return []
+        instance_ids = set()
+        for interface in response.get("NetworkInterfaces", []):
+            attachment = interface.get("Attachment") or {}
+            if attachment.get("DeviceIndex") == 0 and attachment.get("InstanceId"):
+                instance_ids.add(attachment["InstanceId"])
+        return sorted(instance_ids)
 
 
 class InstanceTermination:  # pylint: disable=too-few-public-methods

@@ -3,7 +3,7 @@ Fixtures for the resource deletion tests: a clock that only sleeps move, a sessi
 API.
 """
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence
 from unittest.mock import MagicMock
 
 import botocore.session
@@ -49,11 +49,12 @@ def _clock() -> FakeClock:
 @pytest.fixture(name="clients")
 def _clients() -> Dict[str, MagicMock]:
     """
-    The session's clients, by service.  No instance is left to terminate, no group is being deleted, and there is
-    no RDS DB instance.
+    The session's clients, by service.  No instance is left to terminate, no network interface is found, no group
+    is being deleted, and there is no RDS DB instance.
     """
     ec2 = MagicMock()
     ec2.get_paginator.return_value.paginate.return_value = [{"Reservations": []}]
+    ec2.describe_network_interfaces.return_value = {"NetworkInterfaces": []}
     autoscaling = MagicMock()
     autoscaling.describe_auto_scaling_groups.return_value = {"AutoScalingGroups": []}
     cloudfront = MagicMock()
@@ -114,6 +115,7 @@ class FakeRDS:
         self.client.describe_db_clusters.side_effect = self._describe_db_clusters
         self.client.delete_db_instance.side_effect = self._delete_db_instance
         self.client.delete_db_cluster.side_effect = self._delete_db_cluster
+        self.client.get_paginator.side_effect = self._get_paginator
 
     def add_cluster(self, cluster_id: str, members: List[str], status: str = "available", protected: bool = False):
         """Add a cluster and its member instances."""
@@ -121,11 +123,20 @@ class FakeRDS:
         for member in members:
             self.add_instance(member, cluster_id=cluster_id)
 
-    def add_instance(
-        self, instance_id: str, status: str = "available", protected: bool = False, cluster_id: Optional[str] = None
+    def add_instance(  # pylint: disable=too-many-arguments
+        self,
+        instance_id: str,
+        status: str = "available",
+        protected: bool = False,
+        cluster_id: Optional[str] = None,
+        security_groups: Sequence[str] = (),
     ):
-        """Add an instance."""
-        self.instances[instance_id] = {"DBInstanceStatus": status, "DeletionProtection": protected}
+        """Add an instance, in the VPC security groups *security_groups*."""
+        self.instances[instance_id] = {
+            "DBInstanceStatus": status,
+            "DeletionProtection": protected,
+            "VpcSecurityGroups": [{"VpcSecurityGroupId": group, "Status": "active"} for group in security_groups],
+        }
         if cluster_id:
             self.instances[instance_id]["DBClusterIdentifier"] = cluster_id
 
@@ -156,7 +167,22 @@ class FakeRDS:
             raise client_error("InvalidParameterCombination", "Cannot delete protected DB Instance", "DeleteDBInstance")
         if instance["DBInstanceStatus"] == "deleting":
             raise rds_error("InvalidDBInstanceStateFault", "Instance is already being deleted.", "DeleteDBInstance")
+        if instance["DBInstanceStatus"] != "available":
+            raise rds_error(
+                "InvalidDBInstanceStateFault",
+                f"Instance {DBInstanceIdentifier} is not in available state.",
+                "DeleteDBInstance",
+            )
         instance["DBInstanceStatus"] = "deleting"
+
+    def _get_paginator(self, operation: str) -> MagicMock:
+        """DescribeDBInstances' paginator: one page with every instance, as FailureTriage reads it."""
+        assert operation == "describe_db_instances"
+        paginator = MagicMock()
+        paginator.paginate.side_effect = lambda: [
+            {"DBInstances": [{"DBInstanceIdentifier": k, **v} for k, v in self.instances.items()]}
+        ]
+        return paginator
 
     def _describe_db_clusters(self, DBClusterIdentifier):  # pylint: disable=invalid-name
         cluster = self._cluster(DBClusterIdentifier, "DescribeDBClusters")
