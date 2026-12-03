@@ -20,6 +20,7 @@ import boto3
 from botocore.exceptions import ClientError
 from infrahouse_core.aws import (
     ASG,
+    VPC,
     ACMCertificate,
     CloudFrontCachePolicy,
     CloudFrontDistribution,
@@ -30,6 +31,7 @@ from infrahouse_core.aws import (
     DynamoDBTable,
     EC2Instance,
     EFSFileSystem,
+    ElasticIP,
     ELBListener,
     ELBListenerRule,
     ELBLoadBalancer,
@@ -39,13 +41,21 @@ from infrahouse_core.aws import (
     IAMInstanceProfile,
     IAMPolicy,
     IAMRole,
+    InternetGateway,
     KMSKey,
     LambdaFunction,
     NATGateway,
+    RDSCluster,
+    RDSDBSubnetGroup,
+    RDSInstance,
+    RouteTable,
     S3Bucket,
     SecurityGroup,
     SNSTopic,
     SQSQueue,
+    Subnet,
+    VPCEndpoint,
+    VPCFlowLog,
     Zone,
 )
 from tabulate import tabulate
@@ -530,6 +540,24 @@ def resource_for_arn(  # pylint: disable=too-many-arguments
             return KeyPair(resource_id, region=arn_region, session=session)
         if resource_type == "launch-template":
             return LaunchTemplate(resource_id, region=arn_region, session=session)
+        # A VPC and what is in it.  A VPC's default security group, main route table and default network ACL go with
+        # the VPC: find_resources_by_tags() leaves them out.
+        if resource_type == "vpc":
+            return VPC(resource_id, region=arn_region, role_arn=role_arn, session=session)
+        if resource_type == "subnet":
+            return Subnet(resource_id, region=arn_region, role_arn=role_arn, session=session)
+        if resource_type == "route-table":
+            return RouteTable(resource_id, region=arn_region, role_arn=role_arn, session=session)
+        if resource_type == "internet-gateway":
+            # delete() detaches the gateway from its VPC first.
+            return InternetGateway(resource_id, region=arn_region, role_arn=role_arn, session=session)
+        if resource_type == "elastic-ip":
+            # The ID is the allocation ID, eipalloc-...
+            return ElasticIP(resource_id, region=arn_region, role_arn=role_arn, session=session)
+        if resource_type == "vpc-endpoint":
+            return VPCEndpoint(resource_id, region=arn_region, role_arn=role_arn, session=session)
+        if resource_type == "vpc-flow-log":
+            return VPCFlowLog(resource_id, region=arn_region, role_arn=role_arn, session=session)
         return None
 
     # IAM (global — no region)
@@ -556,6 +584,17 @@ def resource_for_arn(  # pylint: disable=too-many-arguments
             return ELBListener(arn, region=arn_region, role_arn=role_arn, session=session)
         if resource_type == "listener-rule":
             return ELBListenerRule(arn, region=arn_region, role_arn=role_arn, session=session)
+        return None
+
+    # RDS.  The ARN is ``...:db:<id>``, ``...:cluster:<id>`` or ``...:subgrp:<name>``.  An instance and a cluster
+    # are deleted without a final snapshot.
+    if service == "rds":
+        if resource_type == "db":
+            return RDSInstance(resource_id, region=arn_region, role_arn=role_arn, session=session)
+        if resource_type == "cluster":
+            return RDSCluster(resource_id, region=arn_region, role_arn=role_arn, session=session)
+        if resource_type == "subgrp":
+            return RDSDBSubnetGroup(resource_id, region=arn_region, role_arn=role_arn, session=session)
         return None
 
     # EFS

@@ -6,6 +6,7 @@ import pytest
 from botocore.exceptions import ClientError
 from infrahouse_core.aws import (
     ASG,
+    VPC,
     ACMCertificate,
     CloudFrontCachePolicy,
     CloudFrontDistribution,
@@ -16,6 +17,7 @@ from infrahouse_core.aws import (
     DynamoDBTable,
     EC2Instance,
     EFSFileSystem,
+    ElasticIP,
     ELBListener,
     ELBListenerRule,
     ELBLoadBalancer,
@@ -25,14 +27,22 @@ from infrahouse_core.aws import (
     IAMInstanceProfile,
     IAMPolicy,
     IAMRole,
+    InternetGateway,
     KMSKey,
     LambdaFunction,
     NATGateway,
+    RDSCluster,
+    RDSDBSubnetGroup,
+    RDSInstance,
+    RouteTable,
     S3Bucket,
     Secret,
     SecurityGroup,
     SNSTopic,
     SQSQueue,
+    Subnet,
+    VPCEndpoint,
+    VPCFlowLog,
     Zone,
 )
 
@@ -76,6 +86,16 @@ LISTENER_RULE_ARN = (
         ("arn:aws:ec2:us-east-1:123456789012:volume/vol-0abcdef1234567890", EBSVolume),
         ("arn:aws:ec2:us-east-1:123456789012:key-pair/key-0abcdef1234567890", KeyPair),
         ("arn:aws:ec2:us-east-1:123456789012:launch-template/lt-0abcdef1234567890", LaunchTemplate),
+        ("arn:aws:ec2:us-east-1:123456789012:vpc/vpc-026855e1f21157f1b", VPC),
+        ("arn:aws:ec2:us-east-1:123456789012:subnet/subnet-01948c4b743456cdb", Subnet),
+        ("arn:aws:ec2:us-east-1:123456789012:route-table/rtb-0df112dead1400b10", RouteTable),
+        ("arn:aws:ec2:us-east-1:123456789012:internet-gateway/igw-0c17103ba50d331ec", InternetGateway),
+        ("arn:aws:ec2:us-east-1:123456789012:elastic-ip/eipalloc-08b4698003d9bf1b6", ElasticIP),
+        ("arn:aws:ec2:us-east-1:123456789012:vpc-endpoint/vpce-0c2b65c4ab21fb36f", VPCEndpoint),
+        ("arn:aws:ec2:us-east-1:123456789012:vpc-flow-log/fl-006edb865c97f836c", VPCFlowLog),
+        ("arn:aws:rds:us-east-1:123456789012:db:pytest-postgres-942b4991", RDSInstance),
+        ("arn:aws:rds:us-east-1:123456789012:cluster:my-aurora", RDSCluster),
+        ("arn:aws:rds:us-east-1:123456789012:subgrp:pytest-postgres-9e2b3f3b44ea7a1c9ae0887939", RDSDBSubnetGroup),
         ("arn:aws:iam::123456789012:role/my-role", IAMRole),
         ("arn:aws:iam::123456789012:policy/my-policy", IAMPolicy),
         ("arn:aws:iam::123456789012:instance-profile/my-profile", IAMInstanceProfile),
@@ -147,8 +167,11 @@ def test_resource_for_arn_returns_correct_class(arn: str, expected_class: type) 
     [
         "not-an-arn",
         # Unsupported EC2 sub-types
-        "arn:aws:ec2:us-east-1:123456789012:vpc/vpc-12345",
-        "arn:aws:ec2:us-east-1:123456789012:subnet/subnet-12345",
+        "arn:aws:ec2:us-east-1:123456789012:network-acl/acl-0abcdef1234567890",
+        "arn:aws:ec2:us-east-1:123456789012:dhcp-options/dopt-0abcdef1234567890",
+        # Unsupported RDS types
+        "arn:aws:rds:us-east-1:123456789012:pg:my-parameter-group",
+        "arn:aws:rds:us-east-1:123456789012:snapshot:my-snapshot",
         # A KMS alias is not a key
         "arn:aws:kms:us-east-1:123456789012:alias/my-key",
         # CloudWatch resources other than alarms
@@ -192,6 +215,42 @@ def test_resource_for_arn_returns_none_for_unsupported(arn: str) -> None:
         ),
         # EMRServerlessApplication takes the application ID, without the ARN's "/applications/".
         (EMR_APPLICATION_ARN, "application_id", "00g8l7unu75opr09"),
+        # The VPC classes take the resource's ID; ElasticIP the allocation ID.
+        ("arn:aws:ec2:us-east-1:123456789012:vpc/vpc-026855e1f21157f1b", "vpc_id", "vpc-026855e1f21157f1b"),
+        ("arn:aws:ec2:us-east-1:123456789012:subnet/subnet-01948c4b743456cdb", "subnet_id", "subnet-01948c4b743456cdb"),
+        (
+            "arn:aws:ec2:us-east-1:123456789012:route-table/rtb-0df112dead1400b10",
+            "route_table_id",
+            "rtb-0df112dead1400b10",
+        ),
+        (
+            "arn:aws:ec2:us-east-1:123456789012:internet-gateway/igw-0c17103ba50d331ec",
+            "igw_id",
+            "igw-0c17103ba50d331ec",
+        ),
+        (
+            "arn:aws:ec2:us-east-1:123456789012:elastic-ip/eipalloc-08b4698003d9bf1b6",
+            "allocation_id",
+            "eipalloc-08b4698003d9bf1b6",
+        ),
+        (
+            "arn:aws:ec2:us-east-1:123456789012:vpc-endpoint/vpce-0c2b65c4ab21fb36f",
+            "vpc_endpoint_id",
+            "vpce-0c2b65c4ab21fb36f",
+        ),
+        ("arn:aws:ec2:us-east-1:123456789012:vpc-flow-log/fl-006edb865c97f836c", "flow_log_id", "fl-006edb865c97f836c"),
+        # The RDS classes take the identifier or the name after the type.
+        (
+            "arn:aws:rds:us-east-1:123456789012:db:pytest-postgres-942b4991",
+            "db_instance_id",
+            "pytest-postgres-942b4991",
+        ),
+        ("arn:aws:rds:us-east-1:123456789012:cluster:my-aurora", "db_cluster_id", "my-aurora"),
+        (
+            "arn:aws:rds:us-east-1:123456789012:subgrp:pytest-postgres-9e2b3f3b44ea7a1c9ae0887939",
+            "db_subnet_group_name",
+            "pytest-postgres-9e2b3f3b44ea7a1c9ae0887939",
+        ),
     ],
 )
 def test_resource_for_arn_passes_identifier(arn: str, identifier: str, expected: str) -> None:

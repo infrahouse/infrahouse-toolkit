@@ -247,6 +247,48 @@ def test_parse_arn_leading_slash(arn: str, resource_type: str, resource_id: str)
             "launch-template",
             "lt-0abcdef1234567890",
         ),
+        # A VPC and what is in it
+        ("arn:aws:ec2:us-east-1:123456789012:vpc/vpc-026855e1f21157f1b", "vpc", "vpc-026855e1f21157f1b"),
+        ("arn:aws:ec2:us-east-1:123456789012:subnet/subnet-01948c4b743456cdb", "subnet", "subnet-01948c4b743456cdb"),
+        (
+            "arn:aws:ec2:us-east-1:123456789012:route-table/rtb-0df112dead1400b10",
+            "route-table",
+            "rtb-0df112dead1400b10",
+        ),
+        (
+            "arn:aws:ec2:us-east-1:123456789012:internet-gateway/igw-0c17103ba50d331ec",
+            "internet-gateway",
+            "igw-0c17103ba50d331ec",
+        ),
+        (
+            "arn:aws:ec2:us-east-1:123456789012:elastic-ip/eipalloc-08b4698003d9bf1b6",
+            "elastic-ip",
+            "eipalloc-08b4698003d9bf1b6",
+        ),
+        (
+            "arn:aws:ec2:us-east-1:123456789012:vpc-endpoint/vpce-0c2b65c4ab21fb36f",
+            "vpc-endpoint",
+            "vpce-0c2b65c4ab21fb36f",
+        ),
+        (
+            "arn:aws:ec2:us-east-1:123456789012:vpc-flow-log/fl-006edb865c97f836c",
+            "vpc-flow-log",
+            "fl-006edb865c97f836c",
+        ),
+        # A VPC's default network ACL is left out by its IsDefault: its type and ID are read for that.
+        (
+            "arn:aws:ec2:us-east-1:123456789012:network-acl/acl-0abcdef1234567890",
+            "network-acl",
+            "acl-0abcdef1234567890",
+        ),
+        # RDS: the colon comes first.
+        ("arn:aws:rds:us-east-1:123456789012:db:pytest-postgres-942b4991", "db", "pytest-postgres-942b4991"),
+        ("arn:aws:rds:us-east-1:123456789012:cluster:my-aurora", "cluster", "my-aurora"),
+        (
+            "arn:aws:rds:us-east-1:123456789012:subgrp:pytest-postgres-9e2b3f3b44ea7a1c9ae0887939",
+            "subgrp",
+            "pytest-postgres-9e2b3f3b44ea7a1c9ae0887939",
+        ),
         # The other mapped services
         ("arn:aws:dynamodb:us-east-1:123456789012:table/my-table", "table", "my-table"),
         ("arn:aws:sns:us-west-2:123456789012:my-topic", None, "my-topic"),
