@@ -130,7 +130,12 @@ Entry points are registered in `setup.py` `console_scripts`.
   errors and doesn't model `DeleteTaskDefinitions`' failure reasons. It describes the revision, deregisters only an
   `ACTIVE` one (any error raised) and does nothing for one `DELETE_IN_PROGRESS`. A revision listed under `failures`
   counts as deleted only if it is `DELETE_IN_PROGRESS` afterwards; otherwise `IHECSTaskDefinitionDeletionRefused`
-  (also core's `IHAWSException`, not a `ClientError`: ECS gives no code) names the failure's reason, and is retried
+  (also core's `IHAWSException`, not a `ClientError`: ECS gives no code) names the failure's reason, and is retried.
+  `exists` is `False` for `DELETE_IN_PROGRESS` and for the one not-found error, which ECS doesn't model either:
+  `ClientException` with the message `Unable to describe task definition.` (checked live), matched by code and
+  message together (`ECS_TASK_DEFINITION_NOT_FOUND_CODE` / `_MESSAGE`). Any other describe error is raised: discovery
+  then keeps the revision (`exists` `True`), and `ResourceDeleter` tries `delete()`, which raises it and fails the
+  revision, retried by the passes
 - `infrahouse_toolkit/aws/resource_listing.py` — `resources list`'s output: a table (the resources without a class
   last, under "Not checked"), JSON (keeps `has_resource_class`) or bare ARNs (lists them too); and `NOT_CHECKED_NOTE`,
   what both commands say of those resources
