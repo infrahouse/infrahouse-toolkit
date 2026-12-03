@@ -1,6 +1,7 @@
 """Tests for :class:`infrahouse_toolkit.aws.owned_secret.OwnedSecret`."""
 
 import logging
+import pickle
 from typing import Dict
 from unittest import mock
 from unittest.mock import MagicMock
@@ -10,7 +11,10 @@ from botocore.exceptions import ClientError
 from infrahouse_core.aws import Secret
 from infrahouse_core.aws.exceptions import IHAWSException
 
-from infrahouse_toolkit.aws.exceptions import IHSecretOwnerRoleError
+from infrahouse_toolkit.aws.exceptions import (
+    IHSecretOwnerRoleDenied,
+    IHSecretOwnerRoleError,
+)
 from infrahouse_toolkit.aws.owned_secret import OWNER_SESSION_NAME, OwnedSecret
 
 ACCOUNT = "123456789012"
@@ -299,10 +303,49 @@ def test_owner_role_that_cant_be_assumed_fails_naming_the_role(session, secretsm
     assert exc_info.value.__cause__ is assume_error
 
 
-def test_owner_delete_error_is_raised(session, secretsmanager, owner_secretsmanager, owner_session_class) -> None:
-    """When the owner role can't delete the secret either, its error is raised: one retry only."""
+def test_owner_denied_raises_owner_role_denied(
+    session, secretsmanager, owner_secretsmanager, owner_session_class
+) -> None:
+    """
+    When the owner role is denied the delete too, IHSecretOwnerRoleDenied names the role: still the owner's
+    AccessDeniedException, chained to it.  One retry only.
+    """
     secretsmanager.delete_secret.side_effect = _error("AccessDeniedException", RESOURCE_POLICY_DENY)
-    owner_error = _error("AccessDeniedException", RESOURCE_POLICY_DENY.replace(CALLER, OWNER))
+    owner_message = RESOURCE_POLICY_DENY.replace(CALLER, OWNER)
+    owner_error = _error("AccessDeniedException", owner_message)
+    owner_secretsmanager.delete_secret.side_effect = owner_error
+
+    with pytest.raises(IHSecretOwnerRoleDenied) as exc_info:
+        OwnedSecret(SECRET_ARN, region=REGION, session=session, owner=OWNER).delete()
+
+    error = exc_info.value
+    assert isinstance(error, ClientError)
+    assert isinstance(error, IHAWSException)
+    assert error.response["Error"]["Code"] == "AccessDeniedException"
+    assert error.operation_name == "DeleteSecret"
+    assert error.response["Error"]["Message"] == (
+        f"The owner role {OWNER} of secret {SECRET_ARN} is denied deleting it too: {owner_message}.  Deleting the "
+        "secret needs a principal in the secret's admins list."
+    )
+    assert error.__cause__ is owner_error
+    assert (error.secret_arn, error.owner) == (SECRET_ARN, OWNER)
+    assert owner_secretsmanager.delete_secret.call_count == 1
+    owner_session_class.assert_called_once()
+
+
+def test_owner_role_denied_pickles() -> None:
+    """IHSecretOwnerRoleDenied survives pickling as itself."""
+    original = _error("AccessDeniedException", "denied")
+    restored = pickle.loads(pickle.dumps(IHSecretOwnerRoleDenied(original, secret_arn=SECRET_ARN, owner=OWNER)))
+
+    assert isinstance(restored, IHSecretOwnerRoleDenied)
+    assert (restored.secret_arn, restored.owner) == (SECRET_ARN, OWNER)
+
+
+def test_owner_delete_error_is_raised(session, secretsmanager, owner_secretsmanager, owner_session_class) -> None:
+    """Another error of the owner role's delete is raised as it is: one retry only."""
+    secretsmanager.delete_secret.side_effect = _error("AccessDeniedException", RESOURCE_POLICY_DENY)
+    owner_error = _error("InternalServiceError", "Secrets Manager can't complete the request")
     owner_secretsmanager.delete_secret.side_effect = owner_error
 
     with pytest.raises(ClientError) as exc_info:

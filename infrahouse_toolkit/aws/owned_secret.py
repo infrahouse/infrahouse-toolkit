@@ -21,7 +21,10 @@ from infrahouse_core.aws import get_session
 from infrahouse_core.aws.secretsmanager import Secret
 
 from infrahouse_toolkit.aws.client_config import AWSClientConfig
-from infrahouse_toolkit.aws.exceptions import IHSecretOwnerRoleError
+from infrahouse_toolkit.aws.exceptions import (
+    IHSecretOwnerRoleDenied,
+    IHSecretOwnerRoleError,
+)
 
 LOG = getLogger(__name__)
 
@@ -95,6 +98,8 @@ class OwnedSecret(Secret):
         :param recovery_window_days: Days before the deletion (7-30), without force.
         :raise IHSecretOwnerRoleError: The resource policy denies the delete, and the owner role can't be assumed:
             the secret has no ``owner`` tag, the tag isn't an IAM role in the secret's account, or AssumeRole fails.
+        :raise IHSecretOwnerRoleDenied: The resource policy denies the delete, and the owner role is denied it too.
+            It is the owner role's ``AccessDeniedException``.
         :raise IHSecretNotFound: The secret doesn't exist.
         :raise ClientError: For other errors, and for the owner role's.
         """
@@ -106,10 +111,16 @@ class OwnedSecret(Secret):
                 raise
             owner_session = self._owner_session(err)
             LOG.info("Deleting secret %s as its owner role %s", self.name, self._owner)
-            # Once only: the owner role's own errors are raised as they are.
-            self._delete_once(
-                OwnedSecret(self.name, region=self._region, session=owner_session), force, recovery_window_days
-            )
+            # Once only: the owner role's own errors are raised as they are, its access denied as
+            # IHSecretOwnerRoleDenied.
+            try:
+                self._delete_once(
+                    OwnedSecret(self.name, region=self._region, session=owner_session), force, recovery_window_days
+                )
+            except ClientError as owner_err:
+                if owner_err.response.get("Error", {}).get("Code") == "AccessDeniedException":
+                    raise IHSecretOwnerRoleDenied(owner_err, secret_arn=self.name, owner=self._owner) from owner_err
+                raise
 
     def _assume_owner(self) -> boto3.Session:
         """

@@ -2,14 +2,13 @@
 Tests for deleting RDS DB instances and clusters with :class:`~infrahouse_toolkit.aws.resource_deletion.ResourceDeleter`.
 
 The instance and the cluster are the toolkit's ``RDSInstanceWithProtectionCheck`` and
-``RDSClusterWithProtectionCheck``, as ``resource_for_arn()`` builds them, over a fake RDS API: a delete puts the
-instance or cluster in ``deleting``, and :meth:`FakeRDS.settle` finishes it, as time between passes does.
+``RDSClusterWithProtectionCheck``, as ``resource_for_arn()`` builds them, over the fake RDS API of ``conftest``: a
+delete puts the instance or cluster in ``deleting``, and ``FakeRDS.settle()`` finishes it, as time between passes
+does.
 """
 
-from typing import Dict, List, Optional
-from unittest.mock import MagicMock
+from typing import List
 
-import botocore.session
 import pytest
 from botocore.exceptions import ClientError
 
@@ -25,6 +24,7 @@ from infrahouse_toolkit.aws.tests.resource_deletion.conftest import (
     REGION,
     SG_ARN,
     FakeClock,
+    FakeRDS,
     client_error,
     resource,
     target,
@@ -34,99 +34,6 @@ INSTANCE_ID = "pytest-postgres-942b4991"
 INSTANCE_ARN = f"arn:aws:rds:{REGION}:{ACCOUNT}:db:{INSTANCE_ID}"
 CLUSTER_ID = "pmm-aurora"
 CLUSTER_ARN = f"arn:aws:rds:{REGION}:{ACCOUNT}:cluster:{CLUSTER_ID}"
-
-
-def _rds_error(shape: str, message: str, operation: str) -> ClientError:
-    """A ``ClientError`` with the code botocore's RDS model gives the error *shape*."""
-    model = botocore.session.get_session().get_service_model("rds").shape_for(shape)
-    code = model.metadata.get("error", {}).get("code", model.name)
-    return ClientError({"Error": {"Code": code, "Message": message}}, operation)
-
-
-class FakeRDS:
-    """
-    The RDS API for DB instances and clusters.  A delete puts one in ``deleting``; :meth:`settle` removes what is
-    being deleted.  RDS refuses to delete a protected one, as AWS does, so a test can tell the toolkit didn't try.
-    """
-
-    def __init__(self):
-        self.instances: Dict[str, dict] = {}
-        self.clusters: Dict[str, dict] = {}
-        self.client = MagicMock()
-        self.client.describe_db_instances.side_effect = self._describe_db_instances
-        self.client.describe_db_clusters.side_effect = self._describe_db_clusters
-        self.client.delete_db_instance.side_effect = self._delete_db_instance
-        self.client.delete_db_cluster.side_effect = self._delete_db_cluster
-
-    def add_cluster(self, cluster_id: str, members: List[str], status: str = "available", protected: bool = False):
-        """Add a cluster and its member instances."""
-        self.clusters[cluster_id] = {"Status": status, "DeletionProtection": protected, "Members": members}
-        for member in members:
-            self.add_instance(member, cluster_id=cluster_id)
-
-    def add_instance(
-        self, instance_id: str, status: str = "available", protected: bool = False, cluster_id: Optional[str] = None
-    ):
-        """Add an instance."""
-        self.instances[instance_id] = {"DBInstanceStatus": status, "DeletionProtection": protected}
-        if cluster_id:
-            self.instances[instance_id]["DBClusterIdentifier"] = cluster_id
-
-    def session(self) -> MagicMock:
-        """A session whose RDS client is this API."""
-        session = MagicMock()
-        session.client.return_value = self.client
-        return session
-
-    def settle(self) -> None:
-        """Finish the deletions in progress."""
-        self.instances = {k: v for k, v in self.instances.items() if v["DBInstanceStatus"] != "deleting"}
-        self.clusters = {k: v for k, v in self.clusters.items() if v["Status"] != "deleting"}
-        for cluster in self.clusters.values():
-            cluster["Members"] = [m for m in cluster["Members"] if m in self.instances]
-
-    def _delete_db_cluster(self, DBClusterIdentifier, SkipFinalSnapshot):  # pylint: disable=invalid-name
-        assert SkipFinalSnapshot is True
-        cluster = self._cluster(DBClusterIdentifier, "DeleteDBCluster")
-        if cluster["DeletionProtection"]:
-            raise client_error("InvalidParameterCombination", "Cannot delete protected Cluster", "DeleteDBCluster")
-        cluster["Status"] = "deleting"
-
-    def _delete_db_instance(self, DBInstanceIdentifier, SkipFinalSnapshot):  # pylint: disable=invalid-name
-        assert SkipFinalSnapshot is True
-        instance = self._instance(DBInstanceIdentifier, "DeleteDBInstance")
-        if instance["DeletionProtection"]:
-            raise client_error("InvalidParameterCombination", "Cannot delete protected DB Instance", "DeleteDBInstance")
-        if instance["DBInstanceStatus"] == "deleting":
-            raise _rds_error("InvalidDBInstanceStateFault", "Instance is already being deleted.", "DeleteDBInstance")
-        instance["DBInstanceStatus"] = "deleting"
-
-    def _describe_db_clusters(self, DBClusterIdentifier):  # pylint: disable=invalid-name
-        cluster = self._cluster(DBClusterIdentifier, "DescribeDBClusters")
-        return {
-            "DBClusters": [
-                {
-                    "DBClusterIdentifier": DBClusterIdentifier,
-                    "Status": cluster["Status"],
-                    "DeletionProtection": cluster["DeletionProtection"],
-                    "DBClusterMembers": [{"DBInstanceIdentifier": m} for m in cluster["Members"]],
-                }
-            ]
-        }
-
-    def _describe_db_instances(self, DBInstanceIdentifier):  # pylint: disable=invalid-name
-        instance = self._instance(DBInstanceIdentifier, "DescribeDBInstances")
-        return {"DBInstances": [{"DBInstanceIdentifier": DBInstanceIdentifier, **instance}]}
-
-    def _cluster(self, cluster_id: str, operation: str) -> dict:
-        if cluster_id not in self.clusters:
-            raise _rds_error("DBClusterNotFoundFault", f"DBCluster {cluster_id} not found.", operation)
-        return self.clusters[cluster_id]
-
-    def _instance(self, instance_id: str, operation: str) -> dict:
-        if instance_id not in self.instances:
-            raise _rds_error("DBInstanceNotFoundFault", f"DBInstance {instance_id} not found.", operation)
-        return self.instances[instance_id]
 
 
 @pytest.fixture(name="rds")

@@ -8,7 +8,9 @@ by the rank :data:`DELETE_ORDER` gives their service and type, and
 :class:`ResourceDeleter` deletes them in that order.  It waits for the
 instances it terminated to be ``terminated`` before it goes on past them, and
 retries what failed in further passes, until nothing is left to retry or the
-time budget (``--max-wait``) is used up.
+time budget (``--max-wait``) is used up.  A failure that neither time nor the
+run's own deletions can fix (:class:`FailureTriage`) is reported at once, with
+its reason, and not retried.
 """
 
 from dataclasses import dataclass
@@ -19,8 +21,17 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import boto3
 from botocore.exceptions import BotoCoreError, ClientError
-from infrahouse_core.aws.exceptions import IHAWSException, IHSecretNotFound
+from infrahouse_core.aws.exceptions import (
+    IHAWSException,
+    IHSecretNotFound,
+    IHSecurityGroupInUse,
+)
 
+from infrahouse_toolkit.aws.exceptions import (
+    IHDeletionProtected,
+    IHSecretOwnerRoleDenied,
+    IHSecretOwnerRoleError,
+)
 from infrahouse_toolkit.aws.owned_secret import OwnedSecret
 from infrahouse_toolkit.aws.rds_deletion import (
     RDSClusterWithProtectionCheck,
@@ -103,6 +114,35 @@ DEFAULT_MAX_WAIT = 900
 # Instance states other than terminated, for the instance-state-name filter.
 _NOT_TERMINATED_STATES = ["pending", "running", "shutting-down", "stopping", "stopped"]
 
+# The failures that neither time nor the run's own deletions can fix, with the reason the run reports.  A resource that
+# fails with one is reported at once and not tried again.  An error goes here only when that is sure: any other error
+# is retried until --max-wait, since a wrong "permanent" (a resource left that a later pass would have deleted) costs
+# more than a wasted pass.  A security group held by network interfaces is decided by FailureTriage, from what holds
+# it.
+#
+# Errors by the service of the resource's ARN and the error code.
+PERMANENT_ERROR_CODES: Dict[Tuple[str, str], str] = {
+    # What EC2 says for a VPC's default security group, which goes only with its VPC.  EC2 doesn't model its error
+    # codes in botocore: this one is from the EC2 API reference.
+    ("ec2", "CannotDelete"): "EC2 deletes it only with what it belongs to, as a VPC's default security group with "
+    "its VPC",
+}
+# Errors by type: what the resource classes raise when their delete can't succeed.
+PERMANENT_ERROR_TYPES: Dict[type, str] = {
+    IHDeletionProtected: "deletion protection is on, and this command never turns it off",
+    IHSecretOwnerRoleError: "the secret's owner role can't be assumed",
+    IHSecretOwnerRoleDenied: "the secret's owner role is denied the delete too",
+}
+
+# How RDS describes the network interfaces of its DB instances.
+RDS_INTERFACE_DESCRIPTION = "RDSNetworkInterface"
+
+# The status of an RDS DB instance being deleted.
+_RDS_DELETING = "deleting"
+
+# Instance states in which an instance keeps its network interfaces until someone terminates it.
+_LIVE_INSTANCE_STATES = ["pending", "running", "stopping", "stopped"]
+
 
 class DeletionState(Enum):
     """Where a resource is in a deletion run."""
@@ -126,6 +166,8 @@ class DeletionTarget:
         class is available for the ARN.
     :param state: Where the resource is in the run.
     :param last_error: The error of the last failed attempt, or why the resource is left.
+    :param permanent_reason: Why its failure can't be fixed in this run, for a resource not tried again; ``None``
+        while a later pass may succeed.
     """
 
     arn: str
@@ -133,6 +175,7 @@ class DeletionTarget:
     resource: Optional[Any]
     state: DeletionState = DeletionState.TO_DELETE
     last_error: Optional[str] = None
+    permanent_reason: Optional[str] = None
 
     @property
     def rank(self) -> int:
@@ -252,6 +295,8 @@ class DeletionPlan:
             for target in left:
                 echo(f"  {target.arn}")
                 echo(f"    {target.last_error}")
+                if target.permanent_reason:
+                    echo(f"    Not retried: {target.permanent_reason}.")
 
     @staticmethod
     def _echo_target(echo: Callable[[str], None], prefix: str, target: DeletionTarget) -> None:
@@ -259,6 +304,167 @@ class DeletionPlan:
         echo(f"{prefix} {target.arn}")
         for key, value in sorted(target.tags.items()):
             echo(f"    {key}: {value}")
+
+
+class FailureTriage:  # pylint: disable=too-few-public-methods
+    """
+    Tell a failure that neither time nor the run's own deletions can fix from one that a later pass may get past.
+
+    A failure is permanent when its error is in :data:`PERMANENT_ERROR_TYPES` or :data:`PERMANENT_ERROR_CODES`, or
+    when a security group is in use (``IHSecurityGroupInUse``) by a network interface whose owner the run won't
+    remove, as told from the interface:
+
+    - An RDS DB instance's interface, described ``RDSNetworkInterface``.  The interface doesn't name its instance,
+      so the RDS instances whose VPC security groups include the group are looked up.  One holds the group for good
+      when RDS isn't deleting it (status ``deleting``) and the run doesn't delete it: neither it nor its cluster is in
+      the run, or its deletion there failed for good.
+    - An instance's interface, attached to an instance.  The instance holds the group for good when the run didn't
+      terminate it, doesn't delete it (or its termination failed for good) and its state is ``pending``,
+      ``running``, ``stopping`` or ``stopped``.  While the run has an auto scaling group it may still delete, the
+      instances that group will terminate aren't all known: then no instance is taken to hold a group for good.
+
+    Anything else is retried: a Lambda function's interfaces (AWS releases them in its own time, and one interface
+    can serve several functions), an EFS mount target's, a load balancer's, a VPC endpoint's, an interface nothing
+    recognisable owns or that is ``available``, a rule of another group, and anything a lookup fails for.
+
+    :param targets: The resources of the run.
+    :param terminated_instances: IDs of the instances the run terminated or found terminating.  The deleter adds to
+        it as it goes.
+    :param client: Returns the session's client for a service.
+    """
+
+    def __init__(self, targets: Iterable[DeletionTarget], terminated_instances: Set[str], client: Callable[[str], Any]):
+        self._targets = list(targets)
+        self._terminated_instances = terminated_instances
+        self._client = client
+
+    def permanent_reason(self, target: DeletionTarget, error: Exception) -> Optional[str]:
+        """
+        Why *target*'s failure can't be fixed in this run.
+
+        :param target: The resource whose ``delete()`` failed.
+        :param error: What ``delete()`` raised.
+        :return: The reason, for the report; ``None`` if a later pass may succeed.
+        """
+        for error_type, reason in PERMANENT_ERROR_TYPES.items():
+            if isinstance(error, error_type):
+                return reason
+        if isinstance(error, IHSecurityGroupInUse):
+            return self._held_for_good(error)
+        if isinstance(error, ClientError):
+            service = (parse_arn(target.arn) or {}).get("service")
+            return PERMANENT_ERROR_CODES.get((service, error.response.get("Error", {}).get("Code")))
+        return None
+
+    def _find(self, service: str, resource_type: str, resource_id: Optional[str]) -> Optional[DeletionTarget]:
+        """The run's resource of that service, type and ID, or ``None``; ``None`` without an ID."""
+        if resource_id is None:
+            return None
+        for target in self._targets:
+            parsed = parse_arn(target.arn) or {}
+            if (parsed.get("service"), parsed.get("resource_type"), parsed.get("resource_id")) == (
+                service,
+                resource_type,
+                resource_id,
+            ):
+                return target
+        return None
+
+    def _held_by_instances(self, instance_ids: List[str]) -> List[str]:
+        """
+        :return: For each of the instances that holds a group for good, what holds it; empty if none does, or if
+            that can't be told.
+        """
+        candidates = [
+            instance_id
+            for instance_id in instance_ids
+            if instance_id not in self._terminated_instances and not self._may_remove("ec2", "instance", instance_id)
+        ]
+        if not candidates or self._may_remove_a_group():
+            return []
+        states: Dict[str, str] = {}
+        try:
+            paginator = self._client("ec2").get_paginator("describe_instances")
+            for page in paginator.paginate(
+                Filters=[
+                    {"Name": "instance-id", "Values": candidates},
+                    {"Name": "instance-state-name", "Values": _LIVE_INSTANCE_STATES},
+                ]
+            ):
+                for reservation in page.get("Reservations", []):
+                    for instance in reservation.get("Instances", []):
+                        states[instance["InstanceId"]] = instance.get("State", {}).get("Name", "")
+        except (ClientError, BotoCoreError) as exc:
+            LOG.debug("Can't tell the state of instances %s: %s", ", ".join(candidates), exc)
+            return []
+        return [
+            self._holder(f"instance {instance_id} ({states[instance_id]})", ("ec2", "instance", instance_id))
+            for instance_id in sorted(states)
+        ]
+
+    def _held_by_rds(self, group_id: str) -> List[str]:
+        """
+        :return: For each RDS DB instance that holds the group for good, what holds it; empty if none does, or if
+            that can't be told.
+        """
+        try:
+            paginator = self._client("rds").get_paginator("describe_db_instances")
+            holders = [
+                instance
+                for page in paginator.paginate()
+                for instance in page.get("DBInstances", [])
+                if any(group.get("VpcSecurityGroupId") == group_id for group in instance.get("VpcSecurityGroups", []))
+            ]
+        except (ClientError, BotoCoreError) as exc:
+            LOG.debug("Can't tell which RDS DB instances use %s: %s", group_id, exc)
+            return []
+        held = []
+        for instance in holders:
+            instance_key = ("rds", "db", instance["DBInstanceIdentifier"])
+            cluster_key = ("rds", "cluster", instance.get("DBClusterIdentifier"))
+            status = instance.get("DBInstanceStatus", "")
+            if status == _RDS_DELETING or self._may_remove(*instance_key) or self._may_remove(*cluster_key):
+                continue
+            held.append(self._holder(f"RDS DB instance {instance_key[2]} ({status})", instance_key, cluster_key))
+        return held
+
+    def _held_for_good(self, error: IHSecurityGroupInUse) -> Optional[str]:
+        """Why a security group in use can't be deleted in this run, from what holds it; ``None`` if it may."""
+        interfaces = error.network_interfaces
+        held: List[str] = []
+        if any(interface.description == RDS_INTERFACE_DESCRIPTION for interface in interfaces):
+            held.extend(self._held_by_rds(error.group_id))
+        held.extend(
+            self._held_by_instances(
+                sorted({interface.instance_id for interface in interfaces if interface.instance_id})
+            )
+        )
+        if not held:
+            return None
+        return f"the group is held by {'; '.join(held)}"
+
+    def _holder(self, description: str, *keys: Tuple[str, str, Optional[str]]) -> str:
+        """
+        *description* of what holds a group for good, with why the run won't remove it: the run has it (under one
+        of *keys*, as service, type and ID) and its deletion failed for good, or the run doesn't have it.
+        """
+        if any(self._find(*key) for key in keys):
+            return f"{description}, whose deletion failed for good"
+        return f"{description}, which this run doesn't delete"
+
+    def _may_remove(self, service: str, resource_type: str, resource_id: Optional[str]) -> bool:
+        """Whether the run has the resource and may still remove it: it isn't failed for good."""
+        target = self._find(service, resource_type, resource_id)
+        return target is not None and target.permanent_reason is None
+
+    def _may_remove_a_group(self) -> bool:
+        """Whether the run has an auto scaling group it may still delete, with instances it may terminate."""
+        for target in self._targets:
+            parsed = parse_arn(target.arn) or {}
+            if (parsed.get("service"), parsed.get("resource_type")) == ("autoscaling", "autoScalingGroup"):
+                if target.permanent_reason is None:
+                    return True
+        return False
 
 
 class InstanceTermination:  # pylint: disable=too-few-public-methods
@@ -333,9 +539,14 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
     or by the auto scaling groups it deleted or found being deleted) are ``terminated``: until then they hold their
     volumes, network interfaces and security groups.
 
-    Passes go on while a resource has failed, and stop when none is left to retry or when the next pass would
-    start after *max_wait* seconds from the start: *max_wait* alone bounds the retries, so a resource that is slow
-    to become deletable (a security group whose Lambda network interfaces are still being released) gets all of it.
+    A failure that neither time nor the run's own deletions can fix (see :class:`FailureTriage`: a VPC's default
+    security group, deletion protection, a secret's owner role that can't delete it, a security group held by
+    something the run doesn't delete) is reported at once, with its reason, and not tried again.
+
+    Passes go on while a resource has failed and can be retried, and stop when none is left to retry or when the
+    next pass would start after *max_wait* seconds from the start: *max_wait* alone bounds the retries, so a
+    resource that is slow to become deletable (a security group whose Lambda network interfaces are still being
+    released, or that an RDS instance being deleted holds) gets all of it.
     Waiting for instances counts against *max_wait* too.  Waits inside a resource's own
     ``delete()``, such as a CloudFront distribution's deployment or an EMR Serverless application's stop, don't.
     infrahouse-core bounds those with its ``timeout()``, which uses ``SIGALRM``: the deleter calls ``delete()`` in
@@ -346,7 +557,7 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
     retried by the passes, within *max_wait*.
 
     :param session: Session for the lookups the deleter makes itself: auto scaling groups, CloudFront
-        distributions, instance states.
+        distributions, instance states, and what holds a security group (instances, RDS DB instances).
     :param max_wait: Seconds the run may spend waiting, between passes and for instances.
     :param echo: Prints a line.
     :param sleeper: Sleeps the given number of seconds.  Default: :func:`time.sleep`.
@@ -368,6 +579,8 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
         self._clock = clock or monotonic
         self._clients: Dict[str, Any] = {}
         self._terminating: Set[str] = set()
+        # Every instance noted as terminating in the run, also after the wait: FailureTriage looks them up.
+        self._terminated: Set[str] = set()
         # Instances of the auto scaling groups described before their delete(), by group ARN.
         self._group_instances: Dict[str, Set[str]] = {}
 
@@ -378,14 +591,18 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
         :param targets: The resources to delete, in deletion order (:attr:`DeletionPlan.to_delete`).
         """
         deadline = self._clock() + self._max_wait
+        triage = FailureTriage(targets, self._terminated, self._client)
         todo = list(targets)
         pass_number = 1
         while todo:
             if pass_number > 1:
                 self._echo(f"Pass {pass_number}: retrying {len(todo)} resource(s).\n")
-            self._run_pass(todo, deadline)
-            todo = [t for t in todo if t.state is DeletionState.FAILED]
+            self._run_pass(todo, deadline, triage)
+            todo = [t for t in todo if t.state is DeletionState.FAILED and t.permanent_reason is None]
             if not todo:
+                permanent = [t for t in targets if t.state is DeletionState.FAILED]
+                if permanent:
+                    self._echo(f"{len(permanent)} resource(s) failed for good; nothing is left to retry.\n")
                 return
             delay = PASS_DELAYS[min(pass_number, len(PASS_DELAYS)) - 1]
             if self._clock() + delay > deadline:
@@ -395,8 +612,8 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
             self._sleep(delay)
             pass_number += 1
 
-    def _attempt(self, target: DeletionTarget) -> None:
-        """Delete one resource, unless it is gone or already being deleted."""
+    def _attempt(self, target: DeletionTarget, triage: FailureTriage) -> None:
+        """Delete one resource, unless it is gone or already being deleted; *triage* tells a failure for good."""
         if not self._exists(target):
             self._echo("  Already gone.\n")
             target.state = DeletionState.GONE
@@ -420,7 +637,12 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
         except (ClientError, BotoCoreError, IHAWSException, TimeoutError) as exc:
             target.state = DeletionState.FAILED
             target.last_error = self._error_message(exc)
-            self._echo(f"  FAILED: {target.last_error}\n")
+            target.permanent_reason = triage.permanent_reason(target, exc)
+            if target.permanent_reason:
+                self._echo(f"  FAILED: {target.last_error}")
+                self._echo(f"  Not retried: {target.permanent_reason}.\n")
+            else:
+                self._echo(f"  FAILED: {target.last_error}\n")
             return
         self._echo(f"  OK: {type(target.resource).__name__} deleted.\n")
         target.state = DeletionState.DELETED
@@ -511,8 +733,9 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
             self._terminating.add(parsed["resource_id"])
         elif key == ("autoscaling", "autoScalingGroup"):
             self._terminating.update(self._group_instances.pop(target.arn, set()))
+        self._terminated.update(self._terminating)
 
-    def _run_pass(self, todo: List[DeletionTarget], deadline: float) -> None:
+    def _run_pass(self, todo: List[DeletionTarget], deadline: float, triage: FailureTriage) -> None:
         """Try each resource of *todo* once, in order."""
         waited = False
         for idx, target in enumerate(todo, 1):
@@ -520,7 +743,7 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
                 self._wait_for_instances(deadline)
                 waited = True
             self._echo(f"[{idx}/{len(todo)}] {target.arn}")
-            self._attempt(target)
+            self._attempt(target, triage)
 
     def _wait_for_instances(self, deadline: float) -> None:
         """
