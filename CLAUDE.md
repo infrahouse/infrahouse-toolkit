@@ -115,7 +115,12 @@ Entry points are registered in `setup.py` `console_scripts`.
   Resource Groups Tagging API, plus IAM roles and auto scaling groups (`AutoScalingGroupFinder`) searched for
   directly, since the Tagging API misses them; `resource_for_arn()` maps an ARN to its infrahouse-core class. A
   listener's default rule is left out of verified results (it goes with its listener), and security groups come as
-  `SecurityGroupWithLambdaCleanup`, whose plain `delete()` removes orphaned Lambda network interfaces
+  `SecurityGroupWithLambdaCleanup`, whose plain `delete()` removes orphaned Lambda network interfaces.
+  `parse_arn()` splits the resource part at its first colon or slash, whichever comes first; one that starts with
+  a slash (EMR Serverless: `/applications/<id>`) is read after it, so the type is `applications` and the ID `<id>`.
+  An application maps to core's `EMRServerlessApplication`, whose `delete()` stops a `STARTED` one first (a
+  `timeout()` wait, `SIGALRM`: main thread only); a job run (`<id>/jobruns/<id>`) maps to nothing, it goes with
+  its application
 - `infrahouse_toolkit/aws/ebs_volume.py` — `EBSVolume`, what `resource_for_arn()` gives for a volume. `delete()`
   force-detaches a data volume; a root volume (attachment `Device` == the instance's `RootDeviceName`) can't be
   detached: while its instance isn't terminated (`shutting-down` included) it raises `IHRootVolumeInUse` (also

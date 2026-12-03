@@ -184,12 +184,13 @@ for machine-readable output.
 
       Resources are deleted in dependency order, dependents first: auto scaling
       groups (force-deleted, with their instances), ECS services and clusters, EC2
-      instances, Lambda functions, listener rules and listeners, load balancers,
-      target groups, EFS file systems, network interfaces, volumes, security group
-      rules and security groups, launch templates and key pairs, then IAM and
-      everything else, KMS keys last.  Before going on past the instances, the
-      command waits for the instances it terminated to reach the terminated state:
-      until then they hold their volumes, network interfaces and security groups.
+      instances, Lambda functions, EMR Serverless applications, listener rules and
+      listeners, load balancers, target groups, EFS file systems, network
+      interfaces, volumes, security group rules and security groups, launch
+      templates and key pairs, then IAM and everything else, KMS keys last.  Before
+      going on past the instances, the command waits for the instances it terminated
+      to reach the terminated state: until then they hold their volumes, network
+      interfaces and security groups.
 
       What fails is retried in further passes, 15, 30, then every 60 seconds, until
       nothing is left to retry or --max-wait is used up: raise --max-wait to outwait
@@ -212,8 +213,11 @@ for machine-readable output.
       groups that hold it.  A data volume is force-detached; a root volume can't be:
       it fails until its instance is terminated, and is retried within --max-wait
       while the instance is shutting down.  A volume that EC2 deletes with its
-      instance (DeleteOnTermination) isn't deleted again.  KMS keys are scheduled
-      for deletion, with a 7-day waiting period.
+      instance (DeleteOnTermination) isn't deleted again.  A started EMR Serverless
+      application is stopped, and waited for up to 120 seconds, before it is
+      deleted; one still being created, starting or stopping fails, and is retried
+      within --max-wait.  KMS keys are scheduled for deletion, with a 7-day waiting
+      period.
 
       Secrets are deleted without a recovery window, also those an earlier run
       scheduled for deletion (see --no-force-secrets).  When a secret's own resource
