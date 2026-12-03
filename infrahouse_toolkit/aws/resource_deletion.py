@@ -41,16 +41,35 @@ DELETE_ORDER: Dict[Tuple[str, Optional[str]], int] = {
     # Like a Lambda function, an application in a VPC holds network interfaces in its security groups.  Its IAM
     # role and its log groups (the default rank) go after it too.
     ("emr-serverless", "applications"): 41,
+    # An RDS instance's network interfaces hold its security groups, and the instances and clusters in a DB subnet
+    # group hold the group.  A cluster's delete() deletes its member instances first.
+    ("rds", "cluster"): 44,
+    ("rds", "db"): 45,
     ("elasticloadbalancing", "listener-rule"): 50,
     ("elasticloadbalancing", "listener"): 51,
     ("elasticloadbalancing", "loadbalancer"): 60,
     ("elasticloadbalancing", "targetgroup"): 70,
     ("elasticfilesystem", "file-system"): 80,
+    # Within a VPC: an interface endpoint's network interfaces are in subnets and security groups.
+    ("ec2", "vpc-endpoint"): 82,
+    ("ec2", "vpc-flow-log"): 83,
+    # A NAT gateway holds its elastic IP and its network interface in a subnet.
     ("ec2", "natgateway"): 85,
     ("ec2", "network-interface"): 90,
     ("ec2", "volume"): 100,
     ("ec2", "security-group-rule"): 110,
     ("ec2", "security-group"): 120,
+    # A DB subnet group holds its subnets; RDS deletes it once its instances and clusters are gone.
+    ("rds", "subgrp"): 121,
+    # An elastic IP is released once nothing is associated with it, and an internet gateway is detached once no
+    # public address in its VPC is mapped (an elastic IP's included).
+    ("ec2", "elastic-ip"): 122,
+    ("ec2", "internet-gateway"): 123,
+    # A subnet goes once no network interface is in it; a route table once no subnet is associated with it.
+    ("ec2", "subnet"): 124,
+    ("ec2", "route-table"): 125,
+    # The VPC goes last of what is in it, with its default security group, main route table and default network ACL.
+    ("ec2", "vpc"): 126,
     ("ec2", "launch-template"): 130,
     ("ec2", "key-pair"): 131,
     # A distribution goes before the policies and functions it uses.
