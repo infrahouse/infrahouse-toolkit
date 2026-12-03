@@ -60,3 +60,23 @@ class IHSecretOwnerRoleError(IHAWSException, IHCoreAWSException):
         self.secret_arn = secret_arn
         self.owner = owner
         super().__init__(message)
+
+
+class IHDeletionProtected(IHAWSException, IHCoreAWSException):
+    """
+    A resource has deletion protection on, so AWS refuses to delete it.  ``ih-aws resources delete`` never turns
+    the protection off: that is the owner's decision.
+
+    It is also infrahouse-core's ``IHAWSException``, the error ``ResourceDeleter`` fails one resource on.
+
+    :param kind: What the resource is, for people, e.g. ``RDS DB instance``.
+    :param resource_id: The resource's identifier.
+    """
+
+    def __init__(self, kind: str, resource_id: str):
+        self.kind = kind
+        self.resource_id = resource_id
+        super().__init__(
+            f"{kind} {resource_id} has deletion protection on: turn it off to delete it.  "
+            "ih-aws resources delete doesn't change it."
+        )

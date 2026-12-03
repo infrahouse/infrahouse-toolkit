@@ -45,9 +45,7 @@ from infrahouse_core.aws import (
     KMSKey,
     LambdaFunction,
     NATGateway,
-    RDSCluster,
     RDSDBSubnetGroup,
-    RDSInstance,
     RouteTable,
     S3Bucket,
     SecurityGroup,
@@ -63,6 +61,10 @@ from tabulate import tabulate
 from infrahouse_toolkit.aws.client_config import AWSClientConfig
 from infrahouse_toolkit.aws.ebs_volume import EBSVolume
 from infrahouse_toolkit.aws.owned_secret import OWNER_TAG, OwnedSecret
+from infrahouse_toolkit.aws.rds_deletion import (
+    RDSClusterWithProtectionCheck,
+    RDSInstanceWithProtectionCheck,
+)
 
 LOG = getLogger(__name__)
 
@@ -587,12 +589,12 @@ def resource_for_arn(  # pylint: disable=too-many-arguments
         return None
 
     # RDS.  The ARN is ``...:db:<id>``, ``...:cluster:<id>`` or ``...:subgrp:<name>``.  An instance and a cluster
-    # are deleted without a final snapshot.
+    # are deleted without a final snapshot, and not while their deletion protection is on.
     if service == "rds":
         if resource_type == "db":
-            return RDSInstance(resource_id, region=arn_region, role_arn=role_arn, session=session)
+            return RDSInstanceWithProtectionCheck(resource_id, region=arn_region, role_arn=role_arn, session=session)
         if resource_type == "cluster":
-            return RDSCluster(resource_id, region=arn_region, role_arn=role_arn, session=session)
+            return RDSClusterWithProtectionCheck(resource_id, region=arn_region, role_arn=role_arn, session=session)
         if resource_type == "subgrp":
             return RDSDBSubnetGroup(resource_id, region=arn_region, role_arn=role_arn, session=session)
         return None

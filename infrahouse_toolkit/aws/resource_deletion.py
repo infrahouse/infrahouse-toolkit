@@ -22,6 +22,10 @@ from botocore.exceptions import BotoCoreError, ClientError
 from infrahouse_core.aws.exceptions import IHAWSException, IHSecretNotFound
 
 from infrahouse_toolkit.aws.owned_secret import OwnedSecret
+from infrahouse_toolkit.aws.rds_deletion import (
+    RDSClusterWithProtectionCheck,
+    RDSInstanceWithProtectionCheck,
+)
 from infrahouse_toolkit.aws.resource_discovery import parse_arn
 
 LOG = getLogger(__name__)
@@ -475,9 +479,10 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
     def _in_progress(self, target: DeletionTarget) -> bool:
         """
         Whether AWS is already deleting the resource, for the types whose deletion takes a while and can't be
-        asked for again: an auto scaling group (its ``Status``), a CloudFront distribution, and a secret scheduled
-        for deletion when secrets aren't forced (a forced delete finishes a scheduled one).  ``False`` when that
-        can't be told, e.g. when a secret's resource policy denies ``DescribeSecret``: then ``delete()`` is tried.
+        asked for again: an auto scaling group (its ``Status``), a CloudFront distribution, an RDS DB instance or
+        cluster (status ``deleting``), and a secret scheduled for deletion when secrets aren't forced (a forced
+        delete finishes a scheduled one).  ``False`` when that can't be told, e.g. when a secret's resource policy
+        denies ``DescribeSecret``: then ``delete()`` is tried.
         """
         parsed = parse_arn(target.arn) or {}
         key = (parsed.get("service"), parsed.get("resource_type"))
@@ -488,6 +493,8 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
                 return self._distribution_deletion_in_progress(parsed["resource_id"])
             if isinstance(target.resource, OwnedSecret) and not target.resource.force:
                 return target.resource.deletion_scheduled
+            if isinstance(target.resource, (RDSInstanceWithProtectionCheck, RDSClusterWithProtectionCheck)):
+                return target.resource.deleting
         except (ClientError, BotoCoreError) as exc:
             LOG.debug("Can't tell whether %s is being deleted: %s", target.arn, exc)
         return False
