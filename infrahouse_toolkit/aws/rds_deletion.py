@@ -11,10 +11,10 @@ without a final snapshot.  Their subclasses here add what the deleter needs:
 """
 
 from logging import getLogger
-from typing import Optional
+from typing import Dict, Optional
 
 from botocore.exceptions import ClientError
-from infrahouse_core.aws import RDSCluster, RDSInstance
+from infrahouse_core.aws import RDSCluster, RDSDBSubnetGroup, RDSInstance
 
 from infrahouse_toolkit.aws.exceptions import IHDeletionProtected
 
@@ -142,3 +142,12 @@ class RDSClusterWithProtectionCheck(RDSCluster):
                 return None
             raise
         return clusters[0] if clusters else None
+
+
+# The class of each RDS resource type, as parse_arn() gives it from ``...:db:<id>``, ``...:cluster:<id>`` and
+# ``...:subgrp:<name>``.  Each takes the identifier or the name after the type.
+RDS_RESOURCE_CLASSES: Dict[str, type] = {
+    "db": RDSInstanceWithProtectionCheck,
+    "cluster": RDSClusterWithProtectionCheck,
+    "subgrp": RDSDBSubnetGroup,
+}

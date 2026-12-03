@@ -14,13 +14,12 @@ logic lives in infrahouse-core.
 import json
 import re
 from logging import getLogger
-from typing import Any, Callable, Dict, List, Optional
+from typing import Dict, List, Optional
 
 import boto3
-from botocore.exceptions import BotoCoreError, ClientError
+from botocore.exceptions import ClientError
 from infrahouse_core.aws import (
     ASG,
-    VPC,
     ACMCertificate,
     CloudFrontCachePolicy,
     CloudFrontDistribution,
@@ -31,7 +30,6 @@ from infrahouse_core.aws import (
     DynamoDBTable,
     EC2Instance,
     EFSFileSystem,
-    ElasticIP,
     ELBListener,
     ELBListenerRule,
     ELBLoadBalancer,
@@ -41,19 +39,13 @@ from infrahouse_core.aws import (
     IAMInstanceProfile,
     IAMPolicy,
     IAMRole,
-    InternetGateway,
     KMSKey,
     LambdaFunction,
     NATGateway,
-    RDSDBSubnetGroup,
-    RouteTable,
     S3Bucket,
     SecurityGroup,
     SNSTopic,
     SQSQueue,
-    Subnet,
-    VPCEndpoint,
-    VPCFlowLog,
     Zone,
 )
 from tabulate import tabulate
@@ -61,10 +53,8 @@ from tabulate import tabulate
 from infrahouse_toolkit.aws.client_config import AWSClientConfig
 from infrahouse_toolkit.aws.ebs_volume import EBSVolume
 from infrahouse_toolkit.aws.owned_secret import OWNER_TAG, OwnedSecret
-from infrahouse_toolkit.aws.rds_deletion import (
-    RDSClusterWithProtectionCheck,
-    RDSInstanceWithProtectionCheck,
-)
+from infrahouse_toolkit.aws.rds_deletion import RDS_RESOURCE_CLASSES
+from infrahouse_toolkit.aws.vpc_resources import VPC_RESOURCE_CLASSES, VPCDefaults
 
 LOG = getLogger(__name__)
 
@@ -496,7 +486,7 @@ def resource_for_arn(  # pylint: disable=too-many-arguments
     session: boto3.Session = None,
     tags: Optional[Dict[str, str]] = None,
     force_secrets: bool = True,
-):  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements
+):  # pylint: disable=too-many-return-statements,too-many-branches,too-many-statements,too-many-locals
     """
     Instantiate an ``infrahouse-core`` resource class for the given ARN.
 
@@ -524,6 +514,11 @@ def resource_for_arn(  # pylint: disable=too-many-arguments
     arn_region = region or parsed["region"] or None
     account = parsed["account"]
 
+    # A VPC's resources, and RDS: classes that take the ID in the ARN.
+    resource_class = {"ec2": VPC_RESOURCE_CLASSES, "rds": RDS_RESOURCE_CLASSES}.get(service, {}).get(resource_type)
+    if resource_class is not None:
+        return resource_class(resource_id, region=arn_region, role_arn=role_arn, session=session)
+
     # EC2 resources
     if service == "ec2":
         if resource_type == "instance":
@@ -542,24 +537,6 @@ def resource_for_arn(  # pylint: disable=too-many-arguments
             return KeyPair(resource_id, region=arn_region, session=session)
         if resource_type == "launch-template":
             return LaunchTemplate(resource_id, region=arn_region, session=session)
-        # A VPC and what is in it.  A VPC's default security group, main route table and default network ACL go with
-        # the VPC: find_resources_by_tags() leaves them out.
-        if resource_type == "vpc":
-            return VPC(resource_id, region=arn_region, role_arn=role_arn, session=session)
-        if resource_type == "subnet":
-            return Subnet(resource_id, region=arn_region, role_arn=role_arn, session=session)
-        if resource_type == "route-table":
-            return RouteTable(resource_id, region=arn_region, role_arn=role_arn, session=session)
-        if resource_type == "internet-gateway":
-            # delete() detaches the gateway from its VPC first.
-            return InternetGateway(resource_id, region=arn_region, role_arn=role_arn, session=session)
-        if resource_type == "elastic-ip":
-            # The ID is the allocation ID, eipalloc-...
-            return ElasticIP(resource_id, region=arn_region, role_arn=role_arn, session=session)
-        if resource_type == "vpc-endpoint":
-            return VPCEndpoint(resource_id, region=arn_region, role_arn=role_arn, session=session)
-        if resource_type == "vpc-flow-log":
-            return VPCFlowLog(resource_id, region=arn_region, role_arn=role_arn, session=session)
         return None
 
     # IAM (global — no region)
@@ -586,17 +563,6 @@ def resource_for_arn(  # pylint: disable=too-many-arguments
             return ELBListener(arn, region=arn_region, role_arn=role_arn, session=session)
         if resource_type == "listener-rule":
             return ELBListenerRule(arn, region=arn_region, role_arn=role_arn, session=session)
-        return None
-
-    # RDS.  The ARN is ``...:db:<id>``, ``...:cluster:<id>`` or ``...:subgrp:<name>``.  An instance and a cluster
-    # are deleted without a final snapshot, and not while their deletion protection is on.
-    if service == "rds":
-        if resource_type == "db":
-            return RDSInstanceWithProtectionCheck(resource_id, region=arn_region, role_arn=role_arn, session=session)
-        if resource_type == "cluster":
-            return RDSClusterWithProtectionCheck(resource_id, region=arn_region, role_arn=role_arn, session=session)
-        if resource_type == "subgrp":
-            return RDSDBSubnetGroup(resource_id, region=arn_region, role_arn=role_arn, session=session)
         return None
 
     # EFS
@@ -846,82 +812,6 @@ def _is_default_listener_rule(arn: str, region: str = None, session: boto3.Sessi
     except ClientError as exc:
         LOG.debug("Error checking whether %s is a default rule: %s", arn, exc)
         return False
-
-
-class VPCDefaults:  # pylint: disable=too-few-public-methods
-    """
-    Tell a VPC's defaults apart: its default security group, its main route table and its default network ACL.
-
-    EC2 doesn't delete them on their own: they go with their VPC.  Deleting the default security group fails with
-    ``CannotDelete``, and the main route table with ``DependencyViolation``, however long one waits.  They are told
-    apart by EC2's own markers, never by their names or tags: the security group's ``GroupName`` is ``default``
-    (EC2 reserves that name for a VPC's default group), the route table has the main association
-    (``Associations[].Main``), the network ACL has ``IsDefault``.
-
-    :param session: Authenticated boto3 session.
-    """
-
-    def __init__(self, session: boto3.Session):
-        self._session = session
-        self._clients: Dict[Optional[str], Any] = {}
-
-    def reason(self, arn: str) -> Optional[str]:
-        """
-        Why a resource is left to its VPC, if it is one of a VPC's defaults.
-
-        :param arn: Amazon Resource Name.
-        :return: The reason, e.g. ``a VPC's default security group is deleted with its VPC``.  ``None`` for any
-            other resource, and for one that can't be described: like :func:`_check_exists`, a resource that can't
-            be checked is kept.
-        """
-        parsed = parse_arn(arn)
-        if not parsed or parsed["service"] != "ec2":
-            return None
-        checks: Dict[str, Callable[[Any, str], bool]] = {
-            "security-group": self._is_default_security_group,
-            "route-table": self._is_main_route_table,
-            "network-acl": self._is_default_network_acl,
-        }
-        names = {
-            "security-group": "default security group",
-            "route-table": "main route table",
-            "network-acl": "default network ACL",
-        }
-        check = checks.get(parsed["resource_type"])
-        if check is None:
-            return None
-        try:
-            is_default = check(self._client(parsed["region"] or None), parsed["resource_id"])
-        except (ClientError, BotoCoreError) as exc:
-            LOG.debug("Error checking whether %s is one of a VPC's defaults: %s", arn, exc)
-            return None
-        if not is_default:
-            return None
-        return f"a VPC's {names[parsed['resource_type']]} is deleted with its VPC"
-
-    def _client(self, region: Optional[str]) -> Any:
-        """The EC2 client of *region*, created once."""
-        if region not in self._clients:
-            self._clients[region] = AWSClientConfig.client("ec2", self._session, region)
-        return self._clients[region]
-
-    @staticmethod
-    def _is_default_network_acl(client: Any, network_acl_id: str) -> bool:
-        """Whether the network ACL is its VPC's default one: ``IsDefault``."""
-        acls = client.describe_network_acls(NetworkAclIds=[network_acl_id]).get("NetworkAcls", [])
-        return any(acl.get("IsDefault") for acl in acls)
-
-    @staticmethod
-    def _is_default_security_group(client: Any, group_id: str) -> bool:
-        """Whether the security group is its VPC's default one: EC2 names only that one ``default``."""
-        groups = client.describe_security_groups(GroupIds=[group_id]).get("SecurityGroups", [])
-        return any(group.get("GroupName") == "default" for group in groups)
-
-    @staticmethod
-    def _is_main_route_table(client: Any, route_table_id: str) -> bool:
-        """Whether the route table is its VPC's main one: it has the main association."""
-        tables = client.describe_route_tables(RouteTableIds=[route_table_id]).get("RouteTables", [])
-        return any(association.get("Main") for table in tables for association in table.get("Associations", []))
 
 
 def _tag_filter_matches(tags: Dict[str, str], tag_filter: Dict) -> bool:
