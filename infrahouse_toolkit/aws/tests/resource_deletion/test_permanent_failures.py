@@ -8,7 +8,10 @@ from unittest.mock import MagicMock
 
 import pytest
 from botocore.exceptions import EndpointConnectionError
-from infrahouse_core.aws.exceptions import IHSecurityGroupInUse
+from infrahouse_core.aws.exceptions import (
+    IHCognitoUserPoolDeletionProtected,
+    IHSecurityGroupInUse,
+)
 from infrahouse_core.aws.security_group import NetworkInterface
 
 from infrahouse_toolkit.aws.exceptions import (
@@ -144,6 +147,7 @@ def test_cannot_delete_of_another_service_is_retried(session, clock) -> None:
     "error",
     [
         IHDeletionProtected("RDS DB instance", RDS_ID),
+        IHCognitoUserPoolDeletionProtected("us-east-1_CWbduwxZL"),
         IHSecretOwnerRoleError("Can't assume the owner role", secret_arn=SECRET_ARN, owner=OWNER),
         IHSecretOwnerRoleDenied(
             client_error("AccessDeniedException", "explicit deny in a resource-based policy", "DeleteSecret"),

@@ -23,6 +23,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from infrahouse_core.aws.exceptions import (
     IHAWSException,
+    IHCognitoUserPoolDeletionProtected,
     IHSecretNotFound,
     IHSecurityGroupInUse,
 )
@@ -91,6 +92,10 @@ DELETE_ORDER: Dict[Tuple[str, Optional[str]], int] = {
     ("ec2", "key-pair"): 131,
     # A distribution goes before the policies and functions it uses.
     ("cloudfront", "distribution"): 135,
+    # A user pool goes after the load balancer listeners that may authenticate with it.  Its custom domain is a
+    # CloudFront distribution that holds an ACM certificate (the default rank), so it goes before that, and before its
+    # IAM roles and KMS keys.  Its app clients and domains go with it.
+    ("cognito-idp", "userpool"): 136,
     ("iam", "instance-profile"): 140,
     ("iam", "role"): 141,
     ("iam", "policy"): 142,
@@ -132,6 +137,7 @@ PERMANENT_ERROR_CODES: Dict[Tuple[str, str], str] = {
 # Errors by type: what the resource classes raise when their delete can't succeed.
 PERMANENT_ERROR_TYPES: Dict[type, str] = {
     IHDeletionProtected: "deletion protection is on, and this command never turns it off",
+    IHCognitoUserPoolDeletionProtected: "deletion protection is on, and this command never turns it off",
     IHSecretOwnerRoleError: "the secret's owner role can't be assumed",
     IHSecretOwnerRoleDenied: "the secret's owner role is denied the delete too",
 }

@@ -27,6 +27,7 @@ from infrahouse_core.aws import (
     CloudFrontResponseHeadersPolicy,
     CloudWatchAlarm,
     CloudWatchLogGroup,
+    CognitoUserPool,
     DynamoDBTable,
     EC2Instance,
     EFSFileSystem,
@@ -637,6 +638,10 @@ def resource_for_arn(  # pylint: disable=too-many-arguments
         if resource_type == "response-headers-policy":
             return CloudFrontResponseHeadersPolicy(resource_id, role_arn=role_arn, session=session)
         return None
+
+    # Cognito user pools.  The ARN is ``.../userpool/<id>``; the pool's app clients and domains go with it.
+    if service == "cognito-idp" and resource_type == "userpool":
+        return CognitoUserPool(resource_id, region=arn_region, role_arn=role_arn, session=session)
 
     # ACM
     if service == "acm" and resource_type == "certificate":

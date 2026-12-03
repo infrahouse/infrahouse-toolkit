@@ -46,6 +46,7 @@ ORDERED_ARNS = [
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:launch-template/lt-0123456789abcdef0",
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:key-pair/key-0123456789abcdef0",
     f"arn:aws:cloudfront::{ACCOUNT}:distribution/E1A2B3C4D5E6F7",
+    f"arn:aws:cognito-idp:{REGION}:{ACCOUNT}:userpool/{REGION}_CWbduwxZL",
     f"arn:aws:iam::{ACCOUNT}:instance-profile/pmm",
     f"arn:aws:iam::{ACCOUNT}:role/pmm",
     f"arn:aws:iam::{ACCOUNT}:policy/pmm",
@@ -101,6 +102,19 @@ def test_emr_serverless_application_goes_before_what_it_uses() -> None:
     assert application < DELETE_ORDER[("ec2", "security-group")]
     assert application < DELETE_ORDER[("iam", "role")]
     assert application < DeletionPlan.rank(f"arn:aws:logs:{REGION}:{ACCOUNT}:log-group:/aws/emr-serverless/pmm")
+
+
+def test_user_pool_goes_after_what_uses_it_and_before_what_it_uses() -> None:
+    """
+    A user pool goes after the load balancer listeners that may authenticate with it, and before the ACM
+    certificate of its custom domain (the default rank), its IAM roles, its Lambda triggers' log groups and KMS keys.
+    """
+    pool = DeletionPlan.rank(f"arn:aws:cognito-idp:{REGION}:{ACCOUNT}:userpool/{REGION}_CWbduwxZL")
+
+    assert DELETE_ORDER[("elasticloadbalancing", "listener")] < pool
+    assert pool < DeletionPlan.rank(f"arn:aws:acm:{REGION}:{ACCOUNT}:certificate/12345678-1234-1234-1234-123456789012")
+    assert pool < DELETE_ORDER[("iam", "role")]
+    assert pool < DELETE_ORDER[("kms", "key")]
 
 
 @pytest.mark.parametrize(
