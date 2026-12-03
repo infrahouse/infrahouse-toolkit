@@ -13,6 +13,7 @@ from typing import Dict, Optional
 import boto3
 from botocore.exceptions import ClientError
 
+from infrahouse_toolkit.aws.client_config import AWSClientConfig
 from infrahouse_toolkit.aws.exceptions import IHRootVolumeInUse
 
 LOG = getLogger(__name__)
@@ -88,7 +89,7 @@ class EBSVolume:
     def _client(self):
         """Lazy-initialise the EC2 client."""
         if self._client_instance is None:
-            self._client_instance = (self._session or boto3).client("ec2", region_name=self._region)
+            self._client_instance = AWSClientConfig.client("ec2", self._session, self._region)
         return self._client_instance
 
     def _describe(self) -> Optional[Dict]:

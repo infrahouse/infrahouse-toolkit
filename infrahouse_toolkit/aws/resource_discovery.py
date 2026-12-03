@@ -49,6 +49,7 @@ from infrahouse_core.aws import (
 )
 from tabulate import tabulate
 
+from infrahouse_toolkit.aws.client_config import AWSClientConfig
 from infrahouse_toolkit.aws.ebs_volume import EBSVolume
 from infrahouse_toolkit.aws.owned_secret import OWNER_TAG, OwnedSecret
 
@@ -115,7 +116,7 @@ class LaunchTemplate:
     def _client(self):
         """Lazy-initialise the EC2 client."""
         if self._client_instance is None:
-            self._client_instance = (self._session or boto3).client("ec2", region_name=self._region)
+            self._client_instance = AWSClientConfig.client("ec2", self._session, self._region)
         return self._client_instance
 
     @property
@@ -147,7 +148,7 @@ class KeyPair:
     def _client(self):
         """Lazy-initialise the EC2 client."""
         if self._client_instance is None:
-            self._client_instance = (self._session or boto3).client("ec2", region_name=self._region)
+            self._client_instance = AWSClientConfig.client("ec2", self._session, self._region)
         return self._client_instance
 
     @property
@@ -183,7 +184,7 @@ class NetworkInterface:
     def _client(self):
         """Lazy-initialise the EC2 client."""
         if self._client_instance is None:
-            self._client_instance = (self._session or boto3).client("ec2", region_name=self._region)
+            self._client_instance = AWSClientConfig.client("ec2", self._session, self._region)
         return self._client_instance
 
     def _describe(self) -> Optional[Dict]:
@@ -232,7 +233,7 @@ class SecurityGroupRule:
     def _client(self):
         """Lazy-initialise the EC2 client."""
         if self._client_instance is None:
-            self._client_instance = (self._session or boto3).client("ec2", region_name=self._region)
+            self._client_instance = AWSClientConfig.client("ec2", self._session, self._region)
         return self._client_instance
 
     def _describe(self) -> Optional[Dict]:
@@ -282,7 +283,7 @@ class ECSCapacityProvider:
     def _client(self):
         """Lazy-initialise the ECS client."""
         if self._client_instance is None:
-            self._client_instance = (self._session or boto3).client("ecs", region_name=self._region)
+            self._client_instance = AWSClientConfig.client("ecs", self._session, self._region)
         return self._client_instance
 
     @property
@@ -315,7 +316,7 @@ class ECSCluster:
     def _client(self):
         """Lazy-initialise the ECS client."""
         if self._client_instance is None:
-            self._client_instance = (self._session or boto3).client("ecs", region_name=self._region)
+            self._client_instance = AWSClientConfig.client("ecs", self._session, self._region)
         return self._client_instance
 
     @property
@@ -353,7 +354,7 @@ class ECSService:
     def _client(self):
         """Lazy-initialise the ECS client."""
         if self._client_instance is None:
-            self._client_instance = (self._session or boto3).client("ecs", region_name=self._region)
+            self._client_instance = AWSClientConfig.client("ecs", self._session, self._region)
         return self._client_instance
 
     @property
@@ -404,7 +405,7 @@ class ECSTaskDefinition:
     def _client(self):
         """Lazy-initialise the ECS client (mirrors infrahouse-core pattern)."""
         if self._client_instance is None:
-            self._client_instance = (self._session or boto3).client("ecs", region_name=self._region)
+            self._client_instance = AWSClientConfig.client("ecs", self._session, self._region)
         return self._client_instance
 
     @property

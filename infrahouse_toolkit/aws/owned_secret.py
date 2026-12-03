@@ -20,6 +20,7 @@ from botocore.exceptions import ClientError
 from infrahouse_core.aws import get_session
 from infrahouse_core.aws.secretsmanager import Secret
 
+from infrahouse_toolkit.aws.client_config import AWSClientConfig
 from infrahouse_toolkit.aws.exceptions import IHSecretOwnerRoleError
 
 LOG = getLogger(__name__)
@@ -114,6 +115,8 @@ class OwnedSecret(Secret):
         """
         Assume the owner role with this secret's session, the ``--aws-profile`` one.
 
+        :return: A session as the owner role, with :class:`~infrahouse_toolkit.aws.client_config.AWSClientConfig`'s
+            retry configuration.
         :raise IHSecretOwnerRoleError: If AssumeRole fails.
         """
         base_session = self._session or get_session(role_arn=self._role_arn, region=self._region)
@@ -130,11 +133,14 @@ class OwnedSecret(Secret):
                 owner=self._owner,
             ) from err
         credentials = response["Credentials"]
-        return boto3.Session(
-            aws_access_key_id=credentials["AccessKeyId"],
-            aws_secret_access_key=credentials["SecretAccessKey"],
-            aws_session_token=credentials["SessionToken"],
-            region_name=self._region,
+        # A new session doesn't inherit the client configuration of the session the role was assumed with.
+        return AWSClientConfig.apply(
+            boto3.Session(
+                aws_access_key_id=credentials["AccessKeyId"],
+                aws_secret_access_key=credentials["SecretAccessKey"],
+                aws_session_token=credentials["SessionToken"],
+                region_name=self._region,
+            )
         )
 
     @staticmethod

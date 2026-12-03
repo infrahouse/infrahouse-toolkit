@@ -102,7 +102,9 @@ def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals
     to outwait a slow dependency, such as the network interfaces of a deleted
     Lambda function.  A resource that is already gone, or already being
     deleted, isn't deleted again.  The run ends with the resources left and
-    the last error for each.
+    the last error for each.  A throttled AWS call ("Rate exceeded") is
+    retried by the AWS client itself, with backoff, up to 10 attempts in all
+    (botocore's adaptive retry mode), before it fails a resource.
 
     By default the command asks about each resource, in deletion order,
     before deleting any; q quits without deleting anything.  Use --yes to skip

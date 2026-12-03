@@ -329,3 +329,16 @@ def test_without_session_owner_role_is_assumed_from_the_default_session(owner_se
     get_session.assert_called_once_with(role_arn=None, region=REGION)
     sts.assume_role.assert_called_once_with(RoleArn=OWNER, RoleSessionName=OWNER_SESSION_NAME)
     owner_session_class.assert_called_once()
+
+
+def test_owner_session_clients_are_adaptive(session) -> None:
+    """
+    The owner role's session is a new session, made from the assumed credentials: it gets the client
+    configuration of ``ih-aws``'s session too, so the retried delete is retried on throttling as well.
+    """
+    secret = OwnedSecret(SECRET_ARN, region=REGION, session=session, owner=OWNER)
+
+    owner_session = secret._assume_owner()  # pylint: disable=protected-access
+
+    assert owner_session.client("secretsmanager").meta.config.retries == {"mode": "adaptive", "total_max_attempts": 10}
+    assert owner_session.region_name == REGION

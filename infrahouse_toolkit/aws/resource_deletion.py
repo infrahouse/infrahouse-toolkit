@@ -299,7 +299,9 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
     delete that AWS completes in the background (a KMS key's scheduled deletion, a force-deleted group) doesn't
     loop.  Errors (``ClientError``, ``BotoCoreError`` such as a ``WaiterError``, ``IHAWSException``,
     ``TimeoutError``) fail that resource only; it is tried again in the next pass.  An error in the deleter's own
-    lookups fails that lookup for this pass, never the run.
+    lookups fails that lookup for this pass, never the run.  A throttled call isn't the passes' to retry: the
+    clients of a session configured with :class:`~infrahouse_toolkit.aws.client_config.AWSClientConfig`, as
+    ``ih-aws``'s is, retry it themselves, and only a call still throttled after their attempts fails a resource.
 
     Before going on past the EC2 instances, a pass waits until the instances that were terminated (by this run,
     or by the auto scaling groups it deleted or found being deleted) are ``terminated``: until then they hold their
