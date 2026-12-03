@@ -62,6 +62,11 @@ LOG = getLogger(__name__)
 # TaskDefinitionStatus (ACTIVE, INACTIVE, DELETE_IN_PROGRESS).
 ECS_TASK_DEFINITION_ACTIVE = "ACTIVE"
 ECS_TASK_DEFINITION_DELETE_IN_PROGRESS = "DELETE_IN_PROGRESS"
+# DescribeTaskDefinition's error for a revision that doesn't exist, as ECS returned it live.  ECS models no not-found
+# error for the call: its errors are generic, so the not-found one is told by its code (the model's code for
+# ClientException) and its message together.
+ECS_TASK_DEFINITION_NOT_FOUND_CODE = "ClientException"
+ECS_TASK_DEFINITION_NOT_FOUND_MESSAGE = "Unable to describe task definition."
 
 # ---------------------------------------------------------------------------
 # ARN parsing
@@ -416,7 +421,9 @@ class ECSTaskDefinition:
     ``delete()`` goes by the revision's status, an enum of botocore's ``ecs``
     model, never by an error message or a failure reason: ECS returns the
     generic ``ClientException`` for most errors, and doesn't model the reasons
-    ``DeleteTaskDefinitions`` lists under ``failures``.
+    ``DeleteTaskDefinitions`` lists under ``failures``.  ``exists`` reads one
+    error as gone, by its code and message: ``DescribeTaskDefinition``'s for a
+    revision that doesn't exist, which ECS doesn't model either.
     """
 
     def __init__(self, arn: str, region: str = None, session: boto3.Session = None):
@@ -441,12 +448,21 @@ class ECSTaskDefinition:
         as existing — otherwise they become invisible to the delete command.
 
         Revisions in ``DELETE_IN_PROGRESS`` state are treated as gone
-        because the deletion has already been requested.
+        because the deletion has already been requested, and so is a
+        revision ECS can't describe because it doesn't exist: the generic
+        ``ClientException`` with the message ``Unable to describe task
+        definition.``.
+
+        :raises ClientError: On any other error of ``DescribeTaskDefinition``,
+            raised as ECS returned it: access denied or a server error
+            doesn't tell whether the revision exists.
         """
         try:
             return self._status() != ECS_TASK_DEFINITION_DELETE_IN_PROGRESS
-        except ClientError:
-            return False
+        except ClientError as err:
+            if self._not_found(err):
+                return False
+            raise
 
     def delete(self) -> None:
         """
@@ -487,6 +503,20 @@ class ECSTaskDefinition:
         if status != ECS_TASK_DEFINITION_DELETE_IN_PROGRESS:
             raise IHECSTaskDefinitionDeletionRefused(self._arn, failure.get("reason"), failure.get("detail"))
         LOG.info("Task definition %s is already being deleted.", self._arn)
+
+    @staticmethod
+    def _not_found(error: ClientError) -> bool:
+        """
+        Whether *error* is ``DescribeTaskDefinition``'s error for a revision that doesn't exist.
+
+        :param error: An error of ``DescribeTaskDefinition``.
+        :return: ``True`` for a ``ClientException`` whose message is ``Unable to describe task definition.``.
+        """
+        details = error.response.get("Error", {})
+        return (
+            details.get("Code") == ECS_TASK_DEFINITION_NOT_FOUND_CODE
+            and details.get("Message") == ECS_TASK_DEFINITION_NOT_FOUND_MESSAGE
+        )
 
     def _status(self) -> str:
         """
