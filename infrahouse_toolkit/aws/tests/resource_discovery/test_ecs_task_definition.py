@@ -2,7 +2,10 @@
 Tests for :class:`infrahouse_toolkit.aws.resource_discovery.ECSTaskDefinition`.
 
 The error codes come from botocore's ``ecs`` model.  ECS doesn't model ``DeleteTaskDefinitions``' failure reasons,
-so ``delete()`` never matches one: it reads the revision's status, an enum of the model, instead.
+so ``delete()`` never matches one: it reads the revision's status, an enum of the model, instead.  Nor does it model
+a not-found error for ``DescribeTaskDefinition``: for a revision that doesn't exist it returns the generic
+``ClientException`` with the message ``Unable to describe task definition.`` (checked live), the one error ``exists``
+reads as gone.
 """
 
 from unittest.mock import MagicMock, call
@@ -16,11 +19,14 @@ from infrahouse_toolkit.aws.exceptions import IHECSTaskDefinitionDeletionRefused
 from infrahouse_toolkit.aws.resource_discovery import (
     ECS_TASK_DEFINITION_ACTIVE,
     ECS_TASK_DEFINITION_DELETE_IN_PROGRESS,
+    ECS_TASK_DEFINITION_NOT_FOUND_CODE,
+    ECS_TASK_DEFINITION_NOT_FOUND_MESSAGE,
     ECSTaskDefinition,
 )
 from infrahouse_toolkit.aws.tests.resource_deletion.conftest import ecs_error
 
 ARN = "arn:aws:ecs:us-east-1:123456789012:task-definition/sqs-test-cw-agent-daemon:1"
+NOT_FOUND_MESSAGE = "Unable to describe task definition."
 
 
 def _described(*statuses: str) -> list:
@@ -64,6 +70,45 @@ def test_exists_by_status(task_definition: ECSTaskDefinition, ecs: MagicMock, st
     ecs.describe_task_definition.side_effect = _described(status)
 
     assert task_definition.exists is expected
+
+
+def test_not_found_code_is_the_models() -> None:
+    """The not-found error's code is the one botocore's ecs model gives ClientException, and its message ECS's."""
+    error = ecs_error("ClientException", NOT_FOUND_MESSAGE, "DescribeTaskDefinition")
+
+    assert error.response["Error"]["Code"] == ECS_TASK_DEFINITION_NOT_FOUND_CODE
+    assert ECS_TASK_DEFINITION_NOT_FOUND_MESSAGE == NOT_FOUND_MESSAGE
+
+
+def test_exists_is_false_when_not_found(task_definition: ECSTaskDefinition, ecs: MagicMock) -> None:
+    """A revision ECS can't describe because it doesn't exist is gone."""
+    ecs.describe_task_definition.side_effect = ecs_error("ClientException", NOT_FOUND_MESSAGE, "DescribeTaskDefinition")
+
+    assert task_definition.exists is False
+
+
+@pytest.mark.parametrize(
+    "shape, message",
+    [
+        ("AccessDeniedException", "User is not authorized to perform: ecs:DescribeTaskDefinition"),
+        ("ClientException", "ECS's message"),
+        ("InvalidParameterException", NOT_FOUND_MESSAGE),
+        ("ServerException", NOT_FOUND_MESSAGE),
+        ("ServerException", "ECS's message"),
+    ],
+)
+def test_exists_raises_any_other_error(task_definition: ECSTaskDefinition, ecs: MagicMock, shape: str, message: str):
+    """
+    Any other describe error is raised as it is, never read as gone: the four errors the model gives
+    DescribeTaskDefinition, a ClientException with another message, and another code with the not-found message.
+    """
+    error = ecs_error(shape, message, "DescribeTaskDefinition")
+    ecs.describe_task_definition.side_effect = error
+
+    with pytest.raises(ClientError) as exc_info:
+        _ = task_definition.exists
+
+    assert exc_info.value is error
 
 
 def test_delete_active_deregisters_first(task_definition: ECSTaskDefinition, ecs: MagicMock) -> None:
