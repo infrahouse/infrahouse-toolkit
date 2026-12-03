@@ -12,8 +12,8 @@ from logging import getLogger
 import click
 from botocore.exceptions import ClientError
 
-from infrahouse_toolkit.aws.resource_discovery import (
-    find_resources_by_tags,
+from infrahouse_toolkit.aws.resource_discovery import find_resources_by_tags
+from infrahouse_toolkit.aws.resource_listing import (
     format_resources_arns,
     format_resources_json,
     format_resources_table,
@@ -80,6 +80,12 @@ def cmd_list(  # pylint: disable=too-many-arguments
     given, a load balancer listener's default rule isn't listed: it is
     deleted with its listener.  Nor are a VPC's default security group, main
     route table and default network ACL: they are deleted with the VPC.
+
+    A resource of a type the command has no class for can't be checked: the
+    table lists it last, under "Not checked", since it may already be
+    deleted (the Resource Groups Tagging API keeps returning some resources
+    after they are gone).  JSON marks it with "has_resource_class": false;
+    the bare ARN list includes it.
     """
     tag_filters = build_tag_filters(tags, service, environment)
     if not tag_filters:

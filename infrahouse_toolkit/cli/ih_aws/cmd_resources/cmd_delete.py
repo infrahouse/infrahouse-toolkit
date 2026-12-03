@@ -94,8 +94,8 @@ def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals
     target groups, EFS file systems, VPC endpoints and flow logs, NAT
     gateways, network interfaces, volumes, security group rules and security
     groups, DB subnet groups, elastic IPs, internet gateways, subnets, route
-    tables, VPCs, launch templates and key pairs, then IAM and everything
-    else, KMS keys last.  Before going on past the instances, the command
+    tables, VPCs, launch templates and key pairs, Cognito user pools (with
+    their domains), then IAM and everything else, KMS keys last.  Before going on past the instances, the command
     waits for the instances it terminated to reach the terminated state:
     until then they hold their volumes, network interfaces and security
     groups.
@@ -111,14 +111,22 @@ def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals
     secret whose owner role can't be assumed or is denied the delete too, and
     a security group that an RDS instance, or an EC2 instance by its primary
     network interface, holds when the run doesn't delete it and it isn't
-    being deleted.  Any other failure is retried.  The run ends with the resources left and the last error for
-    each.  A throttled AWS call ("Rate exceeded") is retried by the AWS
+    being deleted.  So is a Cognito user pool with deletion protection
+    active: the command never turns it off.  Any other failure is retried.
+    The run ends with the resources left and the last error for each.  A
+    throttled AWS call ("Rate exceeded") is retried by the AWS
     client itself, with backoff, up to 10 attempts in all (botocore's
     adaptive retry mode), before it fails a resource.
 
     By default the command asks about each resource, in deletion order,
     before deleting any; q quits without deleting anything.  Use --yes to skip
     prompts or --dry-run to show the order without deleting.
+
+    A resource found by its tags that AWS no longer has is counted as already
+    gone.  A resource of a type the command has no class for can be neither
+    checked nor deleted: it is listed at the end, under "Not checked", and
+    may already be deleted, since the Resource Groups Tagging API keeps
+    returning some resources after they are gone.
 
     Auto scaling groups are found with the Auto Scaling API, since the
     Resource Groups Tagging API doesn't return them.  A load balancer
@@ -152,8 +160,8 @@ def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals
 
     Exit status: 1 if a resource's deletion failed, or if discovery failed; 0
     otherwise.  Resources declined at the prompt, resources already being
-    deleted, resources with no class to delete them (listed as left) and
-    quitting with q don't make it 1.
+    deleted, resources not checked (no resource class) and quitting with q
+    don't make it 1.
     """
     tag_filters = build_tag_filters(tags, service, environment)
     if not tag_filters:
@@ -167,16 +175,13 @@ def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals
         LOG.error("AWS error: %s", exc)
         sys.exit(1)
 
-    existing = [r for r in resources if r["exists"]]
-    if not existing:
+    if not resources:
         click.echo("No existing resources found.")
         return
 
-    click.echo(f"Found {len(existing)} resource(s) to delete.\n")
-
-    tags_by_arn = {r["arn"]: r["tags"] for r in existing}
+    tags_by_arn = {r["arn"]: r["tags"] for r in resources}
     plan = DeletionPlan(
-        existing,
+        resources,
         lambda arn: resource_for_arn(
             arn,
             region=aws_session.region_name,
@@ -185,6 +190,13 @@ def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals
             force_secrets=force_secrets,
         ),
     )
+    found = f"Found {len(plan.to_delete)} resource(s) to delete"
+    if plan.gone:
+        found += f"; {len(plan.gone)} already gone"
+    if plan.not_checked:
+        found += f"; {len(plan.not_checked)} not checked (no resource class), listed at the end"
+    click.echo(f"{found}.\n")
+
     if dry_run:
         click.echo("Dry run — the resources would be deleted in this order:\n")
         plan.describe(click.echo)

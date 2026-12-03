@@ -68,6 +68,14 @@ infrahouse\_toolkit.aws.resource\_discovery module
    :undoc-members:
    :show-inheritance:
 
+infrahouse\_toolkit.aws.resource\_listing module
+------------------------------------------------
+
+.. automodule:: infrahouse_toolkit.aws.resource_listing
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 Module contents
 ---------------
 

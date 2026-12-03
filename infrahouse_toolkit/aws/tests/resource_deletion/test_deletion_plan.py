@@ -12,6 +12,7 @@ from infrahouse_toolkit.aws.resource_deletion import (
     DeletionPlan,
     DeletionState,
 )
+from infrahouse_toolkit.aws.resource_listing import NOT_CHECKED_NOTE
 from infrahouse_toolkit.aws.tests.resource_deletion.conftest import ACCOUNT, REGION
 
 # One resource of each ranked type, in the order they must be deleted.
@@ -46,6 +47,7 @@ ORDERED_ARNS = [
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:launch-template/lt-0123456789abcdef0",
     f"arn:aws:ec2:{REGION}:{ACCOUNT}:key-pair/key-0123456789abcdef0",
     f"arn:aws:cloudfront::{ACCOUNT}:distribution/E1A2B3C4D5E6F7",
+    f"arn:aws:cognito-idp:{REGION}:{ACCOUNT}:userpool/{REGION}_CWbduwxZL",
     f"arn:aws:iam::{ACCOUNT}:instance-profile/pmm",
     f"arn:aws:iam::{ACCOUNT}:role/pmm",
     f"arn:aws:iam::{ACCOUNT}:policy/pmm",
@@ -103,6 +105,19 @@ def test_emr_serverless_application_goes_before_what_it_uses() -> None:
     assert application < DeletionPlan.rank(f"arn:aws:logs:{REGION}:{ACCOUNT}:log-group:/aws/emr-serverless/pmm")
 
 
+def test_user_pool_goes_after_what_uses_it_and_before_what_it_uses() -> None:
+    """
+    A user pool goes after the load balancer listeners that may authenticate with it, and before the ACM
+    certificate of its custom domain (the default rank), its IAM roles, its Lambda triggers' log groups and KMS keys.
+    """
+    pool = DeletionPlan.rank(f"arn:aws:cognito-idp:{REGION}:{ACCOUNT}:userpool/{REGION}_CWbduwxZL")
+
+    assert DELETE_ORDER[("elasticloadbalancing", "listener")] < pool
+    assert pool < DeletionPlan.rank(f"arn:aws:acm:{REGION}:{ACCOUNT}:certificate/12345678-1234-1234-1234-123456789012")
+    assert pool < DELETE_ORDER[("iam", "role")]
+    assert pool < DELETE_ORDER[("kms", "key")]
+
+
 @pytest.mark.parametrize(
     "first, then",
     [
@@ -136,13 +151,30 @@ def test_vpc_and_rds_resources_go_before_what_they_use(first, then) -> None:
     assert DELETE_ORDER[first] < DELETE_ORDER[then]
 
 
-def test_resource_without_class_is_skipped() -> None:
-    """A resource no class can delete is skipped, with the reason as its last error, and not to be deleted."""
+def test_resource_without_class_is_not_checked() -> None:
+    """A resource no class can check or delete is not checked, has no error, and isn't to be deleted."""
     plan = _plan(ORDERED_ARNS[:2], resource_factory=lambda arn: None if "ecs" in arn else MagicMock())
 
-    skipped = plan.targets[1]
-    assert skipped.state is DeletionState.SKIPPED
-    assert skipped.last_error == "no resource class available"
+    unchecked = plan.targets[1]
+    assert unchecked.state is DeletionState.NOT_CHECKED
+    assert unchecked.last_error is None
+    assert plan.not_checked == [unchecked]
+    assert [t.arn for t in plan.to_delete] == ORDERED_ARNS[:1]
+
+
+def test_resource_found_gone_is_already_gone() -> None:
+    """A resource discovery found gone is already gone, without a class made for it, and isn't to be deleted."""
+    found = [
+        {"arn": ORDERED_ARNS[0], "tags": {}, "exists": True},
+        {"arn": ORDERED_ARNS[1], "tags": {}, "exists": False},
+    ]
+    made: List[str] = []
+
+    plan = DeletionPlan(found, lambda arn: made.append(arn) or MagicMock())
+
+    assert plan.targets[1].state is DeletionState.GONE
+    assert plan.gone == [plan.targets[1]]
+    assert made == ORDERED_ARNS[:1]
     assert [t.arn for t in plan.to_delete] == ORDERED_ARNS[:1]
 
 
@@ -170,13 +202,14 @@ def test_confirm_quit_returns_false() -> None:
     assert plan.confirm(lambda text: next(answers), lambda line: None) is False
 
 
-def test_confirm_doesnt_ask_about_a_resource_without_class() -> None:
-    """A resource no class can delete is shown as skipped, without a question."""
-    plan = _plan(ORDERED_ARNS[:2], resource_factory=lambda arn: None if "ecs" in arn else MagicMock())
+def test_confirm_asks_only_about_what_can_be_deleted() -> None:
+    """A resource no class can delete, or already gone, isn't shown or asked about; the others are numbered alone."""
+    found = [{"arn": arn, "tags": {}, "exists": arn != ORDERED_ARNS[2]} for arn in ORDERED_ARNS[:4]]
+    plan = DeletionPlan(found, lambda arn: None if ":service/" in arn else MagicMock())
     lines: List[str] = []
 
     assert plan.confirm(lambda text: "y", lines.append) is True
-    assert "  SKIPPED: no resource class available\n" in lines
+    assert lines == [f"[1/2] {ORDERED_ARNS[0]}", f"[2/2] {ORDERED_ARNS[3]}"]
 
 
 def test_describe_prints_the_order() -> None:
@@ -189,10 +222,38 @@ def test_describe_prints_the_order() -> None:
     assert f"   2. {ORDERED_ARNS[1]}" in lines
 
 
+def test_describe_lists_resources_without_class_at_the_end() -> None:
+    """The dry run numbers what would be deleted, then lists what no class can check, saying it may be gone."""
+    plan = _plan(ORDERED_ARNS[:3], resource_factory=lambda arn: None if "ecs" in arn else MagicMock())
+    lines: List[str] = []
+
+    plan.describe(lines.append)
+
+    assert lines == [
+        f"   1. {ORDERED_ARNS[0]}",
+        "    created_by: infrahouse/terraform-aws-pmm-ecs",
+        "",
+        "Not checked (2): no resource class to check whether they exist, or to delete them.",
+        NOT_CHECKED_NOTE,
+        f"  {ORDERED_ARNS[1]}",
+        f"  {ORDERED_ARNS[2]}",
+    ]
+
+
 def test_summarize_lists_what_is_left_with_the_last_error() -> None:
-    """The summary counts each outcome, then lists the failed and the unclassed resources with their errors."""
-    plan = _plan(ORDERED_ARNS[:5], resource_factory=lambda arn: None if "capacity-provider" in arn else MagicMock())
-    states = [DeletionState.DELETED, DeletionState.GONE, DeletionState.IN_PROGRESS, None, DeletionState.FAILED]
+    """
+    The summary counts each outcome, then lists the failed resources with their errors under "Left", and the
+    resources no class can check under their own heading.
+    """
+    plan = _plan(ORDERED_ARNS[:6], resource_factory=lambda arn: None if "capacity-provider" in arn else MagicMock())
+    states = [
+        DeletionState.DELETED,
+        DeletionState.GONE,
+        DeletionState.IN_PROGRESS,
+        None,
+        DeletionState.FAILED,
+        DeletionState.SKIPPED,
+    ]
     for target, state in zip(plan.targets, states):
         if state is not None:
             target.state = state
@@ -201,11 +262,23 @@ def test_summarize_lists_what_is_left_with_the_last_error() -> None:
 
     plan.summarize(lines.append)
 
-    assert lines[0] == ("Done. Deleted 1, already gone 1, deletion in progress 1, failed 1, skipped 1.")
-    assert lines[1:] == [
-        "\nLeft (2):",
-        f"  {ORDERED_ARNS[3]}",
-        "    no resource class available",
+    assert lines == [
+        "Done. Deleted 1, already gone 1, deletion in progress 1, failed 1, skipped 1, not checked 1.",
+        "\nLeft (1):",
         f"  {ORDERED_ARNS[4]}",
         "    The instance is still running",
+        "\nNot checked (1): no resource class to check whether they exist, or to delete them.",
+        NOT_CHECKED_NOTE,
+        f"  {ORDERED_ARNS[3]}",
     ]
+
+
+def test_summarize_without_failures_or_resources_without_class() -> None:
+    """A clean run ends with the counts alone."""
+    plan = _plan(ORDERED_ARNS[:1])
+    plan.targets[0].state = DeletionState.DELETED
+    lines: List[str] = []
+
+    plan.summarize(lines.append)
+
+    assert lines == ["Done. Deleted 1, already gone 0, deletion in progress 0, failed 0, skipped 0, not checked 0."]

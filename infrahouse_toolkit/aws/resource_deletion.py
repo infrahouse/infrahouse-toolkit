@@ -23,6 +23,7 @@ import boto3
 from botocore.exceptions import BotoCoreError, ClientError
 from infrahouse_core.aws.exceptions import (
     IHAWSException,
+    IHCognitoUserPoolDeletionProtected,
     IHSecretNotFound,
     IHSecurityGroupInUse,
 )
@@ -40,6 +41,7 @@ from infrahouse_toolkit.aws.rds_deletion import (
     RDSInstanceWithProtectionCheck,
 )
 from infrahouse_toolkit.aws.resource_discovery import parse_arn
+from infrahouse_toolkit.aws.resource_listing import NOT_CHECKED_NOTE
 
 LOG = getLogger(__name__)
 
@@ -91,6 +93,10 @@ DELETE_ORDER: Dict[Tuple[str, Optional[str]], int] = {
     ("ec2", "key-pair"): 131,
     # A distribution goes before the policies and functions it uses.
     ("cloudfront", "distribution"): 135,
+    # A user pool goes after the load balancer listeners that may authenticate with it.  Its custom domain is a
+    # CloudFront distribution that holds an ACM certificate (the default rank), so it goes before that, and before its
+    # IAM roles and KMS keys.  Its app clients and domains go with it.
+    ("cognito-idp", "userpool"): 136,
     ("iam", "instance-profile"): 140,
     ("iam", "role"): 141,
     ("iam", "policy"): 142,
@@ -132,6 +138,7 @@ PERMANENT_ERROR_CODES: Dict[Tuple[str, str], str] = {
 # Errors by type: what the resource classes raise when their delete can't succeed.
 PERMANENT_ERROR_TYPES: Dict[type, str] = {
     IHDeletionProtected: "deletion protection is on, and this command never turns it off",
+    IHCognitoUserPoolDeletionProtected: "deletion protection is on, and this command never turns it off",
     IHSecretOwnerRoleError: "the secret's owner role can't be assumed",
     IHSecretOwnerRoleDenied: "the secret's owner role is denied the delete too",
 }
@@ -151,7 +158,10 @@ class DeletionState(Enum):
     GONE = "already gone"
     IN_PROGRESS = "deletion in progress"
     FAILED = "failed"
+    # Declined at the prompt.
     SKIPPED = "skipped"
+    # No class to check or delete it with: it may already be deleted.
+    NOT_CHECKED = "not checked"
 
 
 @dataclass
@@ -162,9 +172,9 @@ class DeletionTarget:
     :param arn: The resource's ARN.
     :param tags: The resource's tags.
     :param resource: The infrahouse-core (or toolkit) object with ``exists`` and ``delete()``, ``None`` when no
-        class is available for the ARN.
+        class is available for the ARN, or when discovery found it gone.
     :param state: Where the resource is in the run.
-    :param last_error: The error of the last failed attempt, or why the resource is left.
+    :param last_error: The error of the last failed attempt.
     :param permanent_reason: Why its failure can't be fixed in this run, for a resource not tried again; ``None``
         while a later pass may succeed.
     """
@@ -188,18 +198,28 @@ class DeletionPlan:
     """
     The resources to delete, in dependency order.
 
-    :param found: The existing resources, as dicts with ``arn`` and ``tags`` keys.
-    :param resource_factory: Returns the object to delete a resource with, from its ARN, or ``None``.
+    A resource discovery found gone is already gone.  One no class is available for can be neither checked nor
+    deleted: it is not checked, and may already be deleted (the Resource Groups Tagging API keeps returning some
+    resources after they are gone).  Neither is to be deleted.
+
+    :param found: The resources discovery found, as dicts with ``arn``, ``tags`` and ``exists`` keys.  A resource
+        without ``exists`` is taken to exist.
+    :param resource_factory: Returns the object to delete a resource with, from its ARN, or ``None``.  Not called
+        for a resource found gone.
     """
 
     def __init__(self, found: Iterable[Dict], resource_factory: Callable[[str], Optional[Any]]):
         targets = []
         for item in found:
+            if not item.get("exists", True):
+                targets.append(
+                    DeletionTarget(arn=item["arn"], tags=item["tags"], resource=None, state=DeletionState.GONE)
+                )
+                continue
             resource = resource_factory(item["arn"])
             target = DeletionTarget(arn=item["arn"], tags=item["tags"], resource=resource)
             if resource is None:
-                target.state = DeletionState.SKIPPED
-                target.last_error = "no resource class available"
+                target.state = DeletionState.NOT_CHECKED
             targets.append(target)
         # sorted() is stable: resources of one rank stay in the order they were found.
         self._targets = sorted(targets, key=lambda t: t.rank)
@@ -210,6 +230,20 @@ class DeletionPlan:
         :return: The resources whose deletion failed, in deletion order.
         """
         return [t for t in self._targets if t.state is DeletionState.FAILED]
+
+    @property
+    def gone(self) -> List[DeletionTarget]:
+        """
+        :return: The resources that are already gone, in deletion order.
+        """
+        return [t for t in self._targets if t.state is DeletionState.GONE]
+
+    @property
+    def not_checked(self) -> List[DeletionTarget]:
+        """
+        :return: The resources no class can check or delete, in deletion order.
+        """
+        return [t for t in self._targets if t.state is DeletionState.NOT_CHECKED]
 
     @property
     def targets(self) -> List[DeletionTarget]:
@@ -227,20 +261,18 @@ class DeletionPlan:
 
     def confirm(self, ask: Callable[[str], str], echo: Callable[[str], None]) -> bool:
         """
-        Ask about each resource, in deletion order, before deleting any.
+        Ask about each resource to delete, in deletion order, before deleting any.
 
-        A resource the answer isn't ``y`` / ``yes`` for is skipped.
+        A resource the answer isn't ``y`` / ``yes`` for is skipped.  The resources not to be deleted (already gone,
+        not checked) aren't asked about.
 
         :param ask: Shows a prompt and returns the answer.
         :param echo: Prints a line.
         :return: ``False`` if the user quit (``q``): then nothing is to be deleted.
         """
-        total = len(self._targets)
-        for idx, target in enumerate(self._targets, 1):
-            self._echo_target(echo, f"[{idx}/{total}]", target)
-            if target.state is not DeletionState.TO_DELETE:
-                echo(f"  SKIPPED: {target.last_error}\n")
-                continue
+        to_delete = self.to_delete
+        for idx, target in enumerate(to_delete, 1):
+            self._echo_target(echo, f"[{idx}/{len(to_delete)}]", target)
             response = ask("  Delete this resource? [y/n/q]").strip().lower()
             if response in ("q", "quit"):
                 return False
@@ -251,15 +283,14 @@ class DeletionPlan:
 
     def describe(self, echo: Callable[[str], None]) -> None:
         """
-        Print the resources in the order they would be deleted.
+        Print the resources in the order they would be deleted, then the resources not checked.
 
         :param echo: Prints a line.
         """
-        for idx, target in enumerate(self._targets, 1):
+        for idx, target in enumerate(self.to_delete, 1):
             self._echo_target(echo, f"{idx:>4}.", target)
-            if target.state is DeletionState.SKIPPED:
-                echo(f"  SKIPPED: {target.last_error}")
             echo("")
+        self._echo_not_checked(echo)
 
     @staticmethod
     def rank(arn: str) -> int:
@@ -274,7 +305,7 @@ class DeletionPlan:
 
     def summarize(self, echo: Callable[[str], None]) -> None:
         """
-        Print the counts, then each resource left with its last error.
+        Print the counts, then each resource left with its last error, then the resources not checked.
 
         :param echo: Prints a line.
         """
@@ -286,9 +317,10 @@ class DeletionPlan:
             f"already gone {counts[DeletionState.GONE]}, "
             f"deletion in progress {counts[DeletionState.IN_PROGRESS]}, "
             f"failed {counts[DeletionState.FAILED]}, "
-            f"skipped {counts[DeletionState.SKIPPED]}."
+            f"skipped {counts[DeletionState.SKIPPED]}, "
+            f"not checked {counts[DeletionState.NOT_CHECKED]}."
         )
-        left = [t for t in self._targets if t.last_error is not None]
+        left = self.failed
         if left:
             echo(f"\nLeft ({len(left)}):")
             for target in left:
@@ -296,6 +328,22 @@ class DeletionPlan:
                 echo(f"    {target.last_error}")
                 if target.permanent_reason:
                     echo(f"    Not retried: {target.permanent_reason}.")
+        self._echo_not_checked(echo, lead="\n")
+
+    def _echo_not_checked(self, echo: Callable[[str], None], lead: str = "") -> None:
+        """
+        Print the resources not checked, under their heading, saying they may already be deleted; nothing if there
+        are none.  *lead* goes before the heading.
+        """
+        not_checked = self.not_checked
+        if not not_checked:
+            return
+        echo(
+            f"{lead}Not checked ({len(not_checked)}): no resource class to check whether they exist, or to delete them."
+        )
+        echo(NOT_CHECKED_NOTE)
+        for target in not_checked:
+            echo(f"  {target.arn}")
 
     @staticmethod
     def _echo_target(echo: Callable[[str], None], prefix: str, target: DeletionTarget) -> None:

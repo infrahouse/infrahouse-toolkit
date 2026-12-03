@@ -294,6 +294,12 @@ def test_parse_arn_leading_slash(arn: str, resource_type: str, resource_id: str)
         ("arn:aws:sns:us-west-2:123456789012:my-topic", None, "my-topic"),
         ("arn:aws:sqs:us-west-2:123456789012:my-queue", None, "my-queue"),
         ("arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ", "hostedzone", "Z0123456789ABCDEFGHIJ"),
+        # Cognito: the user pool ID starts with the pool's region.
+        (
+            "arn:aws:cognito-idp:us-east-1:123456789012:userpool/us-east-1_CWbduwxZL",
+            "userpool",
+            "us-east-1_CWbduwxZL",
+        ),
         ("arn:aws:cloudfront::123456789012:distribution/E1A2B3C4D5E6F7", "distribution", "E1A2B3C4D5E6F7"),
         (
             "arn:aws:acm:us-east-1:123456789012:certificate/12345678-1234-1234-1234-123456789012",

@@ -2,6 +2,7 @@
 
 from unittest.mock import MagicMock
 
+import botocore.session
 import pytest
 from botocore.exceptions import ClientError
 from infrahouse_core.aws import (
@@ -14,6 +15,7 @@ from infrahouse_core.aws import (
     CloudFrontResponseHeadersPolicy,
     CloudWatchAlarm,
     CloudWatchLogGroup,
+    CognitoUserPool,
     DynamoDBTable,
     EC2Instance,
     EFSFileSystem,
@@ -63,6 +65,8 @@ from infrahouse_toolkit.aws.resource_discovery import (
 )
 
 SECRET_ARN = "arn:aws:secretsmanager:us-east-1:123456789012:secret:my-secret-AbCdEf"
+
+USER_POOL_ARN = "arn:aws:cognito-idp:us-west-2:123456789012:userpool/us-west-2_CWbduwxZL"
 
 EMR_APPLICATION_ARN = "arn:aws:emr-serverless:us-east-1:123456789012:/applications/00g8l7unu75opr09"
 
@@ -126,6 +130,7 @@ LISTENER_RULE_ARN = (
             ASG,
         ),
         ("arn:aws:route53:::hostedzone/Z0123456789ABCDEFGHIJ", Zone),
+        (USER_POOL_ARN, CognitoUserPool),
         ("arn:aws:cloudfront::303467602807:distribution/EN7PRFXV5SHV9", CloudFrontDistribution),
         ("arn:aws:cloudfront::123456789012:cache-policy/658327ea-f89d-4fab-a63d-7e88639e58f6", CloudFrontCachePolicy),
         ("arn:aws:cloudfront::123456789012:function/my-cf-function", CloudFrontFunction),
@@ -180,6 +185,8 @@ def test_resource_for_arn_returns_correct_class(arn: str, expected_class: type) 
         "arn:aws:elasticfilesystem:us-east-1:123456789012:access-point/fsap-0123456789abcdef0",
         # An EMR Serverless job run goes with its application
         f"{EMR_APPLICATION_ARN}/jobruns/00fabcdef1234567",
+        # Cognito resources other than user pools
+        "arn:aws:cognito-identity:us-west-2:123456789012:identitypool/us-west-2:0b5a2b2c-1111-2222-3333-444455556666",
         # Unsupported service
         "arn:aws:redshift:us-east-1:123456789012:cluster:my-cluster",
     ],
@@ -213,6 +220,8 @@ def test_resource_for_arn_returns_none_for_unsupported(arn: str) -> None:
             "file_system_id",
             "fs-0123456789abcdef0",
         ),
+        # CognitoUserPool takes the user pool ID.
+        (USER_POOL_ARN, "user_pool_id", "us-west-2_CWbduwxZL"),
         # EMRServerlessApplication takes the application ID, without the ARN's "/applications/".
         (EMR_APPLICATION_ARN, "application_id", "00g8l7unu75opr09"),
         # The VPC classes take the resource's ID; ElasticIP the allocation ID.
@@ -271,6 +280,22 @@ def test_resource_for_arn_emr_application_uses_the_session() -> None:
     assert resource.exists is True
     session.client.assert_called_once_with("emr-serverless", region_name="us-east-1")
     session.client.return_value.get_application.assert_called_once_with(applicationId="00g8l7unu75opr09")
+
+
+def test_resource_for_arn_user_pool_uses_the_session() -> None:
+    """A user pool's client comes from the given session, in the ARN's region; a pool Cognito doesn't know is gone."""
+    model = botocore.session.get_session().get_service_model("cognito-idp").shape_for("ResourceNotFoundException")
+    code = model.metadata.get("error", {}).get("code", model.name)
+    session = MagicMock()
+    session.client.return_value.describe_user_pool.side_effect = ClientError(
+        {"Error": {"Code": code, "Message": "User pool us-west-2_CWbduwxZL does not exist."}}, "DescribeUserPool"
+    )
+
+    resource = resource_for_arn(USER_POOL_ARN, session=session)
+
+    assert resource.exists is False
+    session.client.assert_called_once_with("cognito-idp", region_name="us-west-2")
+    session.client.return_value.describe_user_pool.assert_called_once_with(UserPoolId="us-west-2_CWbduwxZL")
 
 
 def test_resource_for_arn_security_group_cleans_up_lambda_leftovers() -> None:
