@@ -7,7 +7,9 @@ without a final snapshot.  Their subclasses here add what the deleter needs:
 - ``deleting``: RDS takes minutes to delete an instance or a cluster, and its network interfaces hold its security
   groups until it's gone.  While its status is ``deleting``, its deletion is in progress, not to be asked for again.
 - ``delete()`` refuses a resource with deletion protection on, with
-  :class:`~infrahouse_toolkit.aws.exceptions.IHDeletionProtected`, without changing it.
+  :class:`~infrahouse_toolkit.aws.exceptions.IHDeletionProtected`, without changing it.  For an Aurora instance the
+  protection is the cluster's: AWS deletes the instances of a protected cluster, the last one included, so an
+  instance in a protected cluster is refused too.
 """
 
 from logging import getLogger
@@ -27,7 +29,7 @@ DELETING_STATUS = "deleting"
 class RDSInstanceWithProtectionCheck(RDSInstance):
     """
     An RDS DB instance that tells whether it is being deleted, and that ``delete()`` doesn't delete while its
-    deletion protection is on.
+    deletion protection is on, or, for an instance in a DB cluster (Aurora), while the cluster's is.
 
     :param db_instance_id: DB instance identifier, the part after ``db:`` in its ARN.
     :param region: AWS region.
@@ -52,12 +54,12 @@ class RDSInstanceWithProtectionCheck(RDSInstance):
 
     def delete(self) -> None:
         """
-        Delete the instance without a final snapshot, unless its deletion protection is on.
+        Delete the instance without a final snapshot, unless its deletion protection is on, or its DB cluster's.
 
         Does nothing if the instance doesn't exist or is already being deleted.
 
-        :raises IHDeletionProtected: If deletion protection is on.  It is left on.
-        :raises ClientError: On AWS API errors.
+        :raises IHDeletionProtected: If deletion protection is on, the instance's or its cluster's.  It is left on.
+        :raises ClientError: On AWS API errors, the cluster's lookup included.
         """
         description = self._description()
         if description is None:
@@ -68,9 +70,24 @@ class RDSInstanceWithProtectionCheck(RDSInstance):
             return
         if description.get("DeletionProtection"):
             raise IHDeletionProtected("RDS DB instance", self.db_instance_id)
+        cluster_id = description.get("DBClusterIdentifier")
+        if cluster_id and self._cluster_protected(cluster_id):
+            raise IHDeletionProtected(
+                "RDS DB instance", self.db_instance_id, protected_by=f"RDS DB cluster {cluster_id}"
+            )
         super().delete()
 
     # --- Private methods ---
+
+    def _cluster_protected(self, cluster_id: str) -> bool:
+        """Whether the DB cluster has deletion protection on; ``False`` if it doesn't exist."""
+        try:
+            clusters = self._client.describe_db_clusters(DBClusterIdentifier=cluster_id).get("DBClusters", [])
+        except ClientError as err:
+            if err.response["Error"]["Code"] == "DBClusterNotFoundFault":
+                return False
+            raise
+        return any(cluster.get("DeletionProtection") for cluster in clusters)
 
     def _description(self) -> Optional[dict]:
         """The instance as ``DescribeDBInstances`` gives it; ``None`` if it doesn't exist."""

@@ -227,6 +227,54 @@ def test_protected_cluster_fails_and_its_members_are_kept(session, clock, rds) -
         cluster.delete()
 
 
+def test_members_of_a_protected_cluster_are_kept(session, clock, rds) -> None:
+    """
+    An Aurora cluster with deletion protection on and its tagged member are both in the run.  AWS would delete the
+    member (Aurora's protection is the cluster's): both fail for good, and no instance is deleted.
+    """
+    rds.add_cluster(CLUSTER_ID, members=["pmm-aurora-1"], protected=True)
+    member_arn = f"arn:aws:rds:{REGION}:{ACCOUNT}:db:pmm-aurora-1"
+    targets = [
+        target(CLUSTER_ARN, resource_for_arn(CLUSTER_ARN, region=REGION, session=rds.session())),
+        target(member_arn, resource_for_arn(member_arn, region=REGION, session=rds.session())),
+    ]
+
+    _deleter(session, clock).delete(targets)
+
+    assert [t.state for t in targets] == [DeletionState.FAILED, DeletionState.FAILED]
+    assert all(t.permanent_reason for t in targets)
+    assert targets[1].last_error == (
+        f"RDS DB instance pmm-aurora-1 is in RDS DB cluster {CLUSTER_ID}, which has deletion protection on: turn it "
+        "off to delete it.  ih-aws resources delete doesn't change it."
+    )
+    rds.client.delete_db_instance.assert_not_called()
+    rds.client.delete_db_cluster.assert_not_called()
+    assert clock.sleeps == []
+
+
+def test_member_of_an_unprotected_cluster_is_deleted(session, clock, rds) -> None:
+    """An Aurora instance whose cluster has deletion protection off is deleted."""
+    rds.add_cluster(CLUSTER_ID, members=["pmm-aurora-1"])
+    member_arn = f"arn:aws:rds:{REGION}:{ACCOUNT}:db:pmm-aurora-1"
+    targets = [target(member_arn, resource_for_arn(member_arn, region=REGION, session=rds.session()))]
+
+    _deleter(session, clock).delete(targets)
+
+    assert targets[0].state is DeletionState.DELETED
+    rds.client.delete_db_instance.assert_called_once_with(DBInstanceIdentifier="pmm-aurora-1", SkipFinalSnapshot=True)
+
+
+def test_member_whose_cluster_cant_be_described_isnt_deleted(rds) -> None:
+    """If the cluster can't be described, whether it is protected isn't known: the error is raised."""
+    rds.add_cluster(CLUSTER_ID, members=["pmm-aurora-1"])
+    rds.client.describe_db_clusters.side_effect = client_error("AccessDenied", "denied", "DescribeDBClusters")
+    member = resource_for_arn(f"arn:aws:rds:{REGION}:{ACCOUNT}:db:pmm-aurora-1", region=REGION, session=rds.session())
+
+    with pytest.raises(ClientError):
+        member.delete()
+    rds.client.delete_db_instance.assert_not_called()
+
+
 def test_cluster_gone_counts_as_gone(session, clock, rds) -> None:
     """A cluster RDS no longer knows is already gone, and its delete() is a no-op."""
     cluster = resource_for_arn(CLUSTER_ARN, region=REGION, session=rds.session())

@@ -98,19 +98,24 @@ class IHSecretOwnerRoleDenied(IHAWSException, IHCoreAWSException, ClientError):
 
 class IHDeletionProtected(IHAWSException, IHCoreAWSException):
     """
-    A resource has deletion protection on, so AWS refuses to delete it.  ``ih-aws resources delete`` never turns
-    the protection off: that is the owner's decision.
+    A resource has deletion protection on, or belongs to something that has, so it isn't deleted.
+    ``ih-aws resources delete`` never turns the protection off: that is the owner's decision.
 
     It is also infrahouse-core's ``IHAWSException``, the error ``ResourceDeleter`` fails one resource on.
 
     :param kind: What the resource is, for people, e.g. ``RDS DB instance``.
     :param resource_id: The resource's identifier.
+    :param protected_by: What has the protection on, when it isn't the resource itself, e.g. ``RDS DB cluster
+        my-aurora`` for an Aurora instance: Aurora sets deletion protection on the cluster, and AWS deletes the
+        instances of a protected cluster.
     """
 
-    def __init__(self, kind: str, resource_id: str):
+    def __init__(self, kind: str, resource_id: str, protected_by: Optional[str] = None):
         self.kind = kind
         self.resource_id = resource_id
-        super().__init__(
-            f"{kind} {resource_id} has deletion protection on: turn it off to delete it.  "
-            "ih-aws resources delete doesn't change it."
-        )
+        self.protected_by = protected_by
+        if protected_by:
+            what = f"{kind} {resource_id} is in {protected_by}, which has deletion protection on: turn it off"
+        else:
+            what = f"{kind} {resource_id} has deletion protection on: turn it off"
+        super().__init__(f"{what} to delete it.  ih-aws resources delete doesn't change it.")
