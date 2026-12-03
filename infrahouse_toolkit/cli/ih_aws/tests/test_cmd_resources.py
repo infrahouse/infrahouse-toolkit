@@ -10,12 +10,14 @@ from unittest import mock
 import boto3
 from botocore.exceptions import ClientError
 from click.testing import CliRunner
+from infrahouse_core.aws import CognitoUserPool
 from infrahouse_core.aws.exceptions import (
     IHEFSMountTargetsTimeout,
     IHSecurityGroupInUse,
 )
 
 from infrahouse_toolkit.aws.owned_secret import OwnedSecret
+from infrahouse_toolkit.aws.resource_listing import NOT_CHECKED_NOTE
 from infrahouse_toolkit.cli.ih_aws import ih_aws
 from infrahouse_toolkit.cli.ih_aws.tests.moto_asg import REGION, MotoASG
 
@@ -31,6 +33,9 @@ ASG_ARN = (
     "arn:aws:autoscaling:us-east-1:123456789012:autoScalingGroup:11111111-2222-3333-4444-555555555555:"
     "autoScalingGroupName/pmm"
 )
+REDSHIFT_ARN = "arn:aws:redshift:us-east-1:123456789012:cluster:my-cluster"
+USER_POOL_PREFIX = "arn:aws:cognito-idp:us-east-1:123456789012:userpool/us-east-1"
+USER_POOL_ARN = f"{USER_POOL_PREFIX}_CWbduwxZL"
 SECRET_ARN = "arn:aws:secretsmanager:us-east-1:123456789012:secret:pmm-test-87fd45de/mysql-credentials-CtsYTm"
 OWNER_ROLE = "arn:aws:iam::123456789012:role/pmm-ecs-tester"
 RESOURCE_POLICY_DENY = (
@@ -123,7 +128,7 @@ def test_delete_security_group_in_use_prints_what_holds_it() -> None:
     assert result.exit_code == 1, result.output
     assert f"FAILED: {message}" in result.output
     assert "has a dependent object" not in result.output
-    assert "Deleted 0, already gone 0, deletion in progress 0, failed 1, skipped 0." in result.output
+    assert "Deleted 0, already gone 0, deletion in progress 0, failed 1, skipped 0, not checked 0." in result.output
 
 
 def test_delete_efs_mount_targets_timeout_is_a_failure_and_the_run_goes_on() -> None:
@@ -137,7 +142,7 @@ def test_delete_efs_mount_targets_timeout_is_a_failure_and_the_run_goes_on() -> 
     assert result.exit_code == 1, result.output
     assert "FAILED: Mount targets of fs-0123456789abcdef0 still there" in result.output
     alarm.delete.assert_called_once_with()
-    assert "Deleted 1, already gone 0, deletion in progress 0, failed 1, skipped 0." in result.output
+    assert "Deleted 1, already gone 0, deletion in progress 0, failed 1, skipped 0, not checked 0." in result.output
 
 
 def test_delete_goes_in_dependency_order() -> None:
@@ -152,7 +157,7 @@ def test_delete_goes_in_dependency_order() -> None:
 
     assert result.exit_code == 0, result.output
     assert calls == [LISTENER_ARN, LB_ARN, TG_ARN, ALARM_ARN]
-    assert "Deleted 4, already gone 0, deletion in progress 0, failed 0, skipped 0." in result.output
+    assert "Deleted 4, already gone 0, deletion in progress 0, failed 0, skipped 0, not checked 0." in result.output
 
 
 def test_delete_retries_what_failed_and_ends_with_what_is_left() -> None:
@@ -177,7 +182,7 @@ def test_delete_retries_what_failed_and_ends_with_what_is_left() -> None:
     # Retried until the default --max-wait of 900 s: passes at 0, 15, 45, then every 60 s up to 885 s.
     assert file_system.delete.call_count == 17
     assert [c.args for c in sleep.call_args_list[:3]] == [(15,), (30,), (60,)]
-    assert "Deleted 2, already gone 0, deletion in progress 0, failed 1, skipped 0." in result.output
+    assert "Deleted 2, already gone 0, deletion in progress 0, failed 1, skipped 0, not checked 0." in result.output
     assert result.output.endswith(f"Left (1):\n  {EFS_ARN}\n    Mount targets of fs-0123456789abcdef0 still there\n")
 
 
@@ -223,7 +228,7 @@ def test_delete_interactive_asks_about_all_before_deleting() -> None:
     resources[LISTENER_ARN].delete.assert_called_once_with()
     resources[LB_ARN].delete.assert_not_called()
     resources[TG_ARN].delete.assert_called_once_with()
-    assert "Deleted 2, already gone 0, deletion in progress 0, failed 0, skipped 1." in result.output
+    assert "Deleted 2, already gone 0, deletion in progress 0, failed 0, skipped 1, not checked 0." in result.output
 
 
 def test_delete_interactive_quit_deletes_nothing() -> None:
@@ -254,11 +259,112 @@ def test_delete_exit_status_is_0_when_deletion_is_in_progress() -> None:
 
 
 def test_delete_exit_status_is_0_for_a_resource_without_class() -> None:
-    """A resource no class can delete is listed as left, but the run exits 0."""
-    result = _delete([ALARM_ARN, SG_ARN], {ALARM_ARN: mock.MagicMock(), SG_ARN: None})
+    """
+    A resource no class can check or delete is listed under its own heading, saying it may already be deleted, not
+    as left; the run exits 0.
+    """
+    result = _delete([ALARM_ARN, REDSHIFT_ARN], {ALARM_ARN: mock.MagicMock(), REDSHIFT_ARN: None})
 
     assert result.exit_code == 0, result.output
-    assert f"Left (1):\n  {SG_ARN}\n    no resource class available\n" in result.output
+    assert "Found 1 resource(s) to delete; 1 not checked (no resource class), listed at the end." in result.output
+    assert "Deleted 1, already gone 0, deletion in progress 0, failed 0, skipped 0, not checked 1." in result.output
+    assert "Left (" not in result.output
+    assert result.output.endswith(
+        "\nNot checked (1): no resource class to check whether they exist, or to delete them.\n"
+        f"{NOT_CHECKED_NOTE}\n  {REDSHIFT_ARN}\n"
+    )
+
+
+def test_delete_reports_deleted_user_pools_as_already_gone() -> None:
+    """
+    The issue's case: the Tagging API returns user pools Cognito no longer has.  They are reported as already gone,
+    not as left, and the user pool that does exist is deleted, after its domain.
+    """
+    gone = [f"{USER_POOL_PREFIX}_gone{n}" for n in range(3)]
+    cognito = mock.MagicMock()
+    cognito.describe_user_pool.return_value = {
+        "UserPool": {"Id": "us-east-1_CWbduwxZL", "DeletionProtection": "INACTIVE", "Domain": "registry-auth"}
+    }
+    profile = mock.MagicMock()
+    profile.client.return_value = cognito
+    pool = CognitoUserPool("us-east-1_CWbduwxZL", session=profile)
+
+    result = _delete([USER_POOL_ARN, *gone], {USER_POOL_ARN: pool}, gone=gone)
+
+    assert result.exit_code == 0, result.output
+    assert "Found 1 resource(s) to delete; 3 already gone." in result.output
+    cognito.delete_user_pool_domain.assert_called_once_with(Domain="registry-auth", UserPoolId="us-east-1_CWbduwxZL")
+    cognito.delete_user_pool.assert_called_once_with(UserPoolId="us-east-1_CWbduwxZL")
+    assert result.output.endswith(
+        "Done. Deleted 1, already gone 3, deletion in progress 0, failed 0, skipped 0, not checked 0.\n"
+    )
+
+
+def test_delete_only_gone_resources_reports_them() -> None:
+    """When everything found is already gone, nothing is deleted and the summary says they are gone."""
+    gone = [f"{USER_POOL_PREFIX}_gone{n}" for n in range(2)]
+
+    result = _delete(gone, {}, gone=gone)
+
+    assert result.exit_code == 0, result.output
+    assert "Found 0 resource(s) to delete; 2 already gone." in result.output
+    assert "Deleting" not in result.output
+    assert "Done. Deleted 0, already gone 2, deletion in progress 0, failed 0, skipped 0, not checked 0." in (
+        result.output
+    )
+
+
+def test_delete_protected_user_pool_fails_for_good() -> None:
+    """A user pool whose deletion protection is active isn't touched, isn't retried, and makes the run exit 1."""
+    cognito = mock.MagicMock()
+    cognito.describe_user_pool.return_value = {
+        "UserPool": {"Id": "us-east-1_CWbduwxZL", "DeletionProtection": "ACTIVE"}
+    }
+    profile = mock.MagicMock()
+    profile.client.return_value = cognito
+    pool = CognitoUserPool("us-east-1_CWbduwxZL", session=profile)
+    sleep = mock.MagicMock()
+
+    result = _delete([USER_POOL_ARN], {USER_POOL_ARN: pool}, sleep=sleep)
+
+    assert result.exit_code == 1, result.output
+    cognito.delete_user_pool.assert_not_called()
+    sleep.assert_not_called()
+    assert "Not retried: deletion protection is on, and this command never turns it off." in result.output
+    assert "Deleted 0, already gone 0, deletion in progress 0, failed 1, skipped 0, not checked 0." in result.output
+
+
+def test_delete_dry_run_lists_resources_without_class_at_the_end() -> None:
+    """--dry-run numbers what would be deleted, then lists what no class can check, under its own heading."""
+    resources = {LB_ARN: mock.MagicMock(), REDSHIFT_ARN: None}
+
+    result = _delete([REDSHIFT_ARN, LB_ARN], resources, "--dry-run", yes=False)
+
+    assert result.exit_code == 0, result.output
+    assert f"   1. {LB_ARN}" in result.output
+    assert result.output.endswith(
+        "Not checked (1): no resource class to check whether they exist, or to delete them.\n"
+        f"{NOT_CHECKED_NOTE}\n  {REDSHIFT_ARN}\n"
+    )
+    resources[LB_ARN].delete.assert_not_called()
+
+
+def test_list_table_lists_resources_without_class_under_their_own_heading() -> None:
+    """``resources list`` shows the resources no class can check under their own heading, after the others."""
+    found = [
+        {"arn": REDSHIFT_ARN, "tags": {"created_by": CREATED_BY}, "exists": True, "has_resource_class": False},
+        {"arn": LB_ARN, "tags": {"created_by": CREATED_BY}, "exists": True, "has_resource_class": True},
+    ]
+    module = importlib.import_module("infrahouse_toolkit.cli.ih_aws.cmd_resources.cmd_list")
+    with mock.patch.object(module, "find_resources_by_tags", return_value=found), mock.patch(
+        "infrahouse_toolkit.cli.ih_aws.setup_logging"
+    ), mock.patch("infrahouse_toolkit.cli.ih_aws.get_aws_session", return_value=mock.MagicMock()):
+        result = CliRunner().invoke(ih_aws, ["resources", "list", "-t", f"created_by={CREATED_BY}", "--no-tags"])
+
+    assert result.exit_code == 0, result.output
+    checked, _, not_checked = result.output.partition("Not checked (1): no resource class to check whether they exist.")
+    assert LB_ARN in checked and REDSHIFT_ARN not in checked
+    assert REDSHIFT_ARN in not_checked and NOT_CHECKED_NOTE in not_checked
 
 
 def test_delete_passes_secret_owner_tags_and_forces_secrets() -> None:
@@ -304,7 +410,7 @@ def test_delete_secret_denied_by_its_resource_policy_is_deleted_as_its_owner() -
     assert result.exit_code == 0, result.output
     sts.assume_role.assert_called_once_with(RoleArn=OWNER_ROLE, RoleSessionName="ih-aws-resources-delete")
     owner_secretsmanager.delete_secret.assert_called_once_with(SecretId=SECRET_ARN, ForceDeleteWithoutRecovery=True)
-    assert "Deleted 1, already gone 0, deletion in progress 0, failed 0, skipped 0." in result.output
+    assert "Deleted 1, already gone 0, deletion in progress 0, failed 0, skipped 0, not checked 0." in result.output
 
 
 def test_delete_secret_whose_owner_role_cant_be_assumed_fails_naming_the_role() -> None:
@@ -328,7 +434,7 @@ def test_delete_secret_whose_owner_role_cant_be_assumed_fails_naming_the_role() 
     assert f"FAILED: Can't assume the owner role {OWNER_ROLE} of secret {SECRET_ARN}" in result.output
     assert "a principal in the secret's admins list" in result.output
     alarm.delete.assert_called_once_with()
-    assert "Deleted 1, already gone 0, deletion in progress 0, failed 1, skipped 0." in result.output
+    assert "Deleted 1, already gone 0, deletion in progress 0, failed 1, skipped 0, not checked 0." in result.output
 
 
 def test_delete_no_force_secrets_reports_a_scheduled_secret_as_in_progress() -> None:
@@ -346,7 +452,7 @@ def test_delete_no_force_secrets_reports_a_scheduled_secret_as_in_progress() -> 
 
     assert result.exit_code == 0, result.output
     assert "Deletion already in progress." in result.output
-    assert "Deleted 0, already gone 0, deletion in progress 1, failed 0, skipped 0." in result.output
+    assert "Deleted 0, already gone 0, deletion in progress 1, failed 0, skipped 0, not checked 0." in result.output
     secretsmanager.delete_secret.assert_not_called()
 
 
@@ -360,6 +466,7 @@ def _delete(
     session: mock.MagicMock = None,
     tags: dict = None,
     factory_calls: list = None,
+    gone: list = (),
 ):
     """
     Run ``resources delete`` over *arns*, with ``resource_for_arn`` returning *resources* by ARN.
@@ -371,12 +478,13 @@ def _delete(
     :param session: The AWS session the command gets.
     :param tags: Discovered tags by ARN; default: the ``created_by`` tag.
     :param factory_calls: If given, ``resource_for_arn``'s calls are appended to it, as ``(arn, kwargs)``.
+    :param gone: The ARNs discovery found gone.
     """
     clock = _Clock()
     sleep = sleep or mock.MagicMock()
     sleep.side_effect = clock.sleep
     tags = tags or {}
-    found = [{"arn": arn, "tags": tags.get(arn, {"created_by": CREATED_BY}), "exists": True} for arn in arns]
+    found = [{"arn": arn, "tags": tags.get(arn, {"created_by": CREATED_BY}), "exists": arn not in gone} for arn in arns]
     calls = factory_calls if factory_calls is not None else []
     # Patched on the module object: by dotted path, Python 3.10's mock resolves ih_aws.cmd_resources to the click
     # group of that name, not to the package.

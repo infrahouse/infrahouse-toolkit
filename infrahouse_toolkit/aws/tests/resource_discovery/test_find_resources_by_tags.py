@@ -3,6 +3,7 @@
 from typing import Dict, List
 from unittest.mock import MagicMock
 
+import botocore.session
 import pytest
 from botocore.exceptions import ClientError
 
@@ -17,6 +18,8 @@ LISTENER_RULE_ARN = (
     "arn:aws:elasticloadbalancing:us-east-1:123456789012:"
     "listener-rule/app/my-lb/50dc6c495c0c9188/f2f7dc8efc522ab2/9683b2d02a6cabee"
 )
+USER_POOL_ARN = "arn:aws:cognito-idp:us-east-1:123456789012:userpool/us-east-1_CWbduwxZL"
+REDSHIFT_ARN = "arn:aws:redshift:us-east-1:123456789012:cluster:my-cluster"
 TAGS = {"created_by": "infrahouse/terraform-aws-pmm-ecs"}
 TAG_FILTERS = [{"key": "created_by", "value": "infrahouse/terraform-aws-pmm-ecs"}]
 
@@ -71,7 +74,7 @@ def test_auto_scaling_group_found_although_tagging_api_misses_it() -> None:
     resources = find_resources_by_tags(session, TAG_FILTERS, verify=False)
 
     assert sorted(_arns(resources)) == sorted([ASG_ARN, INSTANCE_ARN])
-    assert {"arn": ASG_ARN, "tags": TAGS, "exists": True} in resources
+    assert {"arn": ASG_ARN, "tags": TAGS, "exists": True, "has_resource_class": True} in resources
     session.clients["autoscaling"].get_paginator.return_value.paginate.assert_called_once_with(
         Filters=[{"Name": "tag:created_by", "Values": ["infrahouse/terraform-aws-pmm-ecs"]}]
     )
@@ -122,7 +125,7 @@ def test_listener_rule_that_cannot_be_described_is_kept() -> None:
 
     resources = find_resources_by_tags(session, TAG_FILTERS, verify=True)
 
-    assert resources == [{"arn": LISTENER_RULE_ARN, "tags": TAGS, "exists": True}]
+    assert resources == [{"arn": LISTENER_RULE_ARN, "tags": TAGS, "exists": True, "has_resource_class": True}]
 
 
 DEFAULT_SG_ARN = "arn:aws:ec2:us-east-1:123456789012:security-group/sg-018c0b27a7691925a"
@@ -215,3 +218,55 @@ def test_vpc_defaults_listed_without_verify() -> None:
     session.clients["ec2"].describe_security_groups.assert_not_called()
     session.clients["ec2"].describe_route_tables.assert_not_called()
     session.clients["ec2"].describe_network_acls.assert_not_called()
+
+
+def _cognito_error(shape: str, message: str, operation: str) -> ClientError:
+    """A ``ClientError`` with the code botocore's Cognito user pools model gives the error *shape*."""
+    model = botocore.session.get_session().get_service_model("cognito-idp").shape_for(shape)
+    code = model.metadata.get("error", {}).get("code", model.name)
+    return ClientError({"Error": {"Code": code, "Message": message}}, operation)
+
+
+def test_deleted_user_pool_is_found_gone() -> None:
+    """
+    The issue's case: the Tagging API still returns a user pool that was deleted.  Cognito doesn't know it, so it is
+    found gone, not assumed to exist.
+    """
+    session = FakeSession(tagging_arns=[USER_POOL_ARN], asg_arns=[])
+    session.clients["cognito-idp"] = MagicMock()
+    session.clients["cognito-idp"].describe_user_pool.side_effect = _cognito_error(
+        "ResourceNotFoundException", "User pool us-east-1_CWbduwxZL does not exist.", "DescribeUserPool"
+    )
+
+    resources = find_resources_by_tags(session, TAG_FILTERS, verify=True)
+
+    assert resources == [{"arn": USER_POOL_ARN, "tags": TAGS, "exists": False, "has_resource_class": True}]
+    session.clients["cognito-idp"].describe_user_pool.assert_called_once_with(UserPoolId="us-east-1_CWbduwxZL")
+
+
+def test_existing_user_pool_is_found() -> None:
+    """A user pool Cognito describes exists."""
+    session = FakeSession(tagging_arns=[USER_POOL_ARN], asg_arns=[])
+    session.clients["cognito-idp"] = MagicMock()
+    session.clients["cognito-idp"].describe_user_pool.return_value = {"UserPool": {"Id": "us-east-1_CWbduwxZL"}}
+
+    resources = find_resources_by_tags(session, TAG_FILTERS, verify=True)
+
+    assert resources == [{"arn": USER_POOL_ARN, "tags": TAGS, "exists": True, "has_resource_class": True}]
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_resource_without_class_is_marked(verify: bool) -> None:
+    """
+    A resource no class can check is kept, as possibly existing, and marked as having no resource class, with or
+    without --no-verify; the others are marked as having one.
+    """
+    session = FakeSession(tagging_arns=[REDSHIFT_ARN, INSTANCE_ARN], asg_arns=[ASG_ARN])
+
+    resources = find_resources_by_tags(session, TAG_FILTERS, verify=verify)
+
+    assert {r["arn"]: (r["exists"], r["has_resource_class"]) for r in resources} == {
+        REDSHIFT_ARN: (True, False),
+        INSTANCE_ARN: (True, True),
+        ASG_ARN: (True, True),
+    }

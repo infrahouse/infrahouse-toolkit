@@ -11,7 +11,6 @@ classes for existence checks (``resource.exists``) and deletion
 logic lives in infrahouse-core.
 """
 
-import json
 import re
 from logging import getLogger
 from typing import Dict, List, Optional
@@ -49,7 +48,6 @@ from infrahouse_core.aws import (
     SQSQueue,
     Zone,
 )
-from tabulate import tabulate
 
 from infrahouse_toolkit.aws.client_config import AWSClientConfig
 from infrahouse_toolkit.aws.ebs_volume import EBSVolume
@@ -772,7 +770,9 @@ def _check_exists(arn: str, region: str = None, session: boto3.Session = None) -
     Check whether a resource still exists using its infrahouse-core class.
 
     Falls back to ``True`` (assume exists) when no class is available
-    for the given ARN.
+    for the given ARN: :func:`find_resources_by_tags` marks such a
+    resource with ``has_resource_class`` ``False``, so that it isn't
+    reported as existing for sure.
 
     :param arn: Amazon Resource Name.
     :param region: AWS region override.
@@ -855,12 +855,18 @@ def find_resources_by_tags(  # pylint: disable=too-many-locals
     When ``"value"`` is omitted the filter matches any resource that
     carries the tag key, regardless of value.
 
+    A resource no class is available for can't be checked: it is kept,
+    with ``exists`` ``True``, and ``has_resource_class`` ``False``.  The
+    Tagging API can return resources long gone, so such a resource may
+    already be deleted.
+
     :param session: Authenticated boto3 session.
     :param tag_filters: List of ``{"key": "<key>"}`` or
         ``{"key": "<key>", "value": "<value>"}`` dicts.
     :param verify: When ``True``, verify each resource still exists via
         the infrahouse-core ``resource.exists`` property.
-    :return: List of dicts with ``arn``, ``tags``, and ``exists`` keys.
+    :return: List of dicts with ``arn``, ``tags``, ``exists`` and
+        ``has_resource_class`` keys.
     """
     client = session.client("resourcegroupstaggingapi")
     resources: List[Dict] = []
@@ -875,14 +881,14 @@ def find_resources_by_tags(  # pylint: disable=too-many-locals
         iam_roles = find_iam_roles_by_tag(session, first["key"], first.get("value"))
         for role in iam_roles:
             if all(_tag_filter_matches(role["tags"], tf) for tf in tag_filters):
-                resources.append(role)
+                resources.append({**role, "has_resource_class": True})
                 seen_arns.add(role["arn"])
 
     # The Tagging API doesn't return auto scaling groups — search directly.
     LOG.info("Searching auto scaling groups directly ...")
     for group in AutoScalingGroupFinder(session).find(tag_filters):
         if group["arn"] not in seen_arns:
-            resources.append(group)
+            resources.append({**group, "has_resource_class": True})
             seen_arns.add(group["arn"])
 
     api_tag_filters = []
@@ -912,93 +918,8 @@ def find_resources_by_tags(  # pylint: disable=too-many-locals
                     "arn": arn,
                     "tags": {tag["Key"]: tag["Value"] for tag in mapping.get("Tags", [])},
                     "exists": exists,
+                    "has_resource_class": resource_for_arn(arn, region=region, session=session) is not None,
                 }
             )
 
     return resources
-
-
-# ---------------------------------------------------------------------------
-# Output formatting
-# ---------------------------------------------------------------------------
-
-
-def _parse_service_and_type(arn: str) -> str:
-    """
-    Extract a short ``service/type`` label from an ARN.
-
-    :param arn: Amazon Resource Name.
-    :return: Human-readable service/type string (e.g. ``ec2/instance``).
-    """
-    parsed = parse_arn(arn)
-    if not parsed:
-        return "unknown"
-    service = parsed["service"]
-    resource_type = parsed["resource_type"]
-    if resource_type:
-        return f"{service}/{resource_type}"
-    return service
-
-
-def format_resources_table(resources: List[Dict], show_deleted: bool = False, show_tags: bool = True) -> str:
-    """
-    Format discovered resources as a ``tabulate`` grid table.
-
-    When *show_tags* is ``True`` the output includes a Tags column with
-    JSON-formatted tag key/value pairs, similar to ``ih-ec2 list --tags``.
-
-    :param resources: List of resource dicts from :func:`find_resources_by_tags`.
-    :param show_deleted: Include stale/deleted resources in the output.
-    :param show_tags: Include a Tags column in the table.
-    :return: Formatted string ready for printing.
-    """
-    selected = resources if show_deleted else [r for r in resources if r["exists"]]
-    if not selected:
-        return "No resources found."
-
-    rows: List[list] = []
-    headers = ["Service/Type", "ARN"]
-    if show_tags:
-        headers.append("Tags")
-
-    for resource in sorted(selected, key=lambda r: r["arn"]):
-        row = [
-            _parse_service_and_type(resource["arn"]),
-            resource["arn"],
-        ]
-        if show_tags:
-            row.append(
-                json.dumps(dict(sorted(resource["tags"].items())), indent=4),
-            )
-        rows.append(row)
-
-    return tabulate(
-        rows,
-        headers=headers,
-        tablefmt="grid" if show_tags else "outline",
-    )
-
-
-def format_resources_json(resources: List[Dict], show_deleted: bool = False) -> str:
-    """
-    Format discovered resources as JSON.
-
-    :param resources: List of resource dicts from :func:`find_resources_by_tags`.
-    :param show_deleted: Include stale/deleted resources in the output.
-    :return: JSON string.
-    """
-    if show_deleted:
-        return json.dumps(resources, indent=2)
-    return json.dumps([r for r in resources if r["exists"]], indent=2)
-
-
-def format_resources_arns(resources: List[Dict], show_deleted: bool = False) -> str:
-    """
-    Format discovered resources as bare ARNs, one per line.
-
-    :param resources: List of resource dicts from :func:`find_resources_by_tags`.
-    :param show_deleted: Include stale/deleted resources in the output.
-    :return: Newline-separated ARN string.
-    """
-    selected = resources if show_deleted else [r for r in resources if r["exists"]]
-    return "\n".join(r["arn"] for r in selected)
