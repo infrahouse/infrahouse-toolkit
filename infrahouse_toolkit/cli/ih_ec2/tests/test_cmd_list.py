@@ -15,10 +15,11 @@ INSTANCE_NAME = "named"
 
 
 @pytest.fixture(name="instance_ids")
-def _instance_ids(aws) -> Tuple[str, str]:  # pylint: disable=unused-argument
+def _instance_ids(aws: None) -> Tuple[str, str]:  # pylint: disable=unused-argument
     """
     Two running instances in moto: one without a ``Name`` tag, and one named ``INSTANCE_NAME``.
 
+    :param aws: The ``aws`` fixture: moto is active while it lasts.
     :return: The unnamed instance's id, then the named instance's id.
     """
     ec2 = boto3.client("ec2", region_name=REGION)
@@ -34,12 +35,14 @@ def _instance_ids(aws) -> Tuple[str, str]:  # pylint: disable=unused-argument
     return unnamed["Instances"][0]["InstanceId"], named["Instances"][0]["InstanceId"]
 
 
-def test_named_and_unnamed_instances(instance_ids):
+def test_named_and_unnamed_instances(instance_ids: Tuple[str, str]) -> None:
     """
     A region with a named and an unnamed instance lists both. The unnamed instance's Name cell is empty, and its row
     comes first.
 
     ``catch_exceptions=False``, so that a crash fails the test with its own exception, not with the exit code.
+
+    :param instance_ids: The unnamed instance's id, then the named instance's id.
     """
     unnamed, named = instance_ids
 
