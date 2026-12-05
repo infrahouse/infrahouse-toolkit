@@ -16,15 +16,20 @@ def _aws(monkeypatch):
     Moto, with the region from the environment rather than from ``--aws-region``, as on an instance.
 
     ``setup_logging()`` is patched out, because it would replace pytest's log handlers. ``ih_ec2`` imports the
-    command ``cmd_tags`` over its module's name, so the module comes from ``import_module()``.
+    commands ``cmd_list`` and ``cmd_tags`` over their modules' names, so the modules come from ``import_module()``.
     """
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
     monkeypatch.delenv("AWS_SESSION_TOKEN", raising=False)
     monkeypatch.delenv("AWS_PROFILE", raising=False)
     monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
+    cmd_list_module = import_module("infrahouse_toolkit.cli.ih_ec2.cmd_list")
     cmd_tags_module = import_module("infrahouse_toolkit.cli.ih_ec2.cmd_tags")
-    with mock_aws(), mock.patch.object(cmd_tags_module, "setup_logging"):
+    with (
+        mock_aws(),
+        mock.patch.object(cmd_list_module, "setup_logging"),
+        mock.patch.object(cmd_tags_module, "setup_logging"),
+    ):
         yield
 
 
