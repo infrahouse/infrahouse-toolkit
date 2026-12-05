@@ -35,7 +35,7 @@ def list_ec2_instances(ec2_client, fields=None, tag_filter=None, comma_separated
     header.extend([k for k, v in fields.items() if v])
     for reservation in response["Reservations"]:
         for instance in reservation["Instances"]:
-            name = None
+            name = ""
             for tag in instance.get("Tags") or []:
                 if tag["Key"] == "Name":
                     name = tag["Value"]
