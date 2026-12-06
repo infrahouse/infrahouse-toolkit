@@ -719,13 +719,16 @@ its exit code. It doesn't need ``session-manager-plugin``: Run Command goes thro
   When ``--timeout`` runs out, ``exec`` exits 255 with an error that names the instance and the timeout, but the
   command isn't stopped: it runs until it finishes or reaches ``AWS-RunShellScript``'s ``executionTimeout``, 3600
   seconds. That is why ``--timeout`` is at most 3600.
-- ``exec`` exits with the command's exit code, or 255 when there is none: ``--timeout`` ran out, SSM reports none
-  (``ResponseCode`` -1: the command timed out or was cancelled on the instance, or never started there), or AWS
-  refused the request. Each of those prints an error that says which.
+- ``exec`` exits with the command's exit code, or 255 when there is none: ``--timeout`` ran out; SSM reports none
+  (``ResponseCode`` -1: the command timed out or was cancelled on the instance, or never started there); or no result
+  came back, because the instance is terminated or shutting down, AWS refused a request, or AWS couldn't be reached.
+  Each of those prints one error line that names the instance and says which.
 - SSM returns only the first 24,000 characters of stdout and the first 8,000 of stderr (the limits of
   ``GetCommandInvocation``): longer output is cut. Write long output to a file on the instance instead.
-- Without ``--debug``, ``exec`` logs only errors, on stderr, so stdout is the command's stdout alone. ``--debug``
-  adds its progress and the command ID; the command's output is printed once either way.
+- Without ``--debug``, ``exec`` logs warnings and errors, on stderr, and nothing on stdout, so stdout is the
+  command's stdout alone. The warnings include the retries while the instance's SSM agent isn't connected, so a wait
+  for delivery doesn't pass in silence. ``--debug`` adds its progress and the command ID, on stdout as for every
+  ``ih-*`` command; the command's output is printed once either way.
 
 ``ih-elastic``: manage Elasticsearch cluster
 --------------------------------------------

@@ -7,10 +7,9 @@
 """
 
 import sys
-from logging import getLogger
+from logging import WARNING, getLogger
 
 import click
-from botocore.exceptions import ClientError
 from infrahouse_core.aws.ec2_instance import EC2Instance
 from infrahouse_core.logging import setup_logging
 
@@ -35,7 +34,7 @@ NO_EXIT_CODE = 255
     show_default=True,
 )
 @click.pass_context
-def cmd_exec(ctx, instance_id, command, timeout):
+def cmd_exec(ctx: click.Context, instance_id: str, command: str, timeout: int) -> None:
     """
     Run COMMAND on an EC2 instance with SSM Run Command, and print its output.
 
@@ -50,24 +49,29 @@ def cmd_exec(ctx, instance_id, command, timeout):
     code. SSM returns only the first 24,000 characters of stdout and the first 8,000 of stderr: longer output is
     cut.
 
-    ih-ec2 exec exits 255 when there is no exit code: --timeout ran out, SSM reports none (the command timed out
-    or was cancelled on the instance, or never started there), or AWS refused the request.
+    ih-ec2 exec exits 255 when there is no exit code: --timeout ran out; SSM reports none (the command timed out
+    or was cancelled on the instance, or never started there); or no result came back, because the instance is
+    terminated or shutting down, AWS refused a request, or AWS couldn't be reached.
 
     --timeout counts from when SSM accepts the command; delivering it to an instance whose SSM agent isn't
     connected is retried for up to 600 seconds before that. When --timeout runs out, ih-ec2 exec stops waiting,
     but the command isn't stopped: it runs until it finishes or reaches AWS-RunShellScript's executionTimeout,
     3600 seconds. So --timeout is at most 3600.
 
-    Unlike ssm and tunnel, exec doesn't need session-manager-plugin. --debug shows its progress and the command ID.
+    Warnings and errors go to stderr, such as the retries while the instance's SSM agent isn't connected. Unlike ssm
+    and tunnel, exec doesn't need session-manager-plugin. --debug shows its progress and the command ID too.
     """
     debug = ctx.obj["debug"]
-    # Core logs INFO to stdout. Without --debug, only errors, on stderr: stdout is the command's stdout alone.
-    setup_logging(debug=debug, quiet=not debug)
+    setup_logging(debug=debug)
+    if not debug:
+        # setup_logging() sends INFO to stdout, which is the command's stdout here. Without --debug, INFO isn't
+        # logged at all; warnings and errors still go to stderr.
+        getLogger().setLevel(WARNING)
     remote_command = RemoteCommand(EC2Instance(instance_id=instance_id, session=ctx.obj["aws_session"]), timeout)
     try:
         result = remote_command.run(command)
         result.echo()
         sys.exit(result.exit_code)
-    except (IHRemoteCommandError, ClientError) as err:
+    except IHRemoteCommandError as err:
         LOG.error(err)
         sys.exit(NO_EXIT_CODE)

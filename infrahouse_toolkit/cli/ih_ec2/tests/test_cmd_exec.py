@@ -5,6 +5,7 @@ Tests for ``ih-ec2 exec``: the command through the ``ih-ec2`` group against moto
 The commands configure logging for real (``real_logging``), so stdout and stderr are what a user sees.
 """
 
+import re
 from importlib import import_module
 from typing import Iterator
 from unittest import mock
@@ -12,7 +13,7 @@ from unittest import mock
 import boto3
 import pytest
 from botocore.client import BaseClient
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from botocore.stub import Stubber
 from click.testing import Result
 from infrahouse_core.aws.ec2_instance import EC2Instance
@@ -46,6 +47,18 @@ def _stubbed_ssm(moto, real_logging) -> Iterator[Stubber]:  # pylint: disable=un
         with Stubber(ssm_client) as stubber:
             yield stubber
             stubber.assert_no_pending_responses()
+
+
+@pytest.fixture(name="moto_instance_id")
+def _moto_instance_id(moto) -> str:  # pylint: disable=unused-argument
+    """
+    :return: The ID of a running instance in moto, so that core's ``EC2Instance.state`` can describe it.
+    """
+    ec2 = boto3.client("ec2", region_name=REGION)
+    image_id = ec2.describe_images(Owners=["amazon"])["Images"][0]["ImageId"]
+    return ec2.run_instances(ImageId=image_id, InstanceType="t3.micro", MinCount=1, MaxCount=1)["Instances"][0][
+        "InstanceId"
+    ]
 
 
 def _exec(runner, *args: str) -> Result:
@@ -192,14 +205,26 @@ def test_help(runner):
     result = runner.invoke(cmd_exec, ["--help"], catch_exceptions=False)
 
     assert result.exit_code == 0
-    help_text = " ".join(result.stdout.split())
+    # One line, and words that Click's wrapping split at a hyphen joined again.
+    help_text = re.sub(r"-\s+", "-", " ".join(result.stdout.split()))
     assert f"first {RemoteCommand.MAX_STDOUT:,} characters of stdout" in help_text
     assert f"first {RemoteCommand.MAX_STDERR:,} of stderr" in help_text
     assert f"1<=x<={RemoteCommand.EXECUTION_TIMEOUT}" in help_text
     assert "doesn't need session-manager-plugin" in help_text
+    assert "the instance is terminated or shutting down" in help_text
+    assert "Warnings and errors go to stderr" in help_text
 
 
-def _queue(stubber: Stubber, command: str, response_code: int, status: str) -> None:
+def _send_command_request(command: str, instance_id: str = INSTANCE_ID) -> dict:
+    """
+    :param command: The command.
+    :param instance_id: The instance.
+    :return: The ``SendCommand`` request core makes for ``command``.
+    """
+    return {"InstanceIds": [instance_id], "DocumentName": "AWS-RunShellScript", "Parameters": {"commands": [command]}}
+
+
+def _queue(stubber: Stubber, command: str, response_code: int, status: str, instance_id: str = INSTANCE_ID) -> None:
     """
     Queue core's ``SendCommand`` and an ended invocation with ``STDOUT`` and ``STDERR``.
 
@@ -207,11 +232,10 @@ def _queue(stubber: Stubber, command: str, response_code: int, status: str) -> N
     :param command: The command.
     :param response_code: The invocation's ``ResponseCode``.
     :param status: The invocation's ``Status``.
+    :param instance_id: The instance.
     """
     stubber.add_response(
-        "send_command",
-        {"Command": {"CommandId": COMMAND_ID}},
-        {"InstanceIds": [INSTANCE_ID], "DocumentName": "AWS-RunShellScript", "Parameters": {"commands": [command]}},
+        "send_command", {"Command": {"CommandId": COMMAND_ID}}, _send_command_request(command, instance_id)
     )
     stubber.add_response(
         "get_command_invocation",
@@ -221,7 +245,7 @@ def _queue(stubber: Stubber, command: str, response_code: int, status: str) -> N
             "StandardOutputContent": STDOUT,
             "StandardErrorContent": STDERR,
         },
-        {"CommandId": COMMAND_ID, "InstanceId": INSTANCE_ID},
+        {"CommandId": COMMAND_ID, "InstanceId": instance_id},
     )
 
 
@@ -251,4 +275,56 @@ def test_only_output_without_debug(runner, stubbed_ssm):
     assert result.exit_code == 2
     assert result.stdout == STDOUT
     assert result.stderr.count(STDERR.strip()) == 1
+    assert COMMAND_ID not in result.stdout + result.stderr
+
+
+def test_terminated_instance(runner, stubbed_ssm, moto_instance_id):
+    """
+    exec on a terminated instance: SSM refuses the command, core finds the instance terminated and raises a
+    RuntimeError. exec exits 255 with one line that names the instance, and no traceback.
+    """
+    boto3.client("ec2", region_name=REGION).terminate_instances(InstanceIds=[moto_instance_id])
+    stubbed_ssm.add_client_error(
+        "send_command", "InvalidInstanceId", expected_params=_send_command_request("uname -r", moto_instance_id)
+    )
+
+    result = _exec(runner, "exec", moto_instance_id, "--", "uname -r")
+
+    assert result.exit_code == 255
+    assert result.stdout == ""
+    errors = [line for line in result.stderr.splitlines() if "ERROR" in line]
+    assert len(errors) == 1, result.stderr
+    assert f"No result from {moto_instance_id}: Instance {moto_instance_id} is " in errors[0]
+    assert "Traceback" not in result.stderr
+
+
+def test_aws_unreachable(runner, execute_command):
+    """A botocore error that isn't a ClientError, such as an endpoint that can't be reached, exits 255 too."""
+    execute_command.side_effect = EndpointConnectionError(endpoint_url="https://ssm.us-east-1.amazonaws.com/")
+
+    result = _exec(runner, "exec", INSTANCE_ID, "--", "uname -r")
+
+    assert result.exit_code == 255
+    assert f"No result from {INSTANCE_ID}: Could not connect to the endpoint URL" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_retry_warning_without_debug(runner, stubbed_ssm, moto_instance_id):
+    """
+    Without --debug, core's warnings reach stderr: while SSM refuses the command because the instance's agent isn't
+    connected (InvalidInstanceId), core retries and says so, so exec isn't silent for up to 600 seconds. Core's INFO
+    still stays off stdout, which holds the command's stdout alone.
+    """
+    stubbed_ssm.add_client_error(
+        "send_command", "InvalidInstanceId", expected_params=_send_command_request("./check.sh", moto_instance_id)
+    )
+    _queue(stubbed_ssm, "./check.sh", 0, "Success", instance_id=moto_instance_id)
+
+    with mock.patch("infrahouse_core.aws.ec2_instance.sleep"):
+        result = _exec(runner, "exec", moto_instance_id, "--", "./check.sh")
+
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout == STDOUT
+    assert "WARNING" in result.stderr
+    assert "Instance is not ready yet. Retrying in 3 seconds." in result.stderr
     assert COMMAND_ID not in result.stdout + result.stderr

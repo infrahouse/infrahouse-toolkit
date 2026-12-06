@@ -10,6 +10,8 @@ command with the ``AWS-RunShellScript`` document, waits for the invocation to en
   stop the command: ``AWS-RunShellScript``'s own ``executionTimeout``, 3600 seconds by default, does.
 - An error, instead of an exit code of -1, when SSM reports no exit code: ``ResponseCode`` is -1 for a command that
   timed out or was cancelled on the instance, or that never started there.
+- One error, naming the instance, for everything else that stops a result from coming back: core's ``RuntimeError``
+  for an instance that is terminated or shutting down, and botocore's errors.
 - The output once. Core logs a failed command's stdout and stderr itself (at ERROR, and a successful one's at
   DEBUG). ``ih-ec2 exec`` prints them, so those records are dropped while the command runs.
 
@@ -21,10 +23,12 @@ import sys
 from logging import getLogger
 from typing import NamedTuple
 
+from botocore.exceptions import BotoCoreError, ClientError
 from infrahouse_core.aws.ec2_instance import EC2Instance
 
 from infrahouse_toolkit.aws.exceptions import (
     IHRemoteCommandNoExitCode,
+    IHRemoteCommandNoResult,
     IHRemoteCommandTimeout,
 )
 
@@ -117,7 +121,9 @@ class RemoteCommand:  # pylint: disable=too-few-public-methods
         :return: The result. A non-zero exit code isn't an error here: it is in the result.
         :raise IHRemoteCommandTimeout: when the command isn't delivered within ``SEND_TIMEOUT`` seconds, or doesn't
             finish within ``timeout`` seconds after that. The command isn't stopped.
-        :raise ClientError: when SSM refuses the request.
+        :raise IHRemoteCommandNoResult: when the instance is terminated or shutting down, AWS refuses a request, or
+            botocore fails otherwise (AWS unreachable, credentials that can't be refreshed). Chained to the error.
+        :raise RuntimeError: a subclass of it, such as ``NotImplementedError``: a bug, raised as it is.
         """
         core_logger = getLogger(EC2Instance.__module__)
         output_filter = CoreOutputLogFilter()
@@ -130,6 +136,14 @@ class RemoteCommand:  # pylint: disable=too-few-public-methods
             raise IHRemoteCommandTimeout(
                 self._instance.instance_id, self._timeout, self.SEND_TIMEOUT, self.EXECUTION_TIMEOUT
             ) from err
+        except (ClientError, BotoCoreError) as err:
+            raise IHRemoteCommandNoResult(self._instance.instance_id, err) from err
+        except RuntimeError as err:
+            # Core raises a plain RuntimeError when SendCommand fails for an instance that is terminated or shutting
+            # down. Its subclasses (NotImplementedError, RecursionError) are bugs: they keep their traceback.
+            if type(err) is not RuntimeError:  # pylint: disable=unidiomatic-typecheck
+                raise
+            raise IHRemoteCommandNoResult(self._instance.instance_id, err) from err
         finally:
             core_logger.removeFilter(output_filter)
 

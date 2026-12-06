@@ -15,11 +15,14 @@ import boto3
 import botocore.session
 import pytest
 from botocore.client import BaseClient
+from botocore.exceptions import ClientError, EndpointConnectionError
 from botocore.stub import Stubber
 from infrahouse_core.aws.ec2_instance import EC2Instance
 
 from infrahouse_toolkit.aws.exceptions import (
+    IHRemoteCommandError,
     IHRemoteCommandNoExitCode,
+    IHRemoteCommandNoResult,
     IHRemoteCommandTimeout,
 )
 from infrahouse_toolkit.aws.remote_command import CommandResult, RemoteCommand
@@ -46,11 +49,20 @@ def _ssm_stubber(ssm_client: BaseClient) -> Iterator[Stubber]:
         stubber.assert_no_pending_responses()
 
 
+@pytest.fixture(name="ec2_client")
+def _ec2_client() -> BaseClient:
+    """An EC2 client with placeholder credentials. Stub it before calling it."""
+    return boto3.client("ec2", region_name="us-west-1", aws_access_key_id="testing", aws_secret_access_key="testing")
+
+
 @pytest.fixture(name="instance")
-def _instance(ssm_client: BaseClient) -> EC2Instance:
-    """Core's ``EC2Instance``, built from a session (as ``ih-ec2 exec`` builds it) whose SSM client is stubbed."""
+def _instance(ssm_client: BaseClient, ec2_client: BaseClient) -> EC2Instance:
+    """
+    Core's ``EC2Instance``, built from a session (as ``ih-ec2 exec`` builds it) whose SSM and EC2 clients are
+    ``ssm_client`` and ``ec2_client``.
+    """
     session = mock.Mock(spec=boto3.Session)
-    session.client.return_value = ssm_client
+    session.client.side_effect = lambda service, **kwargs: {"ssm": ssm_client, "ec2": ec2_client}[service]
     return EC2Instance(instance_id=INSTANCE_ID, session=session)
 
 
@@ -169,6 +181,70 @@ def test_timeout_with_core(instance, ssm_client):
             RemoteCommand(instance, timeout=1).run("sleep 120")
 
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("state", ["terminated", "shutting-down"])
+def test_terminated_instance(instance, ssm_stubber, ec2_client, state):
+    """
+    SSM refuses a command for a terminated instance (InvalidInstanceId), and core, finding the instance terminated
+    or shutting down, raises a RuntimeError instead of retrying. That becomes an error naming the instance, chained.
+    """
+    ssm_stubber.add_client_error(
+        "send_command",
+        "InvalidInstanceId",
+        expected_params={
+            "InstanceIds": [INSTANCE_ID],
+            "DocumentName": "AWS-RunShellScript",
+            "Parameters": {"commands": ["uname -r"]},
+        },
+    )
+    with Stubber(ec2_client) as ec2_stubber:
+        ec2_stubber.add_response(
+            "describe_instances",
+            {"Reservations": [{"Instances": [{"InstanceId": INSTANCE_ID, "State": {"Name": state, "Code": 48}}]}]},
+            {"InstanceIds": [INSTANCE_ID]},
+        )
+        with pytest.raises(IHRemoteCommandNoResult) as err:
+            RemoteCommand(instance, timeout=60).run("uname -r")
+        ec2_stubber.assert_no_pending_responses()
+
+    assert str(err.value).startswith(f"No result from {INSTANCE_ID}: ")
+    assert state in str(err.value)
+    assert "\n" not in str(err.value)
+    assert type(err.value.__cause__) is RuntimeError  # pylint: disable=unidiomatic-typecheck
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        EndpointConnectionError(endpoint_url="https://ssm.us-west-1.amazonaws.com/"),
+        ClientError({"Error": {"Code": "AccessDeniedException", "Message": "not authorized"}}, "SendCommand"),
+    ],
+)
+def test_aws_errors(error):
+    """
+    botocore's errors, a ClientError (AWS refused) or another (AWS unreachable, credentials that can't be refreshed),
+    become an error that names the instance and keeps AWS's message, chained.
+    """
+    instance = mock.Mock(spec=EC2Instance, instance_id=INSTANCE_ID)
+    instance.execute_command.side_effect = error
+
+    with pytest.raises(IHRemoteCommandNoResult) as err:
+        RemoteCommand(instance, timeout=60).run("uname -r")
+
+    assert str(err.value) == f"No result from {INSTANCE_ID}: {error}"
+    assert err.value.__cause__ is error
+    assert isinstance(err.value, IHRemoteCommandError)
+
+
+@pytest.mark.parametrize("error", [NotImplementedError("bug"), RecursionError("bug")])
+def test_runtime_error_subclasses_propagate(error):
+    """Only core's plain RuntimeError becomes an error of the command: its subclasses are bugs, raised as they are."""
+    instance = mock.Mock(spec=EC2Instance, instance_id=INSTANCE_ID)
+    instance.execute_command.side_effect = error
+
+    with pytest.raises(type(error)):
+        RemoteCommand(instance, timeout=60).run("uname -r")
 
 
 @pytest.mark.parametrize("timeout", [0, -1, 3601])

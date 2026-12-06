@@ -216,6 +216,22 @@ class IHRemoteCommandTimeout(IHRemoteCommandError):
         )
 
 
+class IHRemoteCommandNoResult(IHRemoteCommandError):
+    """
+    The command couldn't be sent, or its result couldn't be read: the instance is terminated or shutting down
+    (infrahouse-core's ``RuntimeError``), AWS refused a request (``ClientError``), or AWS couldn't be reached or the
+    credentials couldn't be refreshed (another ``BotoCoreError``). If the failure came after SSM accepted the
+    command, the command may still be running.
+
+    :param instance_id: The instance.
+    :param error: The error, which this one is chained to.
+    """
+
+    def __init__(self, instance_id: str, error: Exception):
+        self.error = error
+        super().__init__(f"No result from {instance_id}: {error}", instance_id)
+
+
 class IHRemoteCommandNoExitCode(IHRemoteCommandError):
     """
     The command's invocation ended without an exit code: SSM's ``ResponseCode`` is negative (-1).
