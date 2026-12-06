@@ -122,9 +122,9 @@ Entry points are registered in `setup.py` `console_scripts`.
   resources long gone), never as left.
   `parse_arn()` splits the resource part at its first colon or slash, whichever comes first; one that starts with
   a slash (EMR Serverless: `/applications/<id>`) is read after it, so the type is `applications` and the ID `<id>`.
-  An application maps to core's `EMRServerlessApplication`, whose `delete()` stops a `STARTED` one first (a
-  `timeout()` wait, `SIGALRM`: main thread only); a job run (`<id>/jobruns/<id>`) maps to nothing, it goes with
-  its application.
+  An application maps to core's `EMRServerlessApplication`, whose `delete()` stops a `STARTED` one first (a wait of
+  up to 120 seconds, a deadline on `time.monotonic()` since core 1.11); a job run (`<id>/jobruns/<id>`) maps to
+  nothing, it goes with its application.
   An ECS task definition revision maps to the toolkit's `ECSTaskDefinition`. Its `delete()` goes by the revision's
   status (botocore's `TaskDefinitionStatus`), never by a message: ECS returns the generic `ClientException` for most
   errors and doesn't model `DeleteTaskDefinitions`' failure reasons. It describes the revision, deregisters only an
