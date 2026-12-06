@@ -15,13 +15,16 @@ from infrahouse_core.aws import get_aws_client, get_aws_session
 from infrahouse_core.aws.config import AWSConfig
 from infrahouse_core.logging import setup_logging
 
+from infrahouse_toolkit.cli.ih_ec2.cmd_exec import cmd_exec
 from infrahouse_toolkit.cli.ih_ec2.cmd_instance_types import cmd_instance_types
 from infrahouse_toolkit.cli.ih_ec2.cmd_launch import cmd_launch
 from infrahouse_toolkit.cli.ih_ec2.cmd_launch_templates import cmd_launch_templates
 from infrahouse_toolkit.cli.ih_ec2.cmd_list import cmd_list
+from infrahouse_toolkit.cli.ih_ec2.cmd_ssm import cmd_ssm
 from infrahouse_toolkit.cli.ih_ec2.cmd_subnets import cmd_subnets
 from infrahouse_toolkit.cli.ih_ec2.cmd_tags import cmd_tags
 from infrahouse_toolkit.cli.ih_ec2.cmd_terminate import cmd_terminate
+from infrahouse_toolkit.cli.ih_ec2.cmd_tunnel import cmd_tunnel
 
 AWS_DEFAULT_REGION = "us-west-1"
 LOG = getLogger(__name__)
@@ -66,6 +69,9 @@ def ih_ec2(ctx, **kwargs):
             "debug": kwargs["debug"],
             "ec2_client": get_aws_client("ec2", aws_profile, aws_region, session=aws_session),
             "aws_config": aws_config,
+            # ssm, tunnel and exec make their clients from the session; the session manager plugin gets the profile.
+            "aws_session": aws_session,
+            "aws_profile": aws_profile,
         }
     except NoRegionError as err:
         LOG.error(err)
@@ -73,6 +79,17 @@ def ih_ec2(ctx, **kwargs):
         sys.exit(1)
 
 
-for cmd in [cmd_launch, cmd_list, cmd_instance_types, cmd_terminate, cmd_subnets, cmd_launch_templates, cmd_tags]:
+for cmd in [
+    cmd_launch,
+    cmd_list,
+    cmd_instance_types,
+    cmd_terminate,
+    cmd_subnets,
+    cmd_launch_templates,
+    cmd_tags,
+    cmd_ssm,
+    cmd_tunnel,
+    cmd_exec,
+]:
     # noinspection PyTypeChecker
     ih_ec2.add_command(cmd)

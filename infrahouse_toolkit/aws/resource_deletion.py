@@ -629,8 +629,8 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
     released, or that an RDS instance being deleted holds) gets all of it.
     Waiting for instances counts against *max_wait* too.  Waits inside a resource's own
     ``delete()``, such as a CloudFront distribution's deployment or an EMR Serverless application's stop, don't.
-    infrahouse-core bounds those with its ``timeout()``, which uses ``SIGALRM``: the deleter calls ``delete()`` in
-    the thread that calls :meth:`delete`, so that must be the main thread, as it is in the CLI.  An EMR Serverless
+    infrahouse-core bounds those itself, with deadlines on ``time.monotonic()`` (1.11 and later), which hold in any
+    thread and while an AWS call is in flight.  An EMR Serverless
     application that is being created, starting or stopping can't be deleted yet: its ``delete()`` fails with a
     ``ValidationException``, and the passes retry it.  A root volume whose instance is still
     ``shutting-down`` (one this run didn't terminate, or one its wait gave up on) fails, without waiting, and is

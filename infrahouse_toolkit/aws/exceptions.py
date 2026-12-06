@@ -146,3 +146,113 @@ class IHECSTaskDefinitionDeletionRefused(IHAWSException, IHCoreAWSException):
         if detail:
             message = f"{message} ({detail})"
         super().__init__(f"{message}.")
+
+
+class IHSessionManagerPluginError(IHAWSException):
+    """
+    AWS's ``session-manager-plugin``, which carries a Session Manager session on this side, can't be run.
+
+    :param message: What failed, and how to fix it.
+    """
+
+
+class IHSessionManagerPluginNotFound(IHSessionManagerPluginError):
+    """
+    ``session-manager-plugin`` isn't on ``PATH``.
+
+    AWS distributes the plugin apart from the AWS CLI and from Ubuntu's archive, so it is a prerequisite, not a
+    dependency of the toolkit's packages.
+
+    :param executable: The plugin's executable, ``session-manager-plugin``.
+    :param install_url: AWS's install instructions.
+    """
+
+    def __init__(self, executable: str, install_url: str):
+        self.executable = executable
+        self.install_url = install_url
+        super().__init__(
+            f"{executable} is not installed: it isn't on PATH. Session Manager sessions need AWS's Session Manager"
+            f" plugin. Install it: {install_url}"
+        )
+
+
+class IHRemoteCommandError(IHAWSException):
+    """
+    A command run on an instance with SSM Run Command has no exit code to report.
+
+    :param message: What happened.
+    :param instance_id: The instance the command was sent to.
+    """
+
+    def __init__(self, message: str, instance_id: str):
+        self.instance_id = instance_id
+        super().__init__(message)
+
+
+class IHRemoteCommandTimeout(IHRemoteCommandError):
+    """
+    No result came from the instance in time: the command wasn't delivered within ``send_timeout`` seconds, or
+    didn't finish within ``timeout`` seconds after that.
+
+    Giving up the wait doesn't stop the command. If the instance received it, it keeps running until it finishes or
+    reaches the ``executionTimeout`` of ``AWS-RunShellScript``.
+
+    The message ends with ``reason``, infrahouse-core's own message. Since core 1.11 it says which wait ran out, and
+    names the command once SSM accepted it, so that the user can check on it or cancel it.
+
+    :param instance_id: The instance.
+    :param timeout: Seconds the command was given to finish.
+    :param send_timeout: Seconds the command was given to be delivered.
+    :param execution_timeout: ``AWS-RunShellScript``'s ``executionTimeout``, in seconds.
+    :param reason: The message of core's ``TimeoutError``; empty for none.
+    """
+
+    def __init__(  # pylint: disable=too-many-arguments
+        self, instance_id: str, timeout: int, send_timeout: int, execution_timeout: int, reason: str = ""
+    ):
+        self.timeout = timeout
+        self.send_timeout = send_timeout
+        self.execution_timeout = execution_timeout
+        self.reason = reason
+        message = (
+            f"Timed out waiting for the command on {instance_id}: it didn't finish within {timeout} seconds, or"
+            f" wasn't delivered within {send_timeout} seconds. That doesn't stop it: if {instance_id} received the"
+            f" command, it keeps running until it finishes or reaches AWS-RunShellScript's executionTimeout of"
+            f" {execution_timeout} seconds."
+        )
+        super().__init__(f"{message} {reason}" if reason else message, instance_id)
+
+
+class IHRemoteCommandNoResult(IHRemoteCommandError):
+    """
+    The command couldn't be sent, or its result couldn't be read: the instance is terminated or shutting down
+    (infrahouse-core's ``RuntimeError``), AWS refused a request (``ClientError``), or AWS couldn't be reached or the
+    credentials couldn't be refreshed (another ``BotoCoreError``). If the failure came after SSM accepted the
+    command, the command may still be running.
+
+    :param instance_id: The instance.
+    :param error: The error, which this one is chained to.
+    """
+
+    def __init__(self, instance_id: str, error: Exception):
+        self.error = error
+        super().__init__(f"No result from {instance_id}: {error}", instance_id)
+
+
+class IHRemoteCommandNoExitCode(IHRemoteCommandError):
+    """
+    The command's invocation ended without an exit code: SSM's ``ResponseCode`` is negative (-1).
+
+    SSM reports -1 for a command that timed out or was cancelled on the instance, or that never started there.
+
+    :param instance_id: The instance.
+    :param response_code: The ``ResponseCode`` SSM returned.
+    """
+
+    def __init__(self, instance_id: str, response_code: int):
+        self.response_code = response_code
+        super().__init__(
+            f"The command on {instance_id} ended without an exit code: SSM returned ResponseCode {response_code},"
+            " as it does for a command that timed out or was cancelled on the instance, or that never started there.",
+            instance_id,
+        )

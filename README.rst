@@ -474,12 +474,16 @@ The ``ih-ec2`` command works with AWS EC2.
       --help                          Show this message and exit.
 
     Commands:
+      exec              Run a shell command on an EC2 instance with SSM.
       instance-types    Describe AWS EC2 instance types.
       launch            Start an EC2 instance.
       launch-templates  Describe AWS launch-templates.
       list              List created EC2 instances.
+      ssm               Open a shell on an EC2 instance with Session Manager.
       subnets           Describe AWS subnets.
+      tags              List EC2 instance tags.
       terminate         Terminate an EC2 instance.
+      tunnel            Forward a local port to a port on an EC2 instance.
 
 Note, the help message reads your ``~/.aws/config`` and prints available AWS profiles.
 
@@ -638,6 +642,98 @@ To print instances of more than one service, list them with a comma.
     |           |                    |                     |                |     "service": "website"                                           |         |
     |           |                    |                     |                | }                                                                  |         |
     +-----------+--------------------+---------------------+----------------+--------------------------------------------------------------------+---------+
+
+``ih-ec2 ssm``: a shell on an instance
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The ``ih-ec2 ssm`` command opens an interactive shell on an EC2 instance with AWS Systems Manager Session Manager,
+as ``aws ssm start-session --target INSTANCE_ID`` does, without the AWS CLI. The profile and the region come from
+``ih-ec2``'s ``--aws-profile`` and ``--aws-region``.
+
+.. code-block:: bash
+
+    $ ih-ec2 --aws-profile PROFILE --aws-region us-west-1 ssm i-0123456789abcdef0
+
+    Starting session with SessionId: ...
+    sh-5.2$
+
+The session ends when you exit the shell. Ctrl-C goes to the remote shell, not to ``ih-ec2``. The command exits
+with the Session Manager plugin's exit code, or 1 when the session can't be started.
+
+**Prerequisite:** ``ssm`` and ``tunnel`` need AWS's Session Manager plugin, ``session-manager-plugin``, on ``PATH``.
+AWS distributes it apart from the AWS CLI and from Ubuntu's archive, so the toolkit's packages don't install it:
+follow AWS's `install instructions`_. Without the plugin, both commands exit 1 with an error that links them, and
+start no session. The instance needs a running SSM agent and an instance profile that allows Session Manager.
+
+The plugin makes AWS calls of its own (to sign its connection, to resume or end the session), with the credentials
+of the profile it is given: ``--aws-profile``'s, or, without it, the AWS SDK's default chain. For an SSO profile,
+those come from the SSO token in ``~/.aws/sso/cache``, which ``ih-ec2`` logs in for when it has to, as
+``aws sso login`` does.
+
+.. _install instructions:
+   https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html
+
+``ih-ec2 tunnel``: forward a port to an instance
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The ``ih-ec2 tunnel`` command forwards a local port to a port on an EC2 instance with an
+``AWS-StartPortForwardingSession`` session. By default, local port 2222 reaches the instance's SSH port, 22;
+``--local-port`` and ``--remote-port`` change them. The tunnel stays open until Ctrl-C. Like ``ssm``, it needs
+``session-manager-plugin``: see AWS's `install instructions`_.
+
+.. code-block:: bash
+
+    $ ih-ec2 --aws-profile PROFILE tunnel i-0123456789abcdef0
+
+    Starting session with SessionId: ...
+    Port 2222 opened for sessionId ...
+    Waiting for connections...
+
+    # In another terminal:
+    $ ssh -p 2222 USER@localhost
+
+To reach a database on the instance instead:
+
+.. code-block:: bash
+
+    $ ih-ec2 tunnel i-0123456789abcdef0 --local-port 15432 --remote-port 5432
+
+``ih-ec2 exec``: run a command on an instance
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The ``ih-ec2 exec`` command runs one shell command line on an EC2 instance with SSM Run Command (the
+``AWS-RunShellScript`` document), waits for it, prints its stdout to stdout and its stderr to stderr, and exits with
+its exit code. It doesn't need ``session-manager-plugin``: Run Command goes through the SSM API only.
+
+.. code-block:: bash
+
+    $ ih-ec2 --aws-region us-west-1 exec i-0123456789abcdef0 -- 'uname -r'
+    6.1.158-180.294.amzn2023.x86_64
+
+    $ ih-ec2 --aws-region us-west-1 exec i-0123456789abcdef0 --timeout 600 -- \
+        'dnf upgrade -y --releasever=2023.12.20261127 kernel && rpm -q kernel && grubby --default-kernel'
+
+- ``COMMAND`` is one argument: quote it, and join several steps with ``&&``. The ``--`` lets it start with a dash.
+- ``--timeout`` (default 60) is how many seconds ``exec`` waits for the command to finish, counted from when SSM
+  accepts it; delivering it to an instance whose SSM agent isn't connected is retried for up to 600 seconds first.
+  When ``--timeout`` runs out, ``exec`` exits 255 with an error that names the instance and the timeout, but the
+  command isn't stopped: it runs until it finishes or reaches ``AWS-RunShellScript``'s ``executionTimeout``, 3600
+  seconds. That is why ``--timeout`` is at most 3600. The error ends with infrahouse-core's message, which says
+  which wait ran out and gives the command ID once SSM accepted the command, for
+  ``aws ssm get-command-invocation`` or ``aws ssm cancel-command``.
+- ``exec`` exits with the command's exit code, or 255 when there is none: ``--timeout`` ran out; SSM reports none
+  (``ResponseCode`` -1: the command timed out or was cancelled on the instance, or never started there); or no result
+  came back, because the instance is terminated or shutting down, AWS refused a request, or AWS couldn't be reached.
+  Each of those prints one error line that names the instance and says which.
+- SSM returns only the first 24,000 characters of stdout and the first 8,000 of stderr (the limits of
+  ``GetCommandInvocation``): longer output is cut. Write long output to a file on the instance instead.
+- Without ``--debug``, ``exec`` logs warnings and errors, on stderr, and nothing on stdout, so stdout is the
+  command's stdout alone. The warnings include the retries while the instance's SSM agent isn't connected, so a wait
+  for delivery doesn't pass in silence. One warning is left out: ``Invocation not yet available. Retrying.``, which
+  infrahouse-core logs when SSM has no result for the command yet, as is usual right after it is sent. So a
+  successful run prints nothing on stderr but the command's own stderr. ``--debug`` adds its progress and the
+  command ID, on stdout as for every ``ih-*`` command, and keeps that warning; the command's output is printed once
+  either way.
 
 ``ih-elastic``: manage Elasticsearch cluster
 --------------------------------------------

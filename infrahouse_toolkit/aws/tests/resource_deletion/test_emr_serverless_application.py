@@ -191,21 +191,26 @@ def test_application_that_doesnt_stop_in_time_is_retried(session, clock, emr) ->
     """
     When a STARTED application doesn't reach STOPPED within core's stop wait, the TimeoutError fails only this
     pass; on the next pass the application has stopped and is deleted.
+
+    Core's wait is a deadline on ``time.monotonic()`` (infrahouse-core 1.11): a clock of its own drives it, so the
+    application stays STOPPING through core's polls, every 5 seconds for 120, and core raises the TimeoutError.
     """
     emr.state = "STARTED"
-    # StopApplication leaves it STOPPING; the wait's timeout() fires while it polls.
+    # StopApplication leaves it STOPPING; it stops only when the deleter sleeps between passes.
     emr.client.stop_application.side_effect = lambda applicationId: setattr(emr, "state", "STOPPING") or {}
     targets = [target(APPLICATION_ARN, _application(session))]
+    core_clock = FakeClock()
 
-    with mock.patch(
-        "infrahouse_core.aws.emr_serverless_application.sleep",
-        side_effect=TimeoutError("Executing timed out after 120 seconds"),
+    with (
+        mock.patch("infrahouse_core.aws.emr_serverless_application.monotonic", side_effect=core_clock),
+        mock.patch("infrahouse_core.aws.emr_serverless_application.sleep", side_effect=core_clock.sleep),
     ):
         _deleter(session, clock, emr).delete(targets)
 
     assert targets[0].state is DeletionState.DELETED
     assert emr.client.stop_application.call_count == 1
     assert emr.client.delete_application.call_count == 1
+    assert core_clock.sleeps == [5] * 24
     assert clock.sleeps == [15]
 
 

@@ -80,7 +80,7 @@ Entry points are registered in `setup.py` `console_scripts`.
 |---------|---------|
 | `ih-aws` | AWS helpers (credentials, autoscaling, ECS) |
 | `ih-certbot` | Bundled certbot wrapper |
-| `ih-ec2` | EC2 instance management |
+| `ih-ec2` | EC2 instance management; Session Manager shells and tunnels, SSM Run Command |
 | `ih-elastic` | Elasticsearch cluster operations |
 | `ih-github` | GitHub integration (runners, CI/CD) |
 | `ih-mysql` | MySQL/Percona cluster bootstrap |
@@ -122,9 +122,9 @@ Entry points are registered in `setup.py` `console_scripts`.
   resources long gone), never as left.
   `parse_arn()` splits the resource part at its first colon or slash, whichever comes first; one that starts with
   a slash (EMR Serverless: `/applications/<id>`) is read after it, so the type is `applications` and the ID `<id>`.
-  An application maps to core's `EMRServerlessApplication`, whose `delete()` stops a `STARTED` one first (a
-  `timeout()` wait, `SIGALRM`: main thread only); a job run (`<id>/jobruns/<id>`) maps to nothing, it goes with
-  its application.
+  An application maps to core's `EMRServerlessApplication`, whose `delete()` stops a `STARTED` one first (a wait of
+  up to 120 seconds, a deadline on `time.monotonic()` since core 1.11); a job run (`<id>/jobruns/<id>`) maps to
+  nothing, it goes with its application.
   An ECS task definition revision maps to the toolkit's `ECSTaskDefinition`. Its `delete()` goes by the revision's
   status (botocore's `TaskDefinitionStatus`), never by a message: ECS returns the generic `ClientException` for most
   errors and doesn't model `DeleteTaskDefinitions`' failure reasons. It describes the revision, deregisters only an
@@ -192,6 +192,29 @@ Entry points are registered in `setup.py` `console_scripts`.
   `permanent_reason`: reported at once and in the summary, not retried; the run ends when nothing retryable is left.
   Anything else, or a failed lookup, is retried. Its `sleep` / `monotonic` are module-level (patched in tests) or
   injected. The command exits 1 when any resource ends failed
+- `infrahouse_toolkit/aws/ssm_session.py` — `SSMSession`, behind `ih-ec2 ssm` and `tunnel`: `StartSession`, then AWS's
+  `session-manager-plugin` run as `awscli/customizations/sessionmanager.py` runs it: its arguments in that order
+  (response, region, `StartSession`, profile, request, endpoint URL), the response in `AWS_SSM_START_SESSION_RESPONSE`
+  for plugins newer than 1.2.497.0, `SIGINT`/`SIGQUIT`/`SIGTSTP` ignored while the plugin runs (Ctrl-C is the remote
+  shell's), and `TerminateSession` when the plugin can't start. Unlike the AWS CLI, the plugin is found and its
+  version read before `StartSession`, so a missing plugin starts no session. The plugin reads credentials itself
+  (AWS SDK for Go) from the profile it gets: `--aws-profile`, or empty for the default chain; an SSO profile's from
+  `~/.aws/sso/cache`. The `ih-ec2` group's `ctx.obj` carries `aws_session` and `aws_profile` for these commands
+- `infrahouse_toolkit/aws/remote_command.py` — `RemoteCommand`, behind `ih-ec2 exec`: core's
+  `EC2Instance.execute_command()` (`AWS-RunShellScript`) with `send_timeout` 600 and `--timeout` as `execution_timeout`,
+  1 to 3600: core sends no `executionTimeout`, so the document's 3600 seconds stop the command on the instance. Core's
+  waits are deadlines on `time.monotonic()` since core 1.11, which the toolkit requires: the `SIGALRM` alarm of earlier
+  versions was lost when it fired during an AWS call (infrahouse-core#189). Core's `TimeoutError` becomes
+  `IHRemoteCommandTimeout`, which says the command isn't stopped and ends with core's message (which wait ran out; the
+  command ID once SSM accepted it); core's plain `RuntimeError` (a terminated or shutting-down instance; its subclasses
+  are bugs and propagate), `ClientError` and other `BotoCoreError`s become `IHRemoteCommandNoResult`, naming the
+  instance; a negative `ResponseCode` raises `IHRemoteCommandNoExitCode` when `CommandResult.exit_code` is read. All
+  three are `IHRemoteCommandError`, on which `exec` exits 255. Core logs a command's output itself; `CoreLogFilter`
+  drops those records (`STDOUT:\n%s`, `STDERR:\n%s`) while it runs, since `exec` prints it, and, without `--debug`
+  (`RemoteCommand(debug=False)`), core's `Invocation not yet available. Retrying.` warning, expected right after
+  `SendCommand`; it matches the format strings, never the rendered text. `setup_logging()` sends INFO to stdout, which
+  is the command's: without `--debug`, `exec` sets the root logger to WARNING, so core's `Instance is not ready yet`
+  retry warnings and every error still reach stderr while no INFO is logged
 - `infrahouse_toolkit/github_runner/` — `RunnerRegistration`, behind `ih-github runner register`: runs the actions
   runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
   from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to
