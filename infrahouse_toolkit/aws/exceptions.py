@@ -197,23 +197,30 @@ class IHRemoteCommandTimeout(IHRemoteCommandError):
     Giving up the wait doesn't stop the command. If the instance received it, it keeps running until it finishes or
     reaches the ``executionTimeout`` of ``AWS-RunShellScript``.
 
+    The message ends with ``reason``, infrahouse-core's own message. Since core 1.11 it says which wait ran out, and
+    names the command once SSM accepted it, so that the user can check on it or cancel it.
+
     :param instance_id: The instance.
     :param timeout: Seconds the command was given to finish.
     :param send_timeout: Seconds the command was given to be delivered.
     :param execution_timeout: ``AWS-RunShellScript``'s ``executionTimeout``, in seconds.
+    :param reason: The message of core's ``TimeoutError``; empty for none.
     """
 
-    def __init__(self, instance_id: str, timeout: int, send_timeout: int, execution_timeout: int):
+    def __init__(  # pylint: disable=too-many-arguments
+        self, instance_id: str, timeout: int, send_timeout: int, execution_timeout: int, reason: str = ""
+    ):
         self.timeout = timeout
         self.send_timeout = send_timeout
         self.execution_timeout = execution_timeout
-        super().__init__(
+        self.reason = reason
+        message = (
             f"Timed out waiting for the command on {instance_id}: it didn't finish within {timeout} seconds, or"
             f" wasn't delivered within {send_timeout} seconds. That doesn't stop it: if {instance_id} received the"
             f" command, it keeps running until it finishes or reaches AWS-RunShellScript's executionTimeout of"
-            f" {execution_timeout} seconds.",
-            instance_id,
+            f" {execution_timeout} seconds."
         )
+        super().__init__(f"{message} {reason}" if reason else message, instance_id)
 
 
 class IHRemoteCommandNoResult(IHRemoteCommandError):

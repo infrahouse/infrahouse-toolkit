@@ -5,8 +5,9 @@ Shell commands run on an EC2 instance with SSM Run Command, for ``ih-ec2 exec``.
 command with the ``AWS-RunShellScript`` document, waits for the invocation to end and returns its ``ResponseCode``,
 ``StandardOutputContent`` and ``StandardErrorContent``. It adds what a command line tool needs:
 
-- A timeout error that names the instance and the timeout, and says that the command may still be running. Core's
-  waits are client side, deadlines on ``time.monotonic()`` (infrahouse-core 1.11 and later), and it sends no
+- A timeout error that names the instance and the timeout, says that the command may still be running, and ends
+  with core's message: which wait ran out, and the command ID once SSM accepted the command. Core's waits are
+  client side, deadlines on ``time.monotonic()`` (infrahouse-core 1.11 and later), and it sends no
   ``executionTimeout``, so giving up the wait doesn't stop the command: ``AWS-RunShellScript``'s own
   ``executionTimeout``, 3600 seconds by default, does.
 - An error, instead of an exit code of -1, when SSM reports no exit code: ``ResponseCode`` is -1 for a command that
@@ -121,7 +122,7 @@ class RemoteCommand:  # pylint: disable=too-few-public-methods
         :param command: One shell command line, for ``AWS-RunShellScript``.
         :return: The result. A non-zero exit code isn't an error here: it is in the result.
         :raise IHRemoteCommandTimeout: when the command isn't delivered within ``SEND_TIMEOUT`` seconds, or doesn't
-            finish within ``timeout`` seconds after that. The command isn't stopped.
+            finish within ``timeout`` seconds after that. The command isn't stopped. The message ends with core's.
         :raise IHRemoteCommandNoResult: when the instance is terminated or shutting down, AWS refuses a request, or
             botocore fails otherwise (AWS unreachable, credentials that can't be refreshed). Chained to the error.
         :raise RuntimeError: a subclass of it, such as ``NotImplementedError``: a bug, raised as it is.
@@ -135,7 +136,7 @@ class RemoteCommand:  # pylint: disable=too-few-public-methods
             )
         except TimeoutError as err:
             raise IHRemoteCommandTimeout(
-                self._instance.instance_id, self._timeout, self.SEND_TIMEOUT, self.EXECUTION_TIMEOUT
+                self._instance.instance_id, self._timeout, self.SEND_TIMEOUT, self.EXECUTION_TIMEOUT, str(err)
             ) from err
         except (ClientError, BotoCoreError) as err:
             raise IHRemoteCommandNoResult(self._instance.instance_id, err) from err

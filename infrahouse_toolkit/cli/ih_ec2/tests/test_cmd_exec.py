@@ -104,8 +104,8 @@ def test_timeout_option(runner, execute_command):
 
 def test_timeout_runs_out(runner, execute_command):
     """
-    When --timeout runs out, exec exits 255 with an error that names the instance and the timeout, and says the
-    command may still be running.
+    When --timeout runs out, exec exits 255 with an error that names the instance and the timeout, says the
+    command may still be running, and gives core's message with the command ID, to check on it or cancel it.
     """
     execute_command.side_effect = TimeoutError(
         f"Command {COMMAND_ID} on {INSTANCE_ID} did not finish in 30 seconds (last status: InProgress)."
@@ -118,6 +118,9 @@ def test_timeout_runs_out(runner, execute_command):
     assert INSTANCE_ID in result.stderr
     assert "within 30 seconds" in result.stderr
     assert "doesn't stop it" in result.stderr
+    assert f"Command {COMMAND_ID} on {INSTANCE_ID} did not finish in 30 seconds (last status: InProgress)." in (
+        result.stderr
+    )
 
 
 @pytest.mark.parametrize("stdout, stderr", [("partial\n", ""), ("", "")])

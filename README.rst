@@ -718,7 +718,9 @@ its exit code. It doesn't need ``session-manager-plugin``: Run Command goes thro
   accepts it; delivering it to an instance whose SSM agent isn't connected is retried for up to 600 seconds first.
   When ``--timeout`` runs out, ``exec`` exits 255 with an error that names the instance and the timeout, but the
   command isn't stopped: it runs until it finishes or reaches ``AWS-RunShellScript``'s ``executionTimeout``, 3600
-  seconds. That is why ``--timeout`` is at most 3600.
+  seconds. That is why ``--timeout`` is at most 3600. The error ends with infrahouse-core's message, which says
+  which wait ran out and gives the command ID once SSM accepted the command, for
+  ``aws ssm get-command-invocation`` or ``aws ssm cancel-command``.
 - ``exec`` exits with the command's exit code, or 255 when there is none: ``--timeout`` ran out; SSM reports none
   (``ResponseCode`` -1: the command timed out or was cancelled on the instance, or never started there); or no result
   came back, because the instance is terminated or shutting down, AWS refused a request, or AWS couldn't be reached.

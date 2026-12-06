@@ -149,7 +149,8 @@ def test_timeouts_passed_to_core():
 def test_timeout():
     """
     Core's TimeoutError becomes an error that names the instance and the timeout, and doesn't claim the command
-    was stopped: it says the command may still be running, and until when.
+    was stopped: it says the command may still be running, and until when. It ends with core's message, which
+    says which wait ran out and names the command, so the user can check on it or cancel it.
     """
     instance = mock.Mock(spec=EC2Instance, instance_id=INSTANCE_ID)
     instance.execute_command.side_effect = TimeoutError(CORE_TIMEOUT_MESSAGE)
@@ -164,7 +165,21 @@ def test_timeout():
     assert "doesn't stop it" in message
     assert "keeps running" in message
     assert "3600 seconds" in message
+    assert message.endswith(f"3600 seconds. {CORE_TIMEOUT_MESSAGE}")
+    assert COMMAND_ID in message
+    assert err.value.reason == CORE_TIMEOUT_MESSAGE
     assert isinstance(err.value.__cause__, TimeoutError)
+
+
+def test_timeout_without_message():
+    """A TimeoutError without a message leaves the error's own text, with nothing after it."""
+    instance = mock.Mock(spec=EC2Instance, instance_id=INSTANCE_ID)
+    instance.execute_command.side_effect = TimeoutError()
+
+    with pytest.raises(IHRemoteCommandTimeout) as err:
+        RemoteCommand(instance, timeout=60).run("sleep 120")
+
+    assert str(err.value).endswith("executionTimeout of 3600 seconds.")
 
 
 class FakeClock:
@@ -191,9 +206,9 @@ class FakeClock:
 def test_timeout_with_core(instance, ssm_client):
     """
     With core's real wait, a deadline on ``time.monotonic()`` since infrahouse-core 1.11, a command still in progress
-    after --timeout seconds raises the timeout error. Core's own TimeoutError, which names the command and its last
-    status, is the cause. The clock is fake, so the test knows every poll: core sleeps 1, 2, 4, 8, 16 seconds, then
-    the 29 left, and gives up at the next poll, after 60 seconds exactly.
+    after --timeout seconds raises the timeout error. It ends with core's own message, which names the command and
+    its last status, and core's TimeoutError is its cause. The clock is fake, so the test knows every poll: core
+    sleeps 1, 2, 4, 8, 16 seconds, then the 29 left, and gives up at the next poll, after 60 seconds exactly.
     """
     clock = FakeClock()
     with Stubber(ssm_client) as stubber:
@@ -220,6 +235,42 @@ def test_timeout_with_core(instance, ssm_client):
     )
     assert type(err.value.__cause__) is TimeoutError  # pylint: disable=unidiomatic-typecheck
     assert str(err.value.__cause__) == CORE_TIMEOUT_MESSAGE
+    assert COMMAND_ID in str(err.value)
+    assert str(err.value).endswith(f" {CORE_TIMEOUT_MESSAGE}")
+
+
+def test_send_timeout_with_core():
+    """
+    When SSM keeps refusing the command (InvalidInstanceId: the instance's agent isn't connected), core's real
+    delivery wait gives up after 600 seconds. The error ends with core's message, which says the command was never
+    delivered; there is no command ID to give. The SSM and EC2 clients are mocks: SendCommand always fails, and the
+    instance is running, so core retries until its deadline.
+    """
+    ssm_client = mock.Mock()
+    ssm_client.send_command.side_effect = ClientError(
+        {"Error": {"Code": "InvalidInstanceId", "Message": "Instances not in a valid state"}}, "SendCommand"
+    )
+    ec2_client = mock.Mock()
+    ec2_client.describe_instances.return_value = {
+        "Reservations": [{"Instances": [{"InstanceId": INSTANCE_ID, "State": {"Name": "running", "Code": 16}}]}]
+    }
+    session = mock.Mock(spec=boto3.Session)
+    session.client.side_effect = lambda service, **kwargs: {"ssm": ssm_client, "ec2": ec2_client}[service]
+    clock = FakeClock()
+
+    with (
+        mock.patch("infrahouse_core.aws.ec2_instance.monotonic", side_effect=clock.monotonic),
+        mock.patch("infrahouse_core.aws.ec2_instance.sleep", side_effect=clock.sleep),
+    ):
+        with pytest.raises(IHRemoteCommandTimeout) as err:
+            RemoteCommand(EC2Instance(instance_id=INSTANCE_ID, session=session), timeout=60).run("uname -r")
+
+    assert clock.now == 600
+    assert ssm_client.get_command_invocation.call_count == 0
+    assert str(err.value).endswith(
+        f" SSM could not send a command to {INSTANCE_ID} in 600 seconds: it still answers InvalidInstanceId"
+        " (the instance or its SSM agent is not ready)."
+    )
 
 
 @pytest.mark.parametrize("state", ["terminated", "shutting-down"])

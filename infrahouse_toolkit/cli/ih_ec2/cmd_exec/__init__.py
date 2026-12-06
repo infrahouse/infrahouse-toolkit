@@ -56,7 +56,8 @@ def cmd_exec(ctx: click.Context, instance_id: str, command: str, timeout: int) -
     --timeout counts from when SSM accepts the command; delivering it to an instance whose SSM agent isn't
     connected is retried for up to 600 seconds before that. When --timeout runs out, ih-ec2 exec stops waiting,
     but the command isn't stopped: it runs until it finishes or reaches AWS-RunShellScript's executionTimeout,
-    3600 seconds. So --timeout is at most 3600.
+    3600 seconds. So --timeout is at most 3600. The error says which wait ran out, and gives the command ID once
+    SSM accepted the command, to check on it or cancel it.
 
     Warnings and errors go to stderr, such as the retries while the instance's SSM agent isn't connected. Unlike ssm
     and tunnel, exec doesn't need session-manager-plugin. --debug shows its progress and the command ID too.
