@@ -16,6 +16,9 @@ command with the ``AWS-RunShellScript`` document, waits for the invocation to en
   for an instance that is terminated or shutting down, and botocore's errors.
 - The output once. Core logs a failed command's stdout and stderr itself (at ERROR, and a successful one's at
   DEBUG). ``ih-ec2 exec`` prints them, so those records are dropped while the command runs.
+- No warning on a normal run. Without ``debug``, core's ``Invocation not yet available. Retrying.`` warning is
+  dropped too: SSM often has no invocation right after ``SendCommand``. Core's other warnings, such as
+  ``Instance is not ready yet. Retrying in N seconds.``, and its errors stay.
 
 ``GetCommandInvocation`` returns only the first ``MAX_STDOUT`` characters of stdout and ``MAX_STDERR`` of stderr.
 """
@@ -70,22 +73,37 @@ class CommandResult(NamedTuple):
         sys.stderr.flush()
 
 
-class CoreOutputLogFilter(logging.Filter):  # pylint: disable=too-few-public-methods
+class CoreLogFilter(logging.Filter):  # pylint: disable=too-few-public-methods
     """
-    Drops the records in which core's ``EC2Instance`` logs a command's stdout and stderr, by their messages.
+    Drops records of core's ``EC2Instance`` that ``ih-ec2 exec`` doesn't want on the terminal, by their messages
+    (the format strings, never the rendered text):
 
-    If core logs them with other messages, they aren't dropped: the output then appears twice, and the tests of
+    - ``OUTPUT_MESSAGES``, the command's stdout and stderr: ``exec`` prints them itself, so they would appear twice;
+    - ``INVOCATION_RETRY_MESSAGE``, when ``drop_invocation_retries`` is set: the warning core logs each time SSM has no
+      invocation yet. That is expected right after ``SendCommand``, and leaves the user nothing to do.
+
+    Every other record passes, among them the warning ``Instance is not ready yet. Retrying in N seconds.`` and every
+    error. If core logs these records with other messages, they aren't dropped, and the tests of
     :class:`RemoteCommand` fail.
+
+    :param drop_invocation_retries: Drop ``INVOCATION_RETRY_MESSAGE`` too.
     """
 
-    MESSAGES = frozenset({"STDOUT:\n%s", "STDERR:\n%s"})
+    OUTPUT_MESSAGES = frozenset({"STDOUT:\n%s", "STDERR:\n%s"})
+    INVOCATION_RETRY_MESSAGE = "Invocation not yet available. Retrying."
+
+    def __init__(self, drop_invocation_retries: bool):
+        super().__init__()
+        self._drop_invocation_retries = drop_invocation_retries
 
     def filter(self, record: logging.LogRecord) -> bool:
         """
         :param record: A record of core's ``infrahouse_core.aws.ec2_instance`` logger.
-        :return: False for a record of a command's output, True for any other.
+        :return: False for a record to drop, True for any other.
         """
-        return record.msg not in self.MESSAGES
+        if record.msg in self.OUTPUT_MESSAGES:
+            return False
+        return not (self._drop_invocation_retries and record.msg == self.INVOCATION_RETRY_MESSAGE)
 
 
 class RemoteCommand:  # pylint: disable=too-few-public-methods
@@ -95,6 +113,8 @@ class RemoteCommand:  # pylint: disable=too-few-public-methods
     :param instance: Core's ``EC2Instance``, with the session whose credentials and region to use.
     :param timeout: Seconds to wait for a command to finish once SSM accepted it: core's ``execution_timeout``.
         From 1 to ``EXECUTION_TIMEOUT``.
+    :param debug: Keep core's ``Invocation not yet available. Retrying.`` warnings. Without it, they are dropped
+        while a command runs: SSM often has no invocation right after ``SendCommand``, which isn't worth a warning.
     :raise ValueError: when ``timeout`` is out of that range.
     """
 
@@ -106,12 +126,13 @@ class RemoteCommand:  # pylint: disable=too-few-public-methods
     MAX_STDOUT = 24000
     MAX_STDERR = 8000
 
-    def __init__(self, instance: EC2Instance, timeout: int):
+    def __init__(self, instance: EC2Instance, timeout: int, debug: bool = False):
         if not 1 <= timeout <= self.EXECUTION_TIMEOUT:
             # 0 would give the command no time: core's deadline would pass at its first poll.
             raise ValueError(f"timeout must be from 1 to {self.EXECUTION_TIMEOUT} seconds, got {timeout}.")
         self._instance = instance
         self._timeout = timeout
+        self._debug = debug
 
     # --- Public methods ---
 
@@ -128,8 +149,8 @@ class RemoteCommand:  # pylint: disable=too-few-public-methods
         :raise RuntimeError: a subclass of it, such as ``NotImplementedError``: a bug, raised as it is.
         """
         core_logger = getLogger(EC2Instance.__module__)
-        output_filter = CoreOutputLogFilter()
-        core_logger.addFilter(output_filter)
+        core_filter = CoreLogFilter(drop_invocation_retries=not self._debug)
+        core_logger.addFilter(core_filter)
         try:
             response_code, stdout, stderr = self._instance.execute_command(
                 command, send_timeout=self.SEND_TIMEOUT, execution_timeout=self._timeout
@@ -147,7 +168,7 @@ class RemoteCommand:  # pylint: disable=too-few-public-methods
                 raise
             raise IHRemoteCommandNoResult(self._instance.instance_id, err) from err
         finally:
-            core_logger.removeFilter(output_filter)
+            core_logger.removeFilter(core_filter)
 
         LOG.debug("The command on %s ended with ResponseCode %d.", self._instance.instance_id, response_code)
         return CommandResult(self._instance.instance_id, response_code, stdout, stderr)

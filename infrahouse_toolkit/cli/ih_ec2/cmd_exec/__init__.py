@@ -68,7 +68,9 @@ def cmd_exec(ctx: click.Context, instance_id: str, command: str, timeout: int) -
         # setup_logging() sends INFO to stdout, which is the command's stdout here. Without --debug, INFO isn't
         # logged at all; warnings and errors still go to stderr.
         getLogger().setLevel(WARNING)
-    remote_command = RemoteCommand(EC2Instance(instance_id=instance_id, session=ctx.obj["aws_session"]), timeout)
+    remote_command = RemoteCommand(
+        EC2Instance(instance_id=instance_id, session=ctx.obj["aws_session"]), timeout, debug=debug
+    )
     try:
         result = remote_command.run(command)
         result.echo()

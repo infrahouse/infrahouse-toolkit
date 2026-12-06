@@ -729,8 +729,11 @@ its exit code. It doesn't need ``session-manager-plugin``: Run Command goes thro
   ``GetCommandInvocation``): longer output is cut. Write long output to a file on the instance instead.
 - Without ``--debug``, ``exec`` logs warnings and errors, on stderr, and nothing on stdout, so stdout is the
   command's stdout alone. The warnings include the retries while the instance's SSM agent isn't connected, so a wait
-  for delivery doesn't pass in silence. ``--debug`` adds its progress and the command ID, on stdout as for every
-  ``ih-*`` command; the command's output is printed once either way.
+  for delivery doesn't pass in silence. One warning is left out: ``Invocation not yet available. Retrying.``, which
+  infrahouse-core logs when SSM has no result for the command yet, as is usual right after it is sent. So a
+  successful run prints nothing on stderr but the command's own stderr. ``--debug`` adds its progress and the
+  command ID, on stdout as for every ``ih-*`` command, and keeps that warning; the command's output is printed once
+  either way.
 
 ``ih-elastic``: manage Elasticsearch cluster
 --------------------------------------------

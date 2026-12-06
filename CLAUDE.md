@@ -209,10 +209,12 @@ Entry points are registered in `setup.py` `console_scripts`.
   command ID once SSM accepted it); core's plain `RuntimeError` (a terminated or shutting-down instance; its subclasses
   are bugs and propagate), `ClientError` and other `BotoCoreError`s become `IHRemoteCommandNoResult`, naming the
   instance; a negative `ResponseCode` raises `IHRemoteCommandNoExitCode` when `CommandResult.exit_code` is read. All
-  three are `IHRemoteCommandError`, on which `exec` exits 255. Core logs a command's output itself;
-  `CoreOutputLogFilter` drops those records (`STDOUT:\n%s`, `STDERR:\n%s`) while it runs, since `exec` prints it.
-  `setup_logging()` sends INFO to stdout, which is the command's: without `--debug`, `exec` sets the root logger to
-  WARNING, so core's retry warnings still reach stderr while no INFO is logged
+  three are `IHRemoteCommandError`, on which `exec` exits 255. Core logs a command's output itself; `CoreLogFilter`
+  drops those records (`STDOUT:\n%s`, `STDERR:\n%s`) while it runs, since `exec` prints it, and, without `--debug`
+  (`RemoteCommand(debug=False)`), core's `Invocation not yet available. Retrying.` warning, expected right after
+  `SendCommand`; it matches the format strings, never the rendered text. `setup_logging()` sends INFO to stdout, which
+  is the command's: without `--debug`, `exec` sets the root logger to WARNING, so core's `Instance is not ready yet`
+  retry warnings and every error still reach stderr while no INFO is logged
 - `infrahouse_toolkit/github_runner/` — `RunnerRegistration`, behind `ih-github runner register`: runs the actions
   runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
   from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to

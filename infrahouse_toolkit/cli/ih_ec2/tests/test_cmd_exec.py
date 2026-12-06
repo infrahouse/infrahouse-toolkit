@@ -333,3 +333,29 @@ def test_retry_warning_without_debug(runner, stubbed_ssm, moto_instance_id):
     assert "WARNING" in result.stderr
     assert "Instance is not ready yet. Retrying in 3.0 seconds." in result.stderr
     assert COMMAND_ID not in result.stdout + result.stderr
+
+
+def test_invocation_not_yet_available_without_debug(runner, stubbed_ssm):
+    """
+    Right after SendCommand, SSM often has no invocation yet (InvocationDoesNotExist), and core warns
+    ``Invocation not yet available. Retrying.``. That is expected, with nothing for the user to do: without --debug,
+    a successful exec leaves stderr empty, and stdout is the command's stdout.
+    """
+    stubbed_ssm.add_response("send_command", {"Command": {"CommandId": COMMAND_ID}}, _send_command_request("uname -r"))
+    stubbed_ssm.add_client_error(
+        "get_command_invocation",
+        "InvocationDoesNotExist",
+        expected_params={"CommandId": COMMAND_ID, "InstanceId": INSTANCE_ID},
+    )
+    stubbed_ssm.add_response(
+        "get_command_invocation",
+        {"Status": "Success", "ResponseCode": 0, "StandardOutputContent": "6.1.0\n", "StandardErrorContent": ""},
+        {"CommandId": COMMAND_ID, "InstanceId": INSTANCE_ID},
+    )
+
+    with mock.patch("infrahouse_core.aws.ec2_instance.sleep"):
+        result = _exec(runner, "exec", INSTANCE_ID, "--", "uname -r")
+
+    assert result.exit_code == 0
+    assert result.stdout == "6.1.0\n"
+    assert result.stderr == ""

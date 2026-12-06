@@ -31,6 +31,8 @@ COMMAND_ID = "01234567-89ab-cdef-0123-456789abcdef"
 CORE_LOGGER = logging.getLogger(EC2Instance.__module__)
 # What core's _wait_for_command() raises when --timeout 60 runs out (infrahouse-core 1.11).
 CORE_TIMEOUT_MESSAGE = f"Command {COMMAND_ID} on {INSTANCE_ID} did not finish in 60 seconds (last status: InProgress)."
+# What core logs, at WARNING, each time SSM has no invocation yet (infrahouse-core 1.11).
+CORE_INVOCATION_RETRY_MESSAGE = "Invocation not yet available. Retrying."
 # Markers that appear nowhere but in the command's output.
 STDOUT = "stdout-marker-6b1c\n"
 STDERR = "stderr-marker-90fe\n"
@@ -360,6 +362,84 @@ def test_output_not_logged(instance, ssm_stubber, caplog):
     assert STDOUT.strip() not in caplog.text
     assert STDERR.strip() not in caplog.text
     assert "Command failed with exit code 2" in caplog.text
+
+
+def _queue_invocation_not_yet_available(stubber: Stubber, command: str) -> None:
+    """
+    Queue a ``SendCommand`` of ``command``, one ``InvocationDoesNotExist``, then a successful invocation: SSM often
+    has no invocation yet right after ``SendCommand``.
+
+    :param stubber: The SSM client's stubber.
+    :param command: The command.
+    """
+    stubber.add_response(
+        "send_command",
+        {"Command": {"CommandId": COMMAND_ID}},
+        {"InstanceIds": [INSTANCE_ID], "DocumentName": "AWS-RunShellScript", "Parameters": {"commands": [command]}},
+    )
+    stubber.add_client_error(
+        "get_command_invocation",
+        "InvocationDoesNotExist",
+        expected_params={"CommandId": COMMAND_ID, "InstanceId": INSTANCE_ID},
+    )
+    stubber.add_response(
+        "get_command_invocation",
+        {"Status": "Success", "ResponseCode": 0, "StandardOutputContent": "6.1.0\n", "StandardErrorContent": ""},
+        {"CommandId": COMMAND_ID, "InstanceId": INSTANCE_ID},
+    )
+
+
+@pytest.mark.parametrize("debug", [False, True])
+def test_invocation_retry_warning(instance, ssm_stubber, caplog, debug):
+    """
+    Core warns ``Invocation not yet available. Retrying.`` when SSM has no invocation yet, which is expected right
+    after ``SendCommand``. Without debug the record is dropped while the command runs; with debug it stays. Core's
+    other records stay either way.
+    """
+    _queue_invocation_not_yet_available(ssm_stubber, "uname -r")
+
+    with mock.patch("infrahouse_core.aws.ec2_instance.sleep"), caplog.at_level(logging.DEBUG):
+        result = RemoteCommand(instance, timeout=60, debug=debug).run("uname -r")
+
+    assert result.exit_code == 0
+    retries = [record for record in caplog.records if record.msg == CORE_INVOCATION_RETRY_MESSAGE]
+    assert len(retries) == (1 if debug else 0)
+    assert f"Command sent. ID: {COMMAND_ID}" in caplog.text
+
+
+def test_core_logs_invocation_retry(instance, ssm_stubber, caplog):
+    """
+    The control for test_invocation_retry_warning: without RemoteCommand, core logs the retry at WARNING, with this
+    message. If core changes it, one of the two tests fails.
+    """
+    _queue_invocation_not_yet_available(ssm_stubber, "uname -r")
+
+    with mock.patch("infrahouse_core.aws.ec2_instance.sleep"), caplog.at_level(logging.DEBUG):
+        instance.execute_command("uname -r")
+
+    retries = [record for record in caplog.records if record.msg == CORE_INVOCATION_RETRY_MESSAGE]
+    assert [record.levelno for record in retries] == [logging.WARNING]
+
+
+def test_instance_not_ready_warning_kept(instance, ssm_stubber, ec2_client, caplog):
+    """
+    Without debug, core's ``Instance is not ready yet. Retrying in N seconds.`` warning stays: it is the one that
+    tells the user why exec is waiting, while the instance's SSM agent isn't connected.
+    """
+    request = {"InstanceIds": [INSTANCE_ID], "DocumentName": "AWS-RunShellScript", "Parameters": {"commands": ["true"]}}
+    ssm_stubber.add_client_error("send_command", "InvalidInstanceId", expected_params=request)
+    _queue(ssm_stubber, "true", "Success", 0)
+    with Stubber(ec2_client) as ec2_stubber:
+        ec2_stubber.add_response(
+            "describe_instances",
+            {"Reservations": [{"Instances": [{"InstanceId": INSTANCE_ID, "State": {"Name": "running", "Code": 16}}]}]},
+            {"InstanceIds": [INSTANCE_ID]},
+        )
+        with mock.patch("infrahouse_core.aws.ec2_instance.sleep"), caplog.at_level(logging.DEBUG):
+            RemoteCommand(instance, timeout=60).run("true")
+
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert [record.getMessage() for record in warnings] == ["Instance is not ready yet. Retrying in 3.0 seconds."]
 
 
 def test_core_logs_output(instance, ssm_stubber, caplog):
