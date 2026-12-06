@@ -7,8 +7,7 @@ checks the parameters against botocore's model of the SSM API too.
 """
 
 import logging
-import time
-from typing import Iterator
+from typing import Iterator, List
 from unittest import mock
 
 import boto3
@@ -30,6 +29,8 @@ from infrahouse_toolkit.aws.remote_command import CommandResult, RemoteCommand
 INSTANCE_ID = "i-0123456789abcdef0"
 COMMAND_ID = "01234567-89ab-cdef-0123-456789abcdef"
 CORE_LOGGER = logging.getLogger(EC2Instance.__module__)
+# What core's _wait_for_command() raises when --timeout 60 runs out (infrahouse-core 1.11).
+CORE_TIMEOUT_MESSAGE = f"Command {COMMAND_ID} on {INSTANCE_ID} did not finish in 60 seconds (last status: InProgress)."
 # Markers that appear nowhere but in the command's output.
 STDOUT = "stdout-marker-6b1c\n"
 STDERR = "stderr-marker-90fe\n"
@@ -151,7 +152,7 @@ def test_timeout():
     was stopped: it says the command may still be running, and until when.
     """
     instance = mock.Mock(spec=EC2Instance, instance_id=INSTANCE_ID)
-    instance.execute_command.side_effect = TimeoutError("Executing timed out after 60 seconds")
+    instance.execute_command.side_effect = TimeoutError(CORE_TIMEOUT_MESSAGE)
 
     with pytest.raises(IHRemoteCommandTimeout) as err:
         RemoteCommand(instance, timeout=60).run("sleep 120")
@@ -166,21 +167,59 @@ def test_timeout():
     assert isinstance(err.value.__cause__, TimeoutError)
 
 
+class FakeClock:
+    """
+    Time for core's waits, which keep a deadline on ``time.monotonic()``: ``sleep()`` moves the clock on at once.
+    """
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: List[float] = []
+
+    def monotonic(self) -> float:
+        """:return: The current time."""
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        """
+        :param seconds: How long to sleep: the clock moves on by as much.
+        """
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
 def test_timeout_with_core(instance, ssm_client):
-    """With core's real SIGALRM wait, a command still in progress after --timeout seconds raises the timeout error."""
+    """
+    With core's real wait, a deadline on ``time.monotonic()`` since infrahouse-core 1.11, a command still in progress
+    after --timeout seconds raises the timeout error. Core's own TimeoutError, which names the command and its last
+    status, is the cause. The clock is fake, so the test knows every poll: core sleeps 1, 2, 4, 8, 16 seconds, then
+    the 29 left, and gives up at the next poll, after 60 seconds exactly.
+    """
+    clock = FakeClock()
     with Stubber(ssm_client) as stubber:
         stubber.add_response("send_command", {"Command": {"CommandId": COMMAND_ID}})
-        # Core polls with growing delays (1, 2, ... seconds): a one-second timeout ends it within a few polls.
-        for _ in range(3):
+        for _ in range(7):
             stubber.add_response(
                 "get_command_invocation",
                 {"CommandId": COMMAND_ID, "InstanceId": INSTANCE_ID, "Status": "InProgress", "ResponseCode": -1},
+                {"CommandId": COMMAND_ID, "InstanceId": INSTANCE_ID},
             )
-        started = time.monotonic()
-        with pytest.raises(IHRemoteCommandTimeout):
-            RemoteCommand(instance, timeout=1).run("sleep 120")
+        with (
+            mock.patch("infrahouse_core.aws.ec2_instance.monotonic", side_effect=clock.monotonic),
+            mock.patch("infrahouse_core.aws.ec2_instance.sleep", side_effect=clock.sleep),
+        ):
+            with pytest.raises(IHRemoteCommandTimeout) as err:
+                RemoteCommand(instance, timeout=60).run("sleep 120")
+        stubber.assert_no_pending_responses()
 
-    assert time.monotonic() - started < 5
+    assert clock.sleeps == [1, 2, 4, 8, 16, 29]
+    assert clock.now == 60
+    assert str(err.value).startswith(
+        f"Timed out waiting for the command on {INSTANCE_ID}: it didn't finish within 60 seconds, or wasn't"
+        " delivered within 600 seconds. That doesn't stop it:"
+    )
+    assert type(err.value.__cause__) is TimeoutError  # pylint: disable=unidiomatic-typecheck
+    assert str(err.value.__cause__) == CORE_TIMEOUT_MESSAGE
 
 
 @pytest.mark.parametrize("state", ["terminated", "shutting-down"])
@@ -250,8 +289,8 @@ def test_runtime_error_subclasses_propagate(error):
 @pytest.mark.parametrize("timeout", [0, -1, 3601])
 def test_timeout_out_of_range(timeout):
     """
-    A timeout under 1 second is refused: core's timeout(0) wouldn't wait at all, it would wait forever. So is one
-    over AWS-RunShellScript's executionTimeout (3600 seconds), which stops the command first.
+    A timeout under 1 second is refused: it gives the command no time, core's deadline passes at its first poll. So
+    is one over AWS-RunShellScript's executionTimeout (3600 seconds), which stops the command first.
     """
     with pytest.raises(ValueError):
         RemoteCommand(mock.Mock(spec=EC2Instance), timeout=timeout)
@@ -295,7 +334,7 @@ def test_filter_removed(instance, ssm_stubber):
     assert CORE_LOGGER.filters == filters
 
     failing = mock.Mock(spec=EC2Instance, instance_id=INSTANCE_ID)
-    failing.execute_command.side_effect = TimeoutError("Executing timed out after 60 seconds")
+    failing.execute_command.side_effect = TimeoutError(CORE_TIMEOUT_MESSAGE)
     with pytest.raises(IHRemoteCommandTimeout):
         RemoteCommand(failing, timeout=60).run("true")
     assert CORE_LOGGER.filters == filters

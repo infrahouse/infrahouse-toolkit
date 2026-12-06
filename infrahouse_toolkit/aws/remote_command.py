@@ -6,8 +6,9 @@ command with the ``AWS-RunShellScript`` document, waits for the invocation to en
 ``StandardOutputContent`` and ``StandardErrorContent``. It adds what a command line tool needs:
 
 - A timeout error that names the instance and the timeout, and says that the command may still be running. Core's
-  wait is client side (``timeout()``, ``SIGALRM``) and sends no ``executionTimeout``, so giving up the wait doesn't
-  stop the command: ``AWS-RunShellScript``'s own ``executionTimeout``, 3600 seconds by default, does.
+  waits are client side, deadlines on ``time.monotonic()`` (infrahouse-core 1.11 and later), and it sends no
+  ``executionTimeout``, so giving up the wait doesn't stop the command: ``AWS-RunShellScript``'s own
+  ``executionTimeout``, 3600 seconds by default, does.
 - An error, instead of an exit code of -1, when SSM reports no exit code: ``ResponseCode`` is -1 for a command that
   timed out or was cancelled on the instance, or that never started there.
 - One error, naming the instance, for everything else that stops a result from coming back: core's ``RuntimeError``
@@ -106,7 +107,7 @@ class RemoteCommand:  # pylint: disable=too-few-public-methods
 
     def __init__(self, instance: EC2Instance, timeout: int):
         if not 1 <= timeout <= self.EXECUTION_TIMEOUT:
-            # Core's timeout(0) would never time out: signal.alarm(0) cancels the alarm.
+            # 0 would give the command no time: core's deadline would pass at its first poll.
             raise ValueError(f"timeout must be from 1 to {self.EXECUTION_TIMEOUT} seconds, got {timeout}.")
         self._instance = instance
         self._timeout = timeout

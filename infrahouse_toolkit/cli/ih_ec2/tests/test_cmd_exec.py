@@ -107,7 +107,9 @@ def test_timeout_runs_out(runner, execute_command):
     When --timeout runs out, exec exits 255 with an error that names the instance and the timeout, and says the
     command may still be running.
     """
-    execute_command.side_effect = TimeoutError("Executing timed out after 30 seconds")
+    execute_command.side_effect = TimeoutError(
+        f"Command {COMMAND_ID} on {INSTANCE_ID} did not finish in 30 seconds (last status: InProgress)."
+    )
 
     result = _exec(runner, "exec", INSTANCE_ID, "--timeout", "30", "--", "sleep 120")
 
@@ -326,5 +328,5 @@ def test_retry_warning_without_debug(runner, stubbed_ssm, moto_instance_id):
     assert result.exit_code == 0, result.stderr
     assert result.stdout == STDOUT
     assert "WARNING" in result.stderr
-    assert "Instance is not ready yet. Retrying in 3 seconds." in result.stderr
+    assert "Instance is not ready yet. Retrying in 3.0 seconds." in result.stderr
     assert COMMAND_ID not in result.stdout + result.stderr

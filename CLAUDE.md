@@ -203,14 +203,16 @@ Entry points are registered in `setup.py` `console_scripts`.
 - `infrahouse_toolkit/aws/remote_command.py` — `RemoteCommand`, behind `ih-ec2 exec`: core's
   `EC2Instance.execute_command()` (`AWS-RunShellScript`) with `send_timeout` 600 and `--timeout` as
   `execution_timeout`, 1 to 3600: core sends no `executionTimeout`, so the document's 3600 seconds stop the command on
-  the instance. Core's `TimeoutError` (`SIGALRM`: main thread only) becomes `IHRemoteCommandTimeout`, which says the
-  command isn't stopped; core's plain `RuntimeError` (a terminated or shutting-down instance; its subclasses are bugs
-  and propagate), `ClientError` and other `BotoCoreError`s become `IHRemoteCommandNoResult`, naming the instance; a
-  negative `ResponseCode` raises `IHRemoteCommandNoExitCode` when `CommandResult.exit_code` is read. All three are
-  `IHRemoteCommandError`, on which `exec` exits 255. Core logs a command's output itself; `CoreOutputLogFilter` drops
-  those records (`STDOUT:\n%s`, `STDERR:\n%s`) while it runs, since `exec` prints it. `setup_logging()` sends INFO
-  to stdout, which is the command's: without `--debug`, `exec` sets the root logger to WARNING, so core's retry
-  warnings still reach stderr while no INFO is logged
+  the instance. Core's waits are deadlines on `time.monotonic()` since core 1.11, which the toolkit requires: the
+  `SIGALRM` alarm of earlier versions was lost when it fired during an AWS call (infrahouse-core#189). Core's
+  `TimeoutError` becomes `IHRemoteCommandTimeout`, which says the command isn't stopped; core's plain `RuntimeError`
+  (a terminated or shutting-down instance; its subclasses are bugs and propagate), `ClientError` and other
+  `BotoCoreError`s become `IHRemoteCommandNoResult`, naming the instance; a negative `ResponseCode` raises
+  `IHRemoteCommandNoExitCode` when `CommandResult.exit_code` is read. All three are `IHRemoteCommandError`, on which
+  `exec` exits 255. Core logs a command's output itself; `CoreOutputLogFilter` drops those records (`STDOUT:\n%s`,
+  `STDERR:\n%s`) while it runs, since `exec` prints it. `setup_logging()` sends INFO to stdout, which is the
+  command's: without `--debug`, `exec` sets the root logger to WARNING, so core's retry warnings still reach stderr
+  while no INFO is logged
 - `infrahouse_toolkit/github_runner/` — `RunnerRegistration`, behind `ih-github runner register`: runs the actions
   runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
   from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to
