@@ -24,7 +24,7 @@ LOG = getLogger(__name__)
 NO_EXIT_CODE = 255
 
 
-@click.command(name="exec")
+@click.command(name="exec", short_help="Run a shell command on an EC2 instance with SSM.")
 @click.argument("instance_id", type=INSTANCE_ID)
 @click.argument("command", type=SHELL_COMMAND)
 @click.option(

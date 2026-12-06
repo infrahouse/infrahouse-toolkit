@@ -20,7 +20,7 @@ from infrahouse_toolkit.cli.ih_ec2.params import INSTANCE_ID
 LOG = getLogger(__name__)
 
 
-@click.command(name="tunnel")
+@click.command(name="tunnel", short_help="Forward a local port to a port on an EC2 instance.")
 @click.argument("instance_id", type=INSTANCE_ID)
 @click.option(
     "--local-port",

@@ -52,6 +52,14 @@ infrahouse\_toolkit.aws.exceptions module
    :undoc-members:
    :show-inheritance:
 
+infrahouse\_toolkit.aws.remote\_command module
+----------------------------------------------
+
+.. automodule:: infrahouse_toolkit.aws.remote_command
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 infrahouse\_toolkit.aws.resource\_deletion module
 -------------------------------------------------
 
@@ -72,6 +80,14 @@ infrahouse\_toolkit.aws.resource\_listing module
 ------------------------------------------------
 
 .. automodule:: infrahouse_toolkit.aws.resource_listing
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+infrahouse\_toolkit.aws.ssm\_session module
+-------------------------------------------
+
+.. automodule:: infrahouse_toolkit.aws.ssm_session
    :members:
    :undoc-members:
    :show-inheritance:

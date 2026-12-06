@@ -80,7 +80,7 @@ Entry points are registered in `setup.py` `console_scripts`.
 |---------|---------|
 | `ih-aws` | AWS helpers (credentials, autoscaling, ECS) |
 | `ih-certbot` | Bundled certbot wrapper |
-| `ih-ec2` | EC2 instance management |
+| `ih-ec2` | EC2 instance management; Session Manager shells and tunnels, SSM Run Command |
 | `ih-elastic` | Elasticsearch cluster operations |
 | `ih-github` | GitHub integration (runners, CI/CD) |
 | `ih-mysql` | MySQL/Percona cluster bootstrap |
@@ -192,6 +192,22 @@ Entry points are registered in `setup.py` `console_scripts`.
   `permanent_reason`: reported at once and in the summary, not retried; the run ends when nothing retryable is left.
   Anything else, or a failed lookup, is retried. Its `sleep` / `monotonic` are module-level (patched in tests) or
   injected. The command exits 1 when any resource ends failed
+- `infrahouse_toolkit/aws/ssm_session.py` — `SSMSession`, behind `ih-ec2 ssm` and `tunnel`: `StartSession`, then AWS's
+  `session-manager-plugin` run as `awscli/customizations/sessionmanager.py` runs it: its arguments in that order
+  (response, region, `StartSession`, profile, request, endpoint URL), the response in `AWS_SSM_START_SESSION_RESPONSE`
+  for plugins newer than 1.2.497.0, `SIGINT`/`SIGQUIT`/`SIGTSTP` ignored while the plugin runs (Ctrl-C is the remote
+  shell's), and `TerminateSession` when the plugin can't start. Unlike the AWS CLI, the plugin is found and its
+  version read before `StartSession`, so a missing plugin starts no session. The plugin reads credentials itself
+  (AWS SDK for Go) from the profile it gets: `--aws-profile`, or empty for the default chain; an SSO profile's from
+  `~/.aws/sso/cache`. The `ih-ec2` group's `ctx.obj` carries `aws_session` and `aws_profile` for these commands
+- `infrahouse_toolkit/aws/remote_command.py` — `RemoteCommand`, behind `ih-ec2 exec`: core's
+  `EC2Instance.execute_command()` (`AWS-RunShellScript`) with `send_timeout` 600 and `--timeout` as
+  `execution_timeout`, 1 to 3600: core sends no `executionTimeout`, so the document's 3600 seconds stop the command on
+  the instance. Core's `TimeoutError` (`SIGALRM`: main thread only) becomes `IHRemoteCommandTimeout`, which says the
+  command isn't stopped; a negative `ResponseCode` raises `IHRemoteCommandNoExitCode` when `CommandResult.exit_code`
+  is read. Core logs a command's output itself; `CoreOutputLogFilter` drops those records (`STDOUT:\n%s`,
+  `STDERR:\n%s`) while it runs, since `exec` prints it. `exec` exits 255 when there is no exit code, and without
+  `--debug` logs only errors: `setup_logging()` sends INFO to stdout, which is the command's
 - `infrahouse_toolkit/github_runner/` — `RunnerRegistration`, behind `ih-github runner register`: runs the actions
   runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
   from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to
