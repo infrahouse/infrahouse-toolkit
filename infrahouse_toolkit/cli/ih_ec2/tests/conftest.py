@@ -22,7 +22,7 @@ from infrahouse_toolkit.aws.tests.ssm_session.conftest import (  # noqa: F401
 from infrahouse_toolkit.cli.ih_aws.tests.moto_asg import REGION, MotoASG
 
 # The ih-ec2 commands whose modules call setup_logging().
-COMMAND_MODULES = ("cmd_list", "cmd_ssm", "cmd_tags", "cmd_tunnel")
+COMMAND_MODULES = ("cmd_exec", "cmd_list", "cmd_ssm", "cmd_tags", "cmd_tunnel")
 
 
 @pytest.fixture(name="moto")
