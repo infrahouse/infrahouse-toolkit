@@ -1,0 +1,247 @@
+"""
+Tests for ``RemoteCommand``: a command run with infrahouse-core's ``EC2Instance.execute_command()``.
+
+Most tests run core's real ``execute_command()`` against a stubbed SSM client: ``SendCommand`` must ask for
+``AWS-RunShellScript`` with the command, and ``GetCommandInvocation`` returns what the test queued. The stubber
+checks the parameters against botocore's model of the SSM API too.
+"""
+
+import logging
+import time
+from typing import Iterator
+from unittest import mock
+
+import boto3
+import botocore.session
+import pytest
+from botocore.client import BaseClient
+from botocore.stub import Stubber
+from infrahouse_core.aws.ec2_instance import EC2Instance
+
+from infrahouse_toolkit.aws.exceptions import (
+    IHRemoteCommandNoExitCode,
+    IHRemoteCommandTimeout,
+)
+from infrahouse_toolkit.aws.remote_command import CommandResult, RemoteCommand
+
+INSTANCE_ID = "i-0123456789abcdef0"
+COMMAND_ID = "01234567-89ab-cdef-0123-456789abcdef"
+CORE_LOGGER = logging.getLogger(EC2Instance.__module__)
+# Markers that appear nowhere but in the command's output.
+STDOUT = "stdout-marker-6b1c\n"
+STDERR = "stderr-marker-90fe\n"
+
+
+@pytest.fixture(name="ssm_client")
+def _ssm_client() -> BaseClient:
+    """An SSM client with placeholder credentials. Stub it before calling it."""
+    return boto3.client("ssm", region_name="us-west-1", aws_access_key_id="testing", aws_secret_access_key="testing")
+
+
+@pytest.fixture(name="ssm_stubber")
+def _ssm_stubber(ssm_client: BaseClient) -> Iterator[Stubber]:
+    """A stubber on ``ssm_client``. Every queued response must have been used by the end of the test."""
+    with Stubber(ssm_client) as stubber:
+        yield stubber
+        stubber.assert_no_pending_responses()
+
+
+@pytest.fixture(name="instance")
+def _instance(ssm_client: BaseClient) -> EC2Instance:
+    """Core's ``EC2Instance``, built from a session (as ``ih-ec2 exec`` builds it) whose SSM client is stubbed."""
+    session = mock.Mock(spec=boto3.Session)
+    session.client.return_value = ssm_client
+    return EC2Instance(instance_id=INSTANCE_ID, session=session)
+
+
+def _queue(stubber: Stubber, command: str, status: str, response_code: int, stdout: str = "", stderr: str = ""):
+    """
+    Queue a ``SendCommand`` of ``command`` with ``AWS-RunShellScript``, and an invocation that ended.
+
+    :param stubber: The SSM client's stubber.
+    :param command: The command.
+    :param status: The invocation's ``Status``.
+    :param response_code: The invocation's ``ResponseCode``.
+    :param stdout: Its ``StandardOutputContent``.
+    :param stderr: Its ``StandardErrorContent``.
+    """
+    stubber.add_response(
+        "send_command",
+        {"Command": {"CommandId": COMMAND_ID}},
+        {"InstanceIds": [INSTANCE_ID], "DocumentName": "AWS-RunShellScript", "Parameters": {"commands": [command]}},
+    )
+    stubber.add_response(
+        "get_command_invocation",
+        {
+            "CommandId": COMMAND_ID,
+            "InstanceId": INSTANCE_ID,
+            "Status": status,
+            "ResponseCode": response_code,
+            "StandardOutputContent": stdout,
+            "StandardErrorContent": stderr,
+        },
+        {"CommandId": COMMAND_ID, "InstanceId": INSTANCE_ID},
+    )
+
+
+def test_success(instance, ssm_stubber):
+    """A command that exits 0 gives exit code 0, its stdout and its stderr."""
+    _queue(ssm_stubber, "uname -r", "Success", 0, stdout="6.1.0-1017-aws\n")
+
+    result = RemoteCommand(instance, timeout=60).run("uname -r")
+
+    assert result == CommandResult(INSTANCE_ID, 0, "6.1.0-1017-aws\n", "")
+    assert result.exit_code == 0
+
+
+def test_failure(instance, ssm_stubber):
+    """A command that exits non-zero gives its exit code and its output; that isn't an error of run()."""
+    _queue(ssm_stubber, "false", "Failed", 3, stdout=STDOUT, stderr=STDERR)
+
+    result = RemoteCommand(instance, timeout=60).run("false")
+
+    assert result.exit_code == 3
+    assert (result.stdout, result.stderr) == (STDOUT, STDERR)
+
+
+@pytest.mark.parametrize("status", ["TimedOut", "Cancelled", "Failed"])
+def test_no_exit_code(instance, ssm_stubber, status):
+    """
+    An invocation with ResponseCode -1 (timed out or cancelled on the instance, or never started) gives its output,
+    and reading its exit code raises an error that names the instance and says why there is none.
+    """
+    _queue(ssm_stubber, "sleep 7200", status, -1, stdout=STDOUT, stderr=STDERR)
+
+    result = RemoteCommand(instance, timeout=60).run("sleep 7200")
+
+    assert (result.stdout, result.stderr) == (STDOUT, STDERR)
+    with pytest.raises(IHRemoteCommandNoExitCode) as err:
+        _ = result.exit_code
+    assert err.value.instance_id == INSTANCE_ID
+    assert INSTANCE_ID in str(err.value)
+    assert "-1" in str(err.value)
+    assert "timed out or was cancelled" in str(err.value)
+
+
+def test_timeouts_passed_to_core():
+    """--timeout is core's execution_timeout; the send timeout is core's default, passed explicitly."""
+    instance = mock.Mock(spec=EC2Instance, instance_id=INSTANCE_ID)
+    instance.execute_command.return_value = (0, "", "")
+
+    RemoteCommand(instance, timeout=600).run("dnf upgrade -y kernel")
+
+    instance.execute_command.assert_called_once_with("dnf upgrade -y kernel", send_timeout=600, execution_timeout=600)
+
+
+def test_timeout():
+    """
+    Core's TimeoutError becomes an error that names the instance and the timeout, and doesn't claim the command
+    was stopped: it says the command may still be running, and until when.
+    """
+    instance = mock.Mock(spec=EC2Instance, instance_id=INSTANCE_ID)
+    instance.execute_command.side_effect = TimeoutError("Executing timed out after 60 seconds")
+
+    with pytest.raises(IHRemoteCommandTimeout) as err:
+        RemoteCommand(instance, timeout=60).run("sleep 120")
+
+    message = str(err.value)
+    assert INSTANCE_ID in message
+    assert "60 seconds" in message
+    assert "600 seconds" in message
+    assert "doesn't stop it" in message
+    assert "keeps running" in message
+    assert "3600 seconds" in message
+    assert isinstance(err.value.__cause__, TimeoutError)
+
+
+def test_timeout_with_core(instance, ssm_client):
+    """With core's real SIGALRM wait, a command still in progress after --timeout seconds raises the timeout error."""
+    with Stubber(ssm_client) as stubber:
+        stubber.add_response("send_command", {"Command": {"CommandId": COMMAND_ID}})
+        # Core polls with growing delays (1, 2, ... seconds): a one-second timeout ends it within a few polls.
+        for _ in range(3):
+            stubber.add_response(
+                "get_command_invocation",
+                {"CommandId": COMMAND_ID, "InstanceId": INSTANCE_ID, "Status": "InProgress", "ResponseCode": -1},
+            )
+        started = time.monotonic()
+        with pytest.raises(IHRemoteCommandTimeout):
+            RemoteCommand(instance, timeout=1).run("sleep 120")
+
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("timeout", [0, -1, 3601])
+def test_timeout_out_of_range(timeout):
+    """
+    A timeout under 1 second is refused: core's timeout(0) wouldn't wait at all, it would wait forever. So is one
+    over AWS-RunShellScript's executionTimeout (3600 seconds), which stops the command first.
+    """
+    with pytest.raises(ValueError):
+        RemoteCommand(mock.Mock(spec=EC2Instance), timeout=timeout)
+
+
+def test_output_not_logged(instance, ssm_stubber, caplog):
+    """
+    Core logs a failed command's stdout and stderr (and a successful one's at DEBUG). ``ih-ec2 exec`` prints them
+    itself, so those records are dropped while it runs, and the output appears once. Core's other records stay.
+    """
+    _queue(ssm_stubber, "false", "Failed", 2, stdout=STDOUT, stderr=STDERR)
+
+    with caplog.at_level(logging.DEBUG):
+        RemoteCommand(instance, timeout=60).run("false")
+
+    assert STDOUT.strip() not in caplog.text
+    assert STDERR.strip() not in caplog.text
+    assert "Command failed with exit code 2" in caplog.text
+
+
+def test_core_logs_output(instance, ssm_stubber, caplog):
+    """
+    The control for test_output_not_logged: without RemoteCommand, core does log the output. If core stops logging
+    it, or logs it with other messages, one of these two tests fails.
+    """
+    _queue(ssm_stubber, "false", "Failed", 2, stdout=STDOUT, stderr=STDERR)
+
+    with caplog.at_level(logging.DEBUG):
+        instance.execute_command("false")
+
+    assert STDOUT.strip() in caplog.text
+    assert STDERR.strip() in caplog.text
+
+
+def test_filter_removed(instance, ssm_stubber):
+    """Core's logger has the same filters after run() as before, whether run() returned or raised."""
+    filters = list(CORE_LOGGER.filters)
+    _queue(ssm_stubber, "true", "Success", 0)
+
+    RemoteCommand(instance, timeout=60).run("true")
+    assert CORE_LOGGER.filters == filters
+
+    failing = mock.Mock(spec=EC2Instance, instance_id=INSTANCE_ID)
+    failing.execute_command.side_effect = TimeoutError("Executing timed out after 60 seconds")
+    with pytest.raises(IHRemoteCommandTimeout):
+        RemoteCommand(failing, timeout=60).run("true")
+    assert CORE_LOGGER.filters == filters
+
+
+def test_output_limits_match_botocore():
+    """The output limits RemoteCommand documents are those of botocore's model of GetCommandInvocation."""
+    output = (
+        botocore.session.get_session()
+        .get_service_model("ssm")
+        .operation_model("GetCommandInvocation")
+        .output_shape.members
+    )
+
+    assert output["StandardOutputContent"].metadata["max"] == RemoteCommand.MAX_STDOUT == 24000
+    assert output["StandardErrorContent"].metadata["max"] == RemoteCommand.MAX_STDERR == 8000
+
+
+def test_echo(capsys):
+    """echo() writes stdout to stdout and stderr to stderr, as they are: nothing added, nothing stripped."""
+    CommandResult(INSTANCE_ID, 0, "line 1\nno newline", "warning\n").echo()
+
+    captured = capsys.readouterr()
+    assert captured.out == "line 1\nno newline"
+    assert captured.err == "warning\n"
