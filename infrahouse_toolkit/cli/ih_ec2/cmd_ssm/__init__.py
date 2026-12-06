@@ -23,7 +23,7 @@ LOG = getLogger(__name__)
 @click.command(name="ssm")
 @click.argument("instance_id", type=INSTANCE_ID)
 @click.pass_context
-def cmd_ssm(ctx, instance_id):
+def cmd_ssm(ctx: click.Context, instance_id: str) -> None:
     """
     Open a shell on an EC2 instance with Session Manager.
 

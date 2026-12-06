@@ -37,7 +37,7 @@ LOG = getLogger(__name__)
     show_default=True,
 )
 @click.pass_context
-def cmd_tunnel(ctx, instance_id, local_port, remote_port):
+def cmd_tunnel(ctx: click.Context, instance_id: str, local_port: int, remote_port: int) -> None:
     """
     Forward a local port to a port on an EC2 instance with Session Manager.
 
