@@ -10,6 +10,7 @@
 import click
 
 from infrahouse_toolkit.cli.ih_plan.cmd_download import cmd_download
+from infrahouse_toolkit.cli.ih_plan.cmd_has_changes import cmd_has_changes
 from infrahouse_toolkit.cli.ih_plan.cmd_min_permissions import cmd_min_permissions
 from infrahouse_toolkit.cli.ih_plan.cmd_publish import cmd_publish
 from infrahouse_toolkit.cli.ih_plan.cmd_remove import cmd_remove
@@ -43,6 +44,6 @@ def ih_plan(ctx, bucket, aws_assume_role_arn, tf_backend_file):
     ctx.obj = {"aws_assume_role_arn": aws_assume_role_arn, "bucket": bucket, "tf_backend_file": tf_backend_file}
 
 
-for cmd in [cmd_upload, cmd_download, cmd_remove, cmd_publish, cmd_min_permissions]:
+for cmd in [cmd_upload, cmd_download, cmd_remove, cmd_publish, cmd_min_permissions, cmd_has_changes]:
     # noinspection PyTypeChecker
     ih_plan.add_command(cmd)
