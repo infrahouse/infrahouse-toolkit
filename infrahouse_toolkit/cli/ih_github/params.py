@@ -1,0 +1,55 @@
+"""
+Click parameter types of ``ih-github`` commands.
+"""
+
+import re
+from typing import Any, Optional
+
+import click
+
+
+class PatternType(click.ParamType):
+    """
+    A string that a regular expression matches in full.
+
+    :param name: The type's name, for ``--help``.
+    :type name: str
+    :param pattern: The regular expression.
+    :type pattern: str
+    :param description: What a value is, for the error: "<value> isn't <description>."
+    :type description: str
+    """
+
+    def __init__(self, name: str, pattern: str, description: str):
+        self.name = name
+        self._pattern = re.compile(pattern)
+        self._description = description
+
+    def convert(self, value: Any, param: Optional[click.Parameter], ctx: Optional[click.Context]) -> str:
+        """
+        :param value: The value.
+        :param param: The parameter.
+        :param ctx: The context.
+        :return: The value, as given.
+        """
+        if not isinstance(value, str) or not self._pattern.fullmatch(value):
+            self.fail(f"{value!r} isn't {self._description}.", param, ctx)
+        return value
+
+
+#: A commit's full SHA, as ``GITHUB_SHA`` has it.
+COMMIT_SHA = PatternType("sha", r"[0-9a-f]{40}", "a commit's full SHA, 40 lowercase hex digits")
+#: A drift branch. Only such a branch is ever moved by force.
+DRIFT_BRANCH = PatternType("branch", r"config-drift/[A-Za-z0-9._-]+", "a drift branch, config-drift/<environment>")
+#: An environment's name, as the drift workflows have it.
+ENVIRONMENT_NAME = PatternType(
+    "environment", r"[A-Za-z0-9._-]+", "an environment's name: letters, digits, '.', '_' and '-'"
+)
+#: The ARN of a KMS key's alias. Its fourth field is the key's region.
+KMS_ALIAS_ARN = PatternType(
+    "arn",
+    r"arn:aws:kms:[a-z0-9-]+:[0-9]{12}:alias/[A-Za-z0-9/_-]+",
+    "a KMS alias ARN, arn:aws:kms:<region>:<account>:alias/<name>",
+)
+#: A repository, ``owner/name``, as ``GITHUB_REPOSITORY`` has it.
+REPOSITORY = PatternType("owner/name", r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", "a repository, owner/name")
