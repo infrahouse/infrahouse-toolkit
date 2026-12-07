@@ -9,6 +9,7 @@ Subpackages
 
    infrahouse_toolkit.aws
    infrahouse_toolkit.cli
+   infrahouse_toolkit.config_drift
    infrahouse_toolkit.lock
    infrahouse_toolkit.terraform
    infrahouse_toolkit.tests
