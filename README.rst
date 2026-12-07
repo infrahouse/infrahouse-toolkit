@@ -1021,6 +1021,7 @@ See ``ih-github config-drift-pr --help``.
 
     Commands:
       download         Download a file from an S3 bucket.
+      has-changes      Print true if a saved plan has changes, false if not.
       min-permissions  Parse Terraform trace file and produce an action list...
       publish          Publish Terraform plan to GitHub pull request.
       remove           Remove a file from an S3 bucket.
@@ -1034,6 +1035,8 @@ can make an informed decision approving a change.
 Command ``min-permissions`` parses a Terraform trace and figures out the minimal set of permissions
 needed to execute the plan. Say, you want to reduce permissions of a role running terraform.
 That's the use-case.
+
+Command ``has-changes`` says whether a saved plan has changes: see below.
 
 The full comment includes several sections:
 
@@ -1089,6 +1092,43 @@ If ``--tf-exit-code`` isn't 0, publish doesn't read the plan file, and posts the
 .. image:: docs/_static/ih-plan-stdout-block.png
     :align: center
     :alt: A part of ``terraform plan`` standard output.
+
+``ih-plan has-changes``: whether a saved plan has changes
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``ih-plan has-changes PLAN_FILE`` prints ``true`` if the plan that ``terraform plan -out=PLAN_FILE`` saved would
+change anything, ``false`` if not, and a newline: nothing else on stdout. The answer is the JSON plan's
+``applyable``, which ``terraform show -json`` prints since Terraform 1.8. A drift workflow keeps it as a step output,
+and runs the job that acts on the drift only when it is ``true``:
+
+.. code-block:: yaml
+
+    - name: "Check if any changes are planned"
+      id: "check_drift"
+      working-directory: "environments/${{ inputs.env }}"
+      run: |
+        make plan
+        drift="$(ih-plan has-changes tf.plan)"
+        echo "drift=${drift}" >> "$GITHUB_OUTPUT"
+
+The answer is assigned first, so that a failure fails the step. In one line,
+``echo "drift=$(ih-plan has-changes tf.plan)" >> "$GITHUB_OUTPUT"``, a failure doesn't: ``bash -e`` doesn't stop for a
+command substitution that fails in ``echo``'s arguments, so the step succeeds and writes ``drift=``.
+
+Run it in the directory where ``terraform plan`` made the plan, after ``terraform init``: ``terraform show`` needs the
+providers installed there, and fails anywhere else. It needs none of ``ih-plan``'s options and no backend file.
+
+The JSON plan holds every value of the plan in plaintext, sensitive ones too. ``has-changes`` reads only
+``applyable``, and prints or logs nothing else of it. It runs ``terraform`` from ``PATH``, except when
+``hashicorp/setup-terraform`` installed its wrapper as ``terraform`` (``TERRAFORM_CLI_PATH`` is set, which
+setup-terraform does only then): it runs the real binary, ``$TERRAFORM_CLI_PATH/terraform-bin``, instead. The wrapper
+would store what ``terraform show -json`` prints as a step output, which step debug logging prints. If
+``TERRAFORM_CLI_PATH`` is set and holds no ``terraform-bin``, ``has-changes`` runs nothing and fails.
+
+It exits 1, with the reason on stderr and nothing on stdout, when ``terraform`` can't be found, when ``terraform show``
+fails (its stderr is shown, never its stdout), or when what it prints has no ``applyable`` that is ``true`` or
+``false``: a plan from Terraform before 1.8, or a state file. A ``PLAN_FILE`` that doesn't exist is a usage error, and
+exits 2.
 
 
 ``ih-puppet``: run master-less puppet

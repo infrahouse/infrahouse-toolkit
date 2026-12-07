@@ -85,7 +85,7 @@ Entry points are registered in `setup.py` `console_scripts`.
 | `ih-github` | GitHub integration (runners, CI/CD); `config-drift-pr` opens the drift pull request as the App |
 | `ih-mysql` | MySQL/Percona cluster bootstrap |
 | `ih-openvpn` | OpenVPN certificate management |
-| `ih-plan` | Terraform plan helpers |
+| `ih-plan` | Terraform plan helpers; `has-changes` says whether a saved plan has changes |
 | `ih-puppet` | Puppet client wrapper |
 | `ih-registry` | Terraform registry publishing |
 | `ih-s3` | S3 utilities |
@@ -215,6 +215,18 @@ Entry points are registered in `setup.py` `console_scripts`.
   `SendCommand`; it matches the format strings, never the rendered text. `setup_logging()` sends INFO to stdout, which
   is the command's: without `--debug`, `exec` sets the root logger to WARNING, so core's `Instance is not ready yet`
   retry warnings and every error still reach stderr while no INFO is logged
+- `infrahouse_toolkit/terraform/saved_plan.py` — `SavedPlan`, behind `ih-plan has-changes`, which prints `true` or
+  `false` and nothing else on stdout: `terraform show -json -no-color` of a plan file, of which it reads only
+  `applyable` (Terraform 1.8 and later write it). It runs in the current directory, which must be the one
+  `terraform plan` made the plan in, initialized: `terraform show` needs its providers. It needs none of `ih-plan`'s
+  group options. It runs `terraform` from `PATH`, or, when setup-terraform's wrapper is installed
+  (`TERRAFORM_CLI_PATH` is set, which setup-terraform exports only then), `$TERRAFORM_CLI_PATH/terraform-bin`: the
+  wrapper stores what terraform prints as step outputs. `TERRAFORM_CLI_PATH` without an executable `terraform-bin`
+  raises `IHPlanError` and runs nothing, since `terraform` is then likely the wrapper. The plan's JSON reaches no
+  output, log or error: a failure shows terraform's stderr, never its stdout, and a decoding error is raised
+  `from None` (`JSONDecodeError.doc` holds the text). No `applyable`, or one that isn't a bool, raises `IHPlanError`,
+  which the command turns into exit 1. A workflow assigns its output to a variable before writing
+  `$GITHUB_OUTPUT`: in `echo "drift=$(ih-plan has-changes tf.plan)"`, `bash -e` ignores the failure
 - `infrahouse_toolkit/github_runner/` — `RunnerRegistration`, behind `ih-github runner register`: runs the actions
   runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
   from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to
