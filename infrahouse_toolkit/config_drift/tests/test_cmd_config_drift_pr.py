@@ -6,6 +6,8 @@ pull request replaced; a fork's pull request ignored; a failed token, with nothi
 token in no output or log, with and without ``--debug``.
 """
 
+import logging
+
 import pytest
 from botocore.exceptions import ClientError, NoCredentialsError
 from github import GithubException
@@ -147,7 +149,7 @@ def test_fork_pull_request_is_ignored(cli, github, head_repository):
 )
 def test_failed_token_pushes_nothing(cli, github, token_source, caplog, error):
     """Without a token, nothing reaches GitHub, and the error says what failed."""
-    token_source._error = error  # pylint: disable=protected-access
+    token_source.error = error
 
     result = cli()
 
@@ -178,6 +180,18 @@ def test_missing_label_pushes_nothing(cli, github, caplog):
     assert "Nothing was pushed." in caplog.text
 
 
+def test_label_lookup_refused_pushes_nothing(cli, github, caplog):
+    """GitHub doesn't say whether the label exists: nothing is pushed, and the error says what failed."""
+    github.refuse("GET", r"^/labels/", 401, "Bad credentials")
+
+    result = cli()
+
+    assert result.exit_code == 1
+    assert github.writes == []
+    assert "Couldn't check for the label config-drift" in caplog.text
+    assert "Nothing was pushed." in caplog.text
+
+
 def test_pull_request_refused_after_push(cli, github, caplog):
     """
     GitHub refuses the pull request after the branch is pushed: the error says so, and the next run opens it.
@@ -192,7 +206,7 @@ def test_pull_request_refused_after_push(cli, github, caplog):
     assert BRANCH in github.refs
     assert github.pulls == []
 
-    github._refusals.clear()  # pylint: disable=protected-access
+    github.refusals.clear()
     result = cli()
 
     assert result.exit_code == 0, result.output
@@ -280,10 +294,34 @@ def test_token_in_no_output_or_log(cli, github, logs, debug, case):
     assert SENTINEL_TOKEN not in result.stderr
     assert logs.records
     assert SENTINEL_TOKEN not in logs.text
-    if debug:
-        # PyGithub logged its requests, with their headers, to stderr: the token's place says it was masked.
+    if debug and logging.getLogger("github").isEnabledFor(logging.DEBUG):
+        # PyGithub logged its requests, with their headers, to stderr: the token's place says it was masked. (Older
+        # PyGithub releases set their logger to INFO when imported, and log no requests.)
         assert f"{github.requests[0].method} https://api.github.com/repos/{REPOSITORY}/" in result.stderr
         assert "token (oauth token removed)" in result.stderr
+
+
+@pytest.mark.parametrize("debug", [False, True], ids=["no-debug", "debug"])
+def test_core_token_source(cli, github, logs, debug):
+    """
+    With infrahouse-core's GitHubAppTokenSource, a fake signer in KMS's place: the token is requested for this
+    repository only, with the permissions the pull request needs; and it is in no output or log, with or without
+    --debug, though PyGithub logs the App's requests too.
+    """
+    result = cli(debug=debug, real_token_source=True)
+
+    assert result.exit_code == 0, result.output
+    assert f"Opened {PULL_URL}/1\n" in result.stdout
+    cli.signer_class.assert_called_once_with(KMS_ALIAS_ARN, region="us-west-1")
+    assert cli.signer_class.return_value.payloads
+    assert all(payload["iss"] == str(APP_ID) for payload in cli.signer_class.return_value.payloads)
+    assert github.token_requests == [{"repositories": [REPOSITORY_NAME], "permissions": PERMISSIONS}]
+    assert not github.token_in_environment
+    assert SENTINEL_TOKEN not in result.stdout
+    assert SENTINEL_TOKEN not in result.stderr
+    assert SENTINEL_TOKEN not in logs.text
+    if debug and logging.getLogger("github").isEnabledFor(logging.DEBUG):
+        assert "GET https://api.github.com/app/installations" in result.stderr
 
 
 def test_options_override_the_environment(cli, github):

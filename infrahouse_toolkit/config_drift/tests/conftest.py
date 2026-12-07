@@ -6,6 +6,7 @@ alias ARN is AWS's documented example account.
 """
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -44,6 +45,9 @@ RUN_URL = f"https://github.com/{REPOSITORY}/actions/runs/{RUN_ID}/attempts/{RUN_
 PERMISSIONS = {"contents": "write", "issues": "write", "pull_requests": "write"}
 
 API = "https://api.github.com"
+#: The App JWT that :class:`FakeSigner` signs, and the App's installation in :data:`OWNER`.
+FAKE_JWT = "fake-header.fake-payload.fake-signature"
+INSTALLATION_ID = 42
 
 #: The command's module. mock.patch() can't find it by name: ih_github's attributes are the click commands.
 CMD = import_module("infrahouse_toolkit.cli.ih_github.cmd_config_drift_pr")
@@ -73,6 +77,10 @@ class FakeGitHub:
     Commits have a tree, parents and a message; trees are only names. A ref update that isn't forced must be a fast
     forward, as GitHub's.
 
+    As the App, with :data:`FAKE_JWT`, it lists the App's one installation, in :data:`OWNER`, and grants installation
+    tokens: ``token``, for the repositories and with the permissions requested, plus ``metadata: read``, as GitHub
+    does.
+
     :param token: The installation token it accepts.
     """
 
@@ -82,14 +90,19 @@ class FakeGitHub:
         self.labels = {"config-drift"}
         self.pulls: List[dict] = []
         self.requests: List[FakeRequest] = []
+        #: The bodies of the requests for an installation token.
+        self.token_requests: List[dict] = []
         #: Whether the token was in an environment variable while a request was made.
         self.token_in_environment = False
         self._token = token
-        self._refusals: List[Tuple[str, re.Pattern, int, str]] = []
+        #: The errors it answers with, by :meth:`refuse`.
+        self.refusals: List[Tuple[str, re.Pattern, int, str]] = []
         self._routes: List[Tuple[str, re.Pattern, Callable]] = [
+            ("GET", re.compile(r"^$"), self._get_repository),
             ("GET", re.compile(r"^/pulls$"), self._list_pulls),
             ("POST", re.compile(r"^/pulls$"), self._create_pull),
-            ("GET", re.compile(r"^/git/ref/heads/(?P<branch>.+)$"), self._get_ref),
+            # PyGithub before 2.10 reads a ref at GitHub's older path, /git/refs/<ref>, which GitHub still serves.
+            ("GET", re.compile(r"^/git/refs?/heads/(?P<branch>.+)$"), self._get_ref),
             ("PATCH", re.compile(r"^/git/refs/heads/(?P<branch>.+)$"), self._update_ref),
             ("POST", re.compile(r"^/git/refs$"), self._create_ref),
             ("GET", re.compile(r"^/git/commits/(?P<sha>[0-9a-f]{40})$"), self._get_commit),
@@ -168,7 +181,7 @@ class FakeGitHub:
         :param status: The error's HTTP status.
         :param message: The error's message.
         """
-        self._refusals.append((method, re.compile(path_pattern), status, message))
+        self.refusals.append((method, re.compile(path_pattern), status, message))
 
     def register(self, requests_mock: responses.RequestsMock) -> None:
         """
@@ -177,7 +190,8 @@ class FakeGitHub:
         :param requests_mock: The :mod:`responses` mock.
         """
         for method in ("GET", "POST", "PATCH", "PUT", "DELETE"):
-            requests_mock.add_callback(method, re.compile(rf"{re.escape(API)}/.*"), callback=self._answer)
+            # PyGithub names the port: https://api.github.com:443/...
+            requests_mock.add_callback(method, re.compile(rf"{re.escape(API)}(:443)?/.*"), callback=self._answer)
 
     # --- Private methods ---
 
@@ -189,13 +203,15 @@ class FakeGitHub:
         self.requests.append(FakeRequest(request.method, request.url, authorization, body))
         self.token_in_environment |= any(self._token in value for value in os.environ.values())
 
+        if path.startswith("/app/"):
+            return self._answer_app(request.method, path, authorization, body)
         if authorization != f"token {self._token}":
             return self._json(401, {"message": "Bad credentials"})
         prefix = f"/repos/{REPOSITORY}"
-        if not path.startswith(f"{prefix}/"):
+        if path != prefix and not path.startswith(f"{prefix}/"):
             return self._json(404, {"message": "Not Found"})
         path = path[len(prefix) :]
-        for method, pattern, status, message in self._refusals:
+        for method, pattern, status, message in self.refusals:
             if method == request.method and pattern.search(path):
                 return self._json(status, {"message": message})
         for method, pattern, handler in self._routes:
@@ -214,6 +230,26 @@ class FakeGitHub:
             return self._json(422, {"message": "Validation Failed"})
         pull["labels"].extend(name for name in names if name not in pull["labels"])
         return self._json(200, [{"name": name} for name in pull["labels"]])
+
+    def _answer_app(self, method: str, path: str, authorization: str, body: Any) -> Tuple[int, dict, str]:
+        if authorization != f"Bearer {FAKE_JWT}":
+            return self._json(401, {"message": "A JSON web token could not be decoded"})
+        installation = {"id": INSTALLATION_ID, "target_type": "Organization", "account": {"login": OWNER}}
+        if (method, path) == ("GET", "/app/installations"):
+            return self._json(200, [installation])
+        if (method, path) == ("GET", f"/app/installations/{INSTALLATION_ID}"):
+            return self._json(200, installation)
+        if (method, path) == ("POST", f"/app/installations/{INSTALLATION_ID}/access_tokens"):
+            self.token_requests.append(body)
+            answer = {
+                "token": self._token,
+                "expires_at": "2026-12-07T03:00:00Z",
+                "permissions": {**body["permissions"], "metadata": "read"},
+                "repository_selection": "selected",
+                "repositories": [self._repository_json(f"{OWNER}/{name}") for name in body["repositories"]],
+            }
+            return self._json(201, answer)
+        return self._json(404, {"message": "Not Found"})
 
     def _commit_json(self, sha: str) -> dict:
         commit = self.commits[sha]
@@ -265,6 +301,9 @@ class FakeGitHub:
         if name not in self.labels:
             return self._json(404, {"message": "Not Found"})
         return self._json(200, {"name": name, "color": "d93f0b", "url": f"{API}/repos/{REPOSITORY}/labels/{name}"})
+
+    def _get_repository(self, **_) -> Tuple[int, dict, str]:
+        return self._json(200, self._repository_json(REPOSITORY))
 
     def _get_ref(self, match: re.Match, **_) -> Tuple[int, dict, str]:
         if match["branch"] not in self.refs:
@@ -354,13 +393,13 @@ class FakeTokenSource(GitHubTokenSource):
     A token source that returns ``token`` or raises ``error``, and records what it was asked for.
 
     :param token: The token it returns.
-    :param error: The exception it raises instead.
+    :param error: The exception it raises instead. Tests may set it later.
     """
 
     def __init__(self, token: str = SENTINEL_TOKEN, error: Optional[Exception] = None):
         self.requests: List[dict] = []
+        self.error = error
         self._token = token
-        self._error = error
 
     def installation_token(
         self, github_org_name: str, permissions: Optional[dict] = None, repositories: Optional[List[str]] = None
@@ -368,9 +407,24 @@ class FakeTokenSource(GitHubTokenSource):
         self.requests.append(
             {"github_org_name": github_org_name, "permissions": permissions, "repositories": repositories}
         )
-        if self._error is not None:
-            raise self._error
+        if self.error is not None:
+            raise self.error
         return self._token
+
+
+class FakeSigner:
+    """A JWT signer, in KMSSigner's place, that signs every payload as :data:`FAKE_JWT`."""
+
+    def __init__(self):
+        self.payloads: List[dict] = []
+
+    def sign(self, payload: dict) -> str:
+        """
+        :param payload: The JWT's claims.
+        :return: :data:`FAKE_JWT`.
+        """
+        self.payloads.append(payload)
+        return FAKE_JWT
 
 
 class RecordList(logging.Handler):
@@ -398,7 +452,11 @@ def _github() -> Iterator[FakeGitHub]:
     """
     fake = FakeGitHub(SENTINEL_TOKEN)
     fake.planned = fake.add_commit("Merge pull request #41 from infrahouse/new-image")
-    with responses.RequestsMock(assert_all_requests_are_fired=False) as requests_mock:
+    # PyGithub sleeps between write requests, a second by default, as GitHub asks; the fake needs no wait. time.sleep
+    # is all PyGithub's Requester uses of the time module.
+    with responses.RequestsMock(assert_all_requests_are_fired=False) as requests_mock, mock.patch(
+        "github.Requester.time"
+    ):
         fake.register(requests_mock)
         yield fake
 
@@ -435,10 +493,12 @@ def _logs() -> Iterator[RecordList]:
 def _cli(monkeypatch, github, token_source) -> Callable[..., Result]:
     """
     Run ``ih-github [--debug] config-drift-pr --branch BRANCH --environment ENVIRONMENT`` with the environment a drift
-    workflow's job has, against the fake GitHub API and with the fake token source.
+    workflow's job has, against the fake GitHub API.
 
-    ``KMSSigner`` and ``GitHubAppTokenSource`` are mocked in the command: ``cli.signer_class`` and
-    ``cli.source_class``. ``setup_logging()`` is patched out, unless the test uses the ``logs`` fixture.
+    ``KMSSigner`` is mocked in the command, ``cli.signer_class``: it makes a :class:`FakeSigner`. So is
+    ``GitHubAppTokenSource``, ``cli.source_class``, which makes the fake token source, unless ``real_token_source``
+    is set: then infrahouse-core's mints the token, from the fake GitHub API. ``setup_logging()`` is patched out,
+    unless the test uses the ``logs`` fixture.
     """
     environment = {
         "CONFIG_DRIFT_APP_ID": str(APP_ID),
@@ -451,16 +511,24 @@ def _cli(monkeypatch, github, token_source) -> Callable[..., Result]:
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
 
-    def _run(*options: str, debug: bool = False) -> Result:
+    def _run(*options: str, debug: bool = False, real_token_source: bool = False) -> Result:
         arguments = [*(["--debug"] if debug else []), "config-drift-pr", "--branch", BRANCH]
         arguments += ["--environment", ENVIRONMENT, *options]
-        with mock.patch.object(CMD, "KMSSigner") as signer_class, mock.patch.object(
-            CMD, "GitHubAppTokenSource", return_value=token_source
-        ) as source_class:
+        source_patch = (
+            mock.patch.object(CMD, "GitHubAppTokenSource", wraps=CMD.GitHubAppTokenSource)
+            if real_token_source
+            else mock.patch.object(CMD, "GitHubAppTokenSource", return_value=token_source)
+        )
+        # Click 8.1 mixes stderr into stdout unless mix_stderr=False; click 8.2 removed the argument and keeps
+        # them apart.
+        split = {"mix_stderr": False} if "mix_stderr" in inspect.signature(CliRunner.__init__).parameters else {}
+        runner = CliRunner(**split)
+        signer_patch = mock.patch.object(CMD, "KMSSigner", return_value=FakeSigner())
+        with signer_patch as signer_class, source_patch as source_class:
             _run.signer_class, _run.source_class = signer_class, source_class
             if isinstance(GROUP.setup_logging, mock.Mock):
-                return CliRunner().invoke(ih_github, arguments)
+                return runner.invoke(ih_github, arguments)
             with mock.patch.object(GROUP, "setup_logging"):
-                return CliRunner().invoke(ih_github, arguments)
+                return runner.invoke(ih_github, arguments)
 
     return _run
