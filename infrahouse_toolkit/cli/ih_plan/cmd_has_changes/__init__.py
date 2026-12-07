@@ -12,7 +12,7 @@ from infrahouse_toolkit.terraform.exceptions import IHPlanError
 from infrahouse_toolkit.terraform.saved_plan import SavedPlan
 
 
-@click.command(name="has-changes")
+@click.command(name="has-changes", short_help="Print true if a saved plan has changes, false if not.")
 @click.argument("plan_file", type=click.Path(exists=True, dir_okay=False))
 def cmd_has_changes(plan_file: str) -> None:
     """
@@ -20,10 +20,12 @@ def cmd_has_changes(plan_file: str) -> None:
 
     PLAN_FILE is the file that terraform plan -out wrote. ih-plan has-changes reads its applyable with
     terraform show -json (Terraform 1.8 or later), and prints true or false and a newline on stdout, nothing else.
-    A drift workflow keeps it as a step output:
+    A drift workflow keeps it as a step output. It assigns it first, so that a failure fails the step: bash -e
+    doesn't stop for a command substitution that fails in echo's arguments, and would write drift= instead.
 
     \b
-        echo "drift=$(ih-plan has-changes tf.plan)" >> "$GITHUB_OUTPUT"
+        drift="$(ih-plan has-changes tf.plan)"
+        echo "drift=${drift}" >> "$GITHUB_OUTPUT"
 
     Run it in the directory where terraform plan made the plan, after terraform init: terraform show needs the
     providers installed there. It needs none of ih-plan's options and no backend file.

@@ -29,6 +29,14 @@ infrahouse\_toolkit.terraform.githubpr module
    :undoc-members:
    :show-inheritance:
 
+infrahouse\_toolkit.terraform.saved\_plan module
+------------------------------------------------
+
+.. automodule:: infrahouse_toolkit.terraform.saved_plan
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 infrahouse\_toolkit.terraform.status module
 -------------------------------------------
 
