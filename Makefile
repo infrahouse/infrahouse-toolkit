@@ -32,7 +32,7 @@ INTEGRATION_PY := tests
 # homebrew), in the virtualenv it runs in (packaging/homebrew/install-venv.sh).
 HOMEBREW_PY := packaging/homebrew/mint_token.py
 # Test tools that bootstrap-lowest installs, at the versions in requirements_dev.txt.
-TEST_TOOLS := moto pylint pytest pytest-cov pytest-timeout
+TEST_TOOLS := moto pylint pytest pytest-cov pytest-timeout responses
 
 PWD := $(shell pwd)
 ARCH := $(shell uname -m)
