@@ -195,6 +195,17 @@ class FakeGitHub:
 
     # --- Private methods ---
 
+    def _add_labels(self, match: re.Match, body: Any, **_) -> Tuple[int, dict, str]:
+        pull = self._pull(int(match["number"]))
+        names = body["labels"] if isinstance(body, dict) else body
+        if pull is None:
+            return self._json(404, {"message": "Not Found"})
+        if not set(names) <= self.labels:
+            # GitHub's docs don't say what it does with a label that doesn't exist; the command checks first.
+            return self._json(422, {"message": "Validation Failed"})
+        pull["labels"].extend(name for name in names if name not in pull["labels"])
+        return self._json(200, [{"name": name} for name in pull["labels"]])
+
     def _answer(self, request) -> Tuple[int, dict, str]:
         url = urlsplit(request.url)
         path = unquote(url.path)
@@ -219,17 +230,6 @@ class FakeGitHub:
             if method == request.method and match:
                 return handler(match=match, query=parse_qs(url.query), body=body)
         return self._json(404, {"message": "Not Found"})
-
-    def _add_labels(self, match: re.Match, body: Any, **_) -> Tuple[int, dict, str]:
-        pull = self._pull(int(match["number"]))
-        names = body["labels"] if isinstance(body, dict) else body
-        if pull is None:
-            return self._json(404, {"message": "Not Found"})
-        if not set(names) <= self.labels:
-            # GitHub's docs don't say what it does with a label that doesn't exist; the command checks first.
-            return self._json(422, {"message": "Validation Failed"})
-        pull["labels"].extend(name for name in names if name not in pull["labels"])
-        return self._json(200, [{"name": name} for name in pull["labels"]])
 
     def _answer_app(self, method: str, path: str, authorization: str, body: Any) -> Tuple[int, dict, str]:
         if authorization != f"Bearer {FAKE_JWT}":
@@ -302,13 +302,13 @@ class FakeGitHub:
             return self._json(404, {"message": "Not Found"})
         return self._json(200, {"name": name, "color": "d93f0b", "url": f"{API}/repos/{REPOSITORY}/labels/{name}"})
 
-    def _get_repository(self, **_) -> Tuple[int, dict, str]:
-        return self._json(200, self._repository_json(REPOSITORY))
-
     def _get_ref(self, match: re.Match, **_) -> Tuple[int, dict, str]:
         if match["branch"] not in self.refs:
             return self._json(404, {"message": "Not Found"})
         return self._json(200, self._ref_json(match["branch"]))
+
+    def _get_repository(self, **_) -> Tuple[int, dict, str]:
+        return self._json(200, self._repository_json(REPOSITORY))
 
     @staticmethod
     def _is_open_here(pull: dict, branch: str) -> bool:
@@ -434,14 +434,14 @@ class RecordList(logging.Handler):
         super().__init__(logging.DEBUG)
         self.records: List[logging.LogRecord] = []
 
-    def emit(self, record: logging.LogRecord) -> None:
-        self.records.append(record)
-
     @property
     def text(self) -> str:
         """Every record, formatted with its exception and stack, if any."""
         formatter = logging.Formatter("%(name)s %(levelname)s %(message)s")
         return "\n".join(formatter.format(record) for record in self.records)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
 
 
 @pytest.fixture(name="github")
