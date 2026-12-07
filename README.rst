@@ -891,12 +891,16 @@ As the name suggests, the ``ih-github`` command works with GitHub.
       Various GitHub helper commands. See ih-github --help for details.
 
     Options:
-      --debug  Enable debug logging.
-      --help   Show this message and exit.
+      --debug    Enable debug logging.
+      --version  Show the version and exit.
+      --help     Show this message and exit.
 
     Commands:
-      run     Run a command and publish its output to as a comment in GitHub...
-      runner  Manage self-hosted runners.
+      backup           infrahouse-github-backup implementation.
+      config-drift-pr  Open or update the drift pull request as the GitHub App.
+      run              Run a command and publish its output to as a comment...
+      runner           Manage self-hosted runners.
+      scan             Scan the current directory for dependency...
 
 
 The ``ih-github run`` command can run a command and publish its output as a command in a pull request.
@@ -978,6 +982,18 @@ For example, I can see what runners are offline.
     "Name: ip-10-1-2-7, Status: offline"
     "Name: ip-10-1-3-61, Status: offline"
     "Name: ip-10-1-3-65, Status: offline"
+
+The ``ih-github config-drift-pr`` command opens the drift pull request of a Terraform environment, or pushes a new
+empty commit to the open one, as the GitHub App ``infrahouse-config-drift``, so that CI plans it. A drift workflow's
+job runs it after the drift check found changes, with AWS credentials that may sign with the App's key in KMS. The
+App ID, the KMS alias ARN, the repository, the planned commit and the workflow run come from the environment.
+
+.. code-block:: bash
+
+    $ ih-github config-drift-pr --branch config-drift/production --environment production
+    Opened https://github.com/infrahouse/aws-service-example/pull/12
+
+See ``ih-github config-drift-pr --help``.
 
 
 ``ih-plan``: summarize and publish Terraform plan to pull request

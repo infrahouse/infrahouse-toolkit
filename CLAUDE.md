@@ -82,7 +82,7 @@ Entry points are registered in `setup.py` `console_scripts`.
 | `ih-certbot` | Bundled certbot wrapper |
 | `ih-ec2` | EC2 instance management; Session Manager shells and tunnels, SSM Run Command |
 | `ih-elastic` | Elasticsearch cluster operations |
-| `ih-github` | GitHub integration (runners, CI/CD) |
+| `ih-github` | GitHub integration (runners, CI/CD); `config-drift-pr` opens the drift pull request as the App |
 | `ih-mysql` | MySQL/Percona cluster bootstrap |
 | `ih-openvpn` | OpenVPN certificate management |
 | `ih-plan` | Terraform plan helpers; `has-changes` says whether a saved plan has changes |
@@ -231,6 +231,20 @@ Entry points are registered in `setup.py` `console_scripts`.
   runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
   from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to
   `config.sh` only in `ACTIONS_RUNNER_INPUT_TOKEN`, never in argv or logs; SIGTERM unwinds the registration
+- `infrahouse_toolkit/config_drift/` — `ConfigDriftPullRequest`, behind `ih-github config-drift-pr` (IH-215): opens
+  an environment's drift pull request, or pushes an empty commit to the open one, as the GitHub App
+  `infrahouse-config-drift`, so that CI plans it (GitHub starts no workflow for what a job's `GITHUB_TOKEN` pushes).
+  The token comes from core's `GitHubAppTokenSource` and `KMSSigner` (the region is the alias ARN's), for the
+  repository only, with `contents`, `issues` and `pull_requests` write. The rest goes through GitHub's REST API with
+  PyGithub, with no checkout: a commit with its parent's tree and no author or committer (GitHub makes it the App's
+  bot's), the ref, the pull request, its label. An open pull request counts only if its head repository is this one,
+  not a fork; then the commit goes on its branch as a fast forward. Otherwise the commit goes on `--sha`, the branch
+  (`--branch` must be `config-drift/<name>`) is moved to it by force, and a pull request into `main` opens with the
+  label `config-drift`, which is checked before anything is pushed: github-control creates it. `DriftCheck` holds the
+  inputs and the run's URL. The token is in no output, log (PyGithub masks `Authorization` in its DEBUG log),
+  environment variable, argument, file or URL. Tests: `FakeGitHub` (`config_drift/tests/conftest.py`), GitHub's API
+  for one repository in memory through `responses`, with a fake token source; it patches out PyGithub's one-second
+  wait between writes
 
 ### Key Dependencies
 
