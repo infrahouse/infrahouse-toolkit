@@ -33,37 +33,44 @@
     through infrahouse-core's ``GitHubAppTokenSource`` and ``KMSSigner``: KMS signs the App's JWT, and the private key
     never leaves KMS. GitHub expires the token after an hour.
 
-    **Output.** One line on stdout: the token, and a newline. Nothing else is ever on stdout, with ``--debug`` too.
-    ``ih-github`` sends INFO log records to stdout; while this command runs they go to stderr, where the warnings and
-    errors are, whether the toolkit or a library logs them.
+    **Output.** One line on stdout: the token, and a newline. Nothing else is ever on stdout.
+
+    **Logs.** None. While the token is asked for, no log record is made: not by the toolkit and not by a library, at
+    any level, whatever a logger's own level or handlers. So ``--debug`` adds nothing to this command. ``ih-github``
+    sends INFO records to stdout, which is the token's alone here. And at DEBUG, PyGithub logs GitHub's answers, the
+    token among them, and botocore logs KMS's, the signature of the App's JWT among them.
 
     **The token** is on stdout and nowhere else: not on stderr, and in no log record, environment variable, argument
-    or file. At DEBUG, PyGithub logs GitHub's answers, the token among them, and botocore logs KMS's, the JWT's
-    signature among them. The command keeps both libraries' loggers above DEBUG, so ``--debug`` shows the other
-    loggers' DEBUG records only, on stderr.
+    or file.
 
-    **Failures** print nothing on stdout and one line on stderr, ``Error:`` and what failed, and exit 1:
+    **Failures** print nothing on stdout and one line on stderr, ``Error:`` and what failed, and exit 1. That line is
+    all of stderr, with ``--debug`` too:
 
     - KMS didn't sign the App's JWT: it refused to (the role may not sign with the key, the key is disabled), or it
       couldn't be called (no credentials, no connection).
     - The App has no installation in the organization.
-    - GitHub gave no token: it refused the App's JWT or the request for the token, or couldn't be reached. The line
-      has GitHub's status and message.
-    - GitHub's answer holds no token that can be printed: one of visible ASCII characters. What it holds instead is
-      never shown.
+    - GitHub gave no token: it refused the App's JWT or the request for the token, or didn't answer.
+    - GitHub's answers can't be used: one isn't what its API documents, or it holds no token of visible ASCII
+      characters.
+
+    The line is made of the command's own words and inputs, and of GitHub's HTTP status, a known error code of KMS's
+    or the name of an error's class. It never has text from GitHub's or AWS's answers, which no error of the command
+    holds or chains.
 
     A value of the wrong form, or a missing option, exits 2 before anything is signed or sent.
 """
 
+import json
+import logging
 import re
-import sys
-from logging import DEBUG, INFO, StreamHandler, getLogger
+from contextlib import contextmanager
+from typing import Iterator
 
 import click
+import requests
 from botocore.exceptions import BotoCoreError, ClientError
 from github import BadAttributeException, GithubException
-from infrahouse_core.github import GitHubAppTokenSource, KMSSigner
-from requests import RequestException
+from infrahouse_core.github import GitHubAppTokenSource, GitHubTokenSource, KMSSigner
 
 from infrahouse_toolkit.cli.ih_github.exceptions import (
     IHRunnerAppJWTNotSigned,
@@ -74,125 +81,224 @@ from infrahouse_toolkit.cli.ih_github.exceptions import (
 )
 from infrahouse_toolkit.cli.ih_github.params import KMS_KEY_ARN, ORGANIZATION
 
-LOG = getLogger(__name__)
 
-#: What the token may do: register and remove the organization's self-hosted runners. Nothing else, even if the App
-#: is later given more.
-PERMISSIONS = {"organization_self_hosted_runners": "write"}
-#: The loggers of the libraries that log HTTP bodies at DEBUG: PyGithub logs GitHub's answers, the installation token
-#: among them, and botocore logs KMS's, the signature of the App's JWT among them.
-BODY_LOGGERS = ("github", "botocore")
-#: A token that can be one line of stdout, and the value of a header: visible ASCII characters only.
-USABLE_TOKEN = re.compile(r"[!-~]+")
-
-
-def _github_answer(err: GithubException) -> str:
+class RunnerAppToken:  # pylint: disable=too-few-public-methods
     """
-    :param err: GitHub's refusal of a request, from PyGithub.
-    :return: The status GitHub answered with, and its message if it gave one: never the whole body of its answer.
-    """
-    message = err.data.get("message") if isinstance(err.data, dict) else None
-    return f"{err.status}: {message}" if isinstance(message, str) else str(err.status)
+    The installation token of the runner App, the GitHub App that registers and removes an organization's self-hosted
+    runners, for the App's installation in one organization.
 
+    :meth:`mint` asks GitHub for it with :attr:`PERMISSIONS` and for no repositories in particular, through
+    infrahouse-core's ``GitHubAppTokenSource`` and ``KMSSigner``: KMS signs the App's JWT, and the App's private key
+    never leaves KMS.
 
-def _installation_token(app_id: int, kms_key_arn: str, organization: str) -> str:
-    """
-    Get the installation token of the App's installation in an organization, with :data:`PERMISSIONS` and for no
-    repositories in particular, through infrahouse-core's ``GitHubAppTokenSource`` and ``KMSSigner``: the App's
-    private key never leaves KMS.
+    A runner with this token receives any job of the organization, so the token leaves :meth:`mint` as its return
+    value and in no other way:
+
+    - No log record is made while it runs. ``logging.disable()`` turns every call of every logger into nothing,
+      whatever the logger's level and handlers, a library's own handler among them. At DEBUG, PyGithub logs GitHub's
+      answers, the token among them, and botocore logs KMS's, the signature of the App's JWT among them.
+    - No error it raises has text from GitHub's or AWS's answers, in its message or in a cause: the message is made
+      here, of the constructor's arguments, an HTTP status, an error code in :attr:`KMS_ERROR_CODES` or the name of
+      an error's class, and the error under it isn't chained.
 
     :param app_id: The App's ID.
+    :type app_id: int
     :param kms_key_arn: The ARN of the KMS key that holds the App's private key, or of an alias of that key. The
-        key's region is the ARN's.
-    :param organization: The organization.
-    :return: The token: visible ASCII characters, so one line.
-    :raises IHRunnerAppJWTNotSigned: If KMS refused to sign the App's JWT, or botocore couldn't call it: no
-        credentials, no connection.
-    :raises IHRunnerAppNotInstalled: If the App has no installation in the organization.
-    :raises IHRunnerAppTokenNotGranted: If GitHub refused the App's JWT or the request for the token, or couldn't be
-        reached.
-    :raises IHRunnerAppTokenUnusable: If GitHub's answer holds no token of visible ASCII characters.
-    :raises RuntimeError: A subclass of it, such as ``NotImplementedError``: a bug, raised as it is.
+        ARN's fourth field is the key's region.
+    :type kms_key_arn: str
+    :param organization: The organization the App is installed in.
+    :type organization: str
     """
-    # KMS_KEY_ARN checked the form: arn:aws:kms:<region>:<account>:key/<key ID>, or ...:alias/<name>.
-    region = kms_key_arn.split(":")[3]
-    LOG.debug(
-        "Asking GitHub for an installation token of App %s in %s, with a JWT that KMS signs with %s in %s.",
-        app_id,
-        organization,
-        kms_key_arn,
-        region,
+
+    #: The error codes that ``kms:Sign`` documents, and those that every AWS API may answer with. An error's code is
+    #: in a message only if it is one of them: any other is text of AWS's answer.
+    KMS_ERROR_CODES = frozenset(
+        {
+            "AccessDeniedException",
+            "DependencyTimeoutException",
+            "DisabledException",
+            "DryRunOperationException",
+            "ExpiredTokenException",
+            "IncompleteSignature",
+            "InternalFailure",
+            "InvalidGrantTokenException",
+            "InvalidKeyUsageException",
+            "InvalidSignatureException",
+            "KMSInternalException",
+            "KMSInvalidStateException",
+            "KeyUnavailableException",
+            "NotFoundException",
+            "RequestExpired",
+            "ServiceUnavailable",
+            "ThrottlingException",
+            "UnrecognizedClientException",
+            "ValidationException",
+        }
     )
-    source = GitHubAppTokenSource(app_id, KMSSigner(kms_key_arn, region=region))
-    unusable = (
-        f"GitHub's answer to App {app_id}'s request for a token for {organization} holds no usable token: a token is"
-        " a string of visible ASCII characters. What it holds instead isn't shown."
+    #: What infrahouse-core and PyGithub raise for an answer of GitHub's that isn't JSON, or isn't of the shape that
+    #: GitHub's API documents: PyGithub checks an answer's shape with ``assert``, and its error for a token that isn't
+    #: a string is ``BadAttributeException``. :meth:`_ask` catches them around its one call of the token source, where
+    #: they are GitHub's failure; anywhere else such an error is a bug.
+    MALFORMED_ANSWER_ERRORS = (
+        AssertionError,
+        BadAttributeException,
+        json.JSONDecodeError,
+        requests.JSONDecodeError,
+        KeyError,
+        TypeError,
     )
-    # None of the errors below has a token in its message, BadAttributeException aside: a failed request has none
-    # to give, and infrahouse-core puts none in its own.
-    try:
-        token = source.installation_token(organization, permissions=PERMISSIONS)
-    except (BotoCoreError, ClientError) as err:
-        raise IHRunnerAppJWTNotSigned(
-            _one_line(f"KMS didn't sign the JWT of App {app_id} with {kms_key_arn}: {err}")
-        ) from err
-    except GithubException as err:
-        raise IHRunnerAppTokenNotGranted(
-            _one_line(f"GitHub refused App {app_id} a token for {organization}: it answered {_github_answer(err)}")
-        ) from err
-    except RequestException as err:
-        raise IHRunnerAppTokenNotGranted(
-            _one_line(f"GitHub gave App {app_id} no token for {organization}: {err}")
-        ) from err
-    except BadAttributeException:
-        # PyGithub's error for a token that isn't a string holds what GitHub sent instead: it isn't chained.
-        raise IHRunnerAppTokenUnusable(unusable) from None
-    except RuntimeError as err:
-        # infrahouse-core raises a plain RuntimeError when the App has no installation in the organization, and its
-        # message says so. Its subclasses (NotImplementedError, RecursionError) are bugs: they keep their traceback.
-        if type(err) is not RuntimeError:  # pylint: disable=unidiomatic-typecheck
-            raise
-        raise IHRunnerAppNotInstalled(_one_line(str(err))) from err
-    # PyGithub gives None for an answer without a token. Printed, it would be the token runnerd sends to GitHub.
-    if not isinstance(token, str) or not USABLE_TOKEN.fullmatch(token):
-        raise IHRunnerAppTokenUnusable(unusable)
-    return token
+    #: What the token may do: register and remove the organization's self-hosted runners. Nothing else, even if the
+    #: App is later given more.
+    PERMISSIONS = {"organization_self_hosted_runners": "write"}
+    #: A token that can be one line of stdout, and the value of a header: visible ASCII characters only.
+    USABLE_TOKEN = re.compile(r"[!-~]+")
 
+    def __init__(self, app_id: int, kms_key_arn: str, organization: str) -> None:
+        self._app_id = app_id
+        self._kms_key_arn = kms_key_arn
+        self._organization = organization
 
-def _keep_bodies_out_of_logs() -> None:
-    """
-    Keep the loggers of :data:`BODY_LOGGERS` above DEBUG, so that neither the token nor the JWT's signature is ever
-    in a log record, with ``--debug`` too. A logger that is above DEBUG already keeps its level.
+    # --- Public methods ---
 
-    The records come from the libraries' child loggers, ``github.Requester`` and ``botocore.parsers`` among them.
-    Those have no level of their own, so they take their parent's.
-    """
-    for name in BODY_LOGGERS:
-        logger = getLogger(name)
-        if logger.getEffectiveLevel() <= DEBUG:
-            logger.setLevel(INFO)
+    def mint(self) -> str:
+        """
+        Ask GitHub for a new token. No log record is made meanwhile.
 
+        :return: The token: visible ASCII characters, so one line. GitHub expires it after an hour.
+        :rtype: str
+        :raises IHRunnerAppJWTNotSigned: If KMS refused to sign the App's JWT, or botocore couldn't call it.
+        :raises IHRunnerAppNotInstalled: If the App has no installation in the organization.
+        :raises IHRunnerAppTokenNotGranted: If GitHub refused the App's JWT or the request for the token, or didn't
+            answer.
+        :raises IHRunnerAppTokenUnusable: If an answer of GitHub's isn't what its API documents, or holds no token
+            of visible ASCII characters.
+        :raises RuntimeError: A subclass of it, such as ``NotImplementedError``: a bug, raised as it is.
+        """
+        with self._no_logging():
+            token = self._ask()
+        # PyGithub gives None for an answer without a token. Printed, it would be the token runnerd sends to GitHub.
+        if not isinstance(token, str) or not self.USABLE_TOKEN.fullmatch(token):
+            raise IHRunnerAppTokenUnusable(
+                f"GitHub's answer to {self._request} holds no usable token: a token is a string of visible ASCII"
+                " characters. What it holds instead isn't shown."
+            )
+        return token
 
-def _keep_logs_off_stdout() -> None:
-    """
-    Send to stderr the log records that would go to stdout, which is the token's alone.
+    # --- Private properties ---
 
-    ``setup_logging()``, which the ``ih-github`` group calls, sends INFO records to stdout: the toolkit's, and the
-    libraries', such as PyGithub's of a request it retries. Its handlers are the root logger's, and no other logger
-    has a handler for stdout, so the root logger's handlers for stdout are pointed at stderr. They keep their levels,
-    filters and format: with and without ``--debug``, the same records are logged, all of them on stderr.
-    """
-    for handler in getLogger().handlers:
-        if isinstance(handler, StreamHandler) and handler.stream is sys.stdout:
-            handler.setStream(sys.stderr)
+    @property
+    def _request(self) -> str:
+        """
+        :return: What GitHub is asked for, for an error's message.
+        :rtype: str
+        """
+        return f"App {self._app_id}'s request for a token for {self._organization}"
 
+    @property
+    def _source(self) -> GitHubTokenSource:
+        """
+        :return: The App as a token source. KMS signs its JWTs with the key, in the region the key's ARN names.
+        :rtype: GitHubTokenSource
+        """
+        region = self._kms_key_arn.split(":")[3]
+        return GitHubAppTokenSource(self._app_id, KMSSigner(self._kms_key_arn, region=region))
 
-def _one_line(text: str) -> str:
-    """
-    :param text: An error's message, which may quote another's.
-    :return: The message on one line: each run of whitespace, line breaks among it, is one space.
-    """
-    return " ".join(text.split())
+    # --- Private methods ---
+
+    def _ask(self) -> object:
+        """
+        Ask the source for the token, and turn each way it can fail into the error that names it.
+
+        The errors under those hold text of GitHub's and AWS's answers: PyGithub's has GitHub's whole answer,
+        requests' the reason GitHub gave with a status, botocore's AWS's message, and PyGithub's error for a token
+        that isn't a string has what GitHub sent instead. So none is quoted, and none is chained.
+
+        :return: What the source gave as the token. It isn't checked yet.
+        :rtype: object
+        :raises IHRunnerAppJWTNotSigned: If KMS refused to sign the App's JWT, or botocore couldn't call it.
+        :raises IHRunnerAppNotInstalled: If the App has no installation in the organization.
+        :raises IHRunnerAppTokenNotGranted: If GitHub refused the App's JWT or the request for the token, or didn't
+            answer.
+        :raises IHRunnerAppTokenUnusable: If an answer of GitHub's isn't what its API documents.
+        :raises RuntimeError: A subclass of it, such as ``NotImplementedError``: a bug, raised as it is.
+        """
+        source = self._source
+        signing = f"KMS didn't sign the JWT of App {self._app_id} with {self._kms_key_arn}"
+        try:
+            return source.installation_token(self._organization, permissions=self.PERMISSIONS)
+        except ClientError as err:
+            raise IHRunnerAppJWTNotSigned(f"{signing}: {self._kms_error(err)}.") from None
+        except BotoCoreError as err:
+            raise IHRunnerAppJWTNotSigned(f"{signing}: botocore couldn't call it, {type(err).__name__}.") from None
+        except GithubException as err:
+            raise IHRunnerAppTokenNotGranted(self._refusal(err.status)) from None
+        except self.MALFORMED_ANSWER_ERRORS as err:
+            raise IHRunnerAppTokenUnusable(
+                f"GitHub's answers to {self._request} can't be used: one isn't what GitHub's API documents"
+                f" ({type(err).__name__}). What it holds isn't shown."
+            ) from None
+        except requests.HTTPError as err:
+            if err.response is None:
+                raise IHRunnerAppTokenNotGranted(self._unanswered(err)) from None
+            raise IHRunnerAppTokenNotGranted(self._refusal(err.response.status_code)) from None
+        except requests.RequestException as err:
+            raise IHRunnerAppTokenNotGranted(self._unanswered(err)) from None
+        except RuntimeError as err:
+            # infrahouse-core raises a plain RuntimeError when the App has no installation in the organization. Its
+            # subclasses (NotImplementedError, RecursionError) are bugs: they keep their traceback.
+            if type(err) is not RuntimeError:  # pylint: disable=unidiomatic-typecheck
+                raise
+            raise IHRunnerAppNotInstalled(
+                f"App {self._app_id} has no installation in the organization {self._organization}."
+            ) from None
+
+    def _kms_error(self, err: ClientError) -> str:
+        """
+        :param err: KMS's refusal, from botocore.
+        :type err: ClientError
+        :return: The error's code if it is one of :attr:`KMS_ERROR_CODES`. Otherwise words that say it isn't shown.
+        :rtype: str
+        """
+        code = err.response.get("Error", {}).get("Code")
+        if isinstance(code, str) and code in self.KMS_ERROR_CODES:
+            return code
+        return "an error whose code isn't one that kms:Sign documents, so it isn't shown"
+
+    @staticmethod
+    @contextmanager
+    def _no_logging() -> Iterator[None]:
+        """
+        Make no log record while the block runs, in any logger, at any level up to CRITICAL: a call of a logger does
+        nothing then, whatever the logger's own level, and whatever handlers it or its parents have. The earlier
+        setting is back afterwards.
+
+        :return: A context manager.
+        :rtype: Iterator[None]
+        """
+        earlier = logging.root.manager.disable
+        logging.disable(logging.CRITICAL)
+        try:
+            yield
+        finally:
+            logging.disable(earlier)
+
+    def _refusal(self, status: int) -> str:
+        """
+        :param status: The HTTP status GitHub answered with.
+        :type status: int
+        :return: The message of the error for a request that GitHub refused.
+        :rtype: str
+        """
+        return f"GitHub refused {self._request}: it answered HTTP {int(status)}."
+
+    def _unanswered(self, err: requests.RequestException) -> str:
+        """
+        :param err: requests' error for a request that got no answer.
+        :type err: requests.RequestException
+        :return: The message of the error for it, with the name of the error's class and none of its text.
+        :rtype: str
+        """
+        return f"GitHub didn't answer {self._request}: {type(err).__name__}."
 
 
 @click.command(name="runner-app-token", short_help="Print an installation token of the runner GitHub App.")
@@ -228,18 +334,17 @@ def cmd_runner_app_token(app_id: int, kms_key_arn: str, org: str) -> None:
         ih-github runner-app-token --app-id 123456 --org example-org \\
             --kms-key-arn arn:aws:kms:us-west-1:123456789012:alias/example
 
-    Log records never go to stdout here, INFO ones among them: they go to stderr. The token is in none of them, with
-    --debug too, and in no environment variable, argument or file.
+    Nothing is logged while the token is asked for, so --debug adds nothing here: ih-github logs INFO on stdout, and
+    the libraries log GitHub's answer, the token in it, at DEBUG. The token is on stdout only: in no log, environment
+    variable, argument or file.
 
     If it can't get the token, it prints nothing on stdout and one line on stderr that says what failed, and exits
-    1: KMS didn't sign the App's JWT, the App has no installation in --org, GitHub gave no token, or its answer holds
-    none that can be printed. A value of the wrong form exits 2 before anything is signed.
+    1: KMS didn't sign the App's JWT, the App has no installation in --org, GitHub gave no token, or its answers
+    can't be used. The line has no text from GitHub's or AWS's answers. A value of the wrong form exits 2 before
+    anything is signed.
     """
-    # First, before anything can be logged: stdout is the token's alone, and no log record holds the token.
-    _keep_logs_off_stdout()
-    _keep_bodies_out_of_logs()
     try:
-        token = _installation_token(app_id, kms_key_arn, org)
+        token = RunnerAppToken(app_id, kms_key_arn, org).mint()
     except IHRunnerAppTokenError as err:
         raise click.ClickException(str(err)) from err
     click.echo(token)

@@ -16,7 +16,8 @@ class IHVariableNotFound(IHGithubError):
 class IHRunnerAppTokenError(IHGithubError):
     """
     ``ih-github runner-app-token`` got no installation token of the runner App. The message says what failed, on one
-    line, and never holds a token.
+    line. It holds no token and no text from GitHub's or AWS's answers, and the error under it isn't chained: that
+    one can hold both.
     """
 
 
@@ -29,8 +30,11 @@ class IHRunnerAppNotInstalled(IHRunnerAppTokenError):
 
 
 class IHRunnerAppTokenNotGranted(IHRunnerAppTokenError):
-    """GitHub gave no token: it refused the App's JWT or the request for the token, or couldn't be reached."""
+    """GitHub gave no token: it refused the App's JWT or the request for the token, or didn't answer."""
 
 
 class IHRunnerAppTokenUnusable(IHRunnerAppTokenError):
-    """GitHub's answer holds no token that can be printed: none, or one that isn't visible ASCII characters."""
+    """
+    GitHub's answers can't be used: one isn't what its API documents, or it holds no token of visible ASCII
+    characters.
+    """

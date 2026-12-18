@@ -2,36 +2,50 @@
 Tests for ``ih-github runner-app-token`` (SEC-94), through click's runner, with the real ``setup_logging()``.
 
 The token source is a stub, :class:`FakeTokenSource`, or infrahouse-core's own against a fake of GitHub's App API,
-:class:`FakeGitHubApp`, with a fake signer in KMS's place. One test runs the command in a process of its own.
+:class:`FakeGitHubApp`, with a fake signer in KMS's place. Some tests run the command in a process of its own.
 
 Nothing here reaches GitHub or AWS. Every value that looks like a credential is fake, and the AWS account in the ARNs
 is AWS's documented example account.
 """
 
+import contextlib
 import inspect
 import json
 import logging
 import re
 import subprocess
 import sys
+import traceback
 from importlib import import_module
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Type
 from unittest import mock
 from urllib.parse import urlsplit
 
 import pytest
+import requests
 import responses
-from botocore.exceptions import ClientError, NoCredentialsError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    EndpointConnectionError,
+    NoCredentialsError,
+)
 from click.testing import CliRunner, Result
-from github import GithubException
+from github import BadAttributeException, GithubException
 from infrahouse_core.github import GitHubTokenSource
-from requests import ConnectionError as RequestsConnectionError
-from requests import HTTPError
 
 from infrahouse_toolkit.cli.ih_github import ih_github
+from infrahouse_toolkit.cli.ih_github.exceptions import (
+    IHRunnerAppJWTNotSigned,
+    IHRunnerAppNotInstalled,
+    IHRunnerAppTokenError,
+    IHRunnerAppTokenNotGranted,
+    IHRunnerAppTokenUnusable,
+)
 
 #: A fake installation token. Long and unique, so that a search for it can't match by accident, and not shaped like a
-#: real one (``ghs_...``), so that no secret scanner takes it for one.
+#: real one (``ghs_...``), so that no secret scanner takes it for one. The tests also put it in every text of GitHub's
+#: and AWS's answers that a failure could show.
 SENTINEL_TOKEN = "fake-installation-token-sentinel-3c9e1a7b5d2f4086"
 
 APP_ID = 123456
@@ -39,91 +53,67 @@ ORGANIZATION = "example-org"
 KMS_KEY_ARN = "arn:aws:kms:us-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"
 KMS_MULTI_REGION_KEY_ARN = "arn:aws:kms:us-east-2:123456789012:key/mrk-1234abcd12ab34cd56ef1234567890ab"
 KMS_ALIAS_ARN = "arn:aws:kms:eu-central-1:123456789012:alias/github-app-example"
+#: An alias's ARN whose alias name, ``alias/`` included, has the 256 characters that KMS allows at most.
+KMS_LONGEST_ALIAS_ARN = f"arn:aws:kms:ap-southeast-2:123456789012:alias/{'a' * 250}"
 #: The one permission the token is requested with.
 PERMISSIONS = {"organization_self_hosted_runners": "write"}
 
 #: A fake signature of the App's JWT, as KMS would return it. Unique, like :data:`SENTINEL_TOKEN`.
 SENTINEL_SIGNATURE = "fake-kms-signature-sentinel-8d2b6f4a1c9e7035"
-#: INFO records that a noisy token source logs: one of the toolkit, and PyGithub's of a request it retries.
+#: Records that a noisy token source logs: an INFO one of the toolkit, PyGithub's INFO one of a request it retries,
+#: and urllib3's WARNING one of a connection it retries.
 TOOLKIT_INFO = "An INFO record of the toolkit."
 LIBRARY_INFO = "Request GET /app/installations failed with 502: Bad Gateway"
-#: The start of the command's own DEBUG record.
-COMMAND_DEBUG = "Asking GitHub for an installation token"
+LIBRARY_WARNING = "Retrying (Retry(total=4)) after connection broken by 'ReadTimeoutError': /app/installations"
+#: The loggers that the libraries log answers on at DEBUG, and their parents. The ``logs`` fixture sets each of them
+#: to DEBUG itself: a child's own level counts, whatever its parent's.
+ANSWER_LOGGERS = ("botocore", "botocore.parsers", "github", "github.Requester")
 
 API = "https://api.github.com"
 #: The App JWT that :class:`FakeSigner` signs, and the App's installation in :data:`ORGANIZATION`.
 FAKE_JWT = "fake-header.fake-payload.fake-signature"
 INSTALLATION_ID = 42
-INSTALLATIONS_PATH = "/app/installations"
-INSTALLATION_PATH = f"{INSTALLATIONS_PATH}/{INSTALLATION_ID}"
-TOKEN_PATH = f"{INSTALLATION_PATH}/access_tokens"
+#: The requests of the App: for its installations, for one installation, and for an installation's token.
+INSTALLATIONS = ("GET", "/app/installations")
+INSTALLATION = ("GET", f"/app/installations/{INSTALLATION_ID}")
+TOKEN = ("POST", f"/app/installations/{INSTALLATION_ID}/access_tokens")
 
-#: KMS's refusal of a role that may not sign with the key.
-KMS_REFUSAL = (
-    "User: arn:aws:sts::123456789012:assumed-role/example-host/i-0123456789abcdef0 is not authorized to perform: "
-    f"kms:Sign on resource: {KMS_KEY_ARN} because no identity-based policy allows the kms:Sign action"
-)
-#: The start of the error for a JWT that wasn't signed, and of the two for a token that GitHub didn't grant.
+#: The command's line for each failure. Each is made of the command's own words and inputs.
+REQUEST = f"App {APP_ID}'s request for a token for {ORGANIZATION}"
 NOT_SIGNED = f"KMS didn't sign the JWT of App {APP_ID} with {KMS_KEY_ARN}"
-REFUSED = f"GitHub refused App {APP_ID} a token for {ORGANIZATION}: it answered"
-NOT_GRANTED = f"GitHub gave App {APP_ID} no token for {ORGANIZATION}"
-#: infrahouse-core's error for an App with no installation in the organization, which is the command's too.
-NOT_INSTALLED = f"Could not find installation of {APP_ID} in organization {ORGANIZATION}"
-#: The error for an answer of GitHub's without a token that can be printed. It never shows what the answer held.
+UNKNOWN_KMS_ERROR = f"{NOT_SIGNED}: an error whose code isn't one that kms:Sign documents, so it isn't shown."
+NOT_INSTALLED = f"App {APP_ID} has no installation in the organization {ORGANIZATION}."
+REFUSED = f"GitHub refused {REQUEST}: it answered HTTP"
+UNANSWERED = f"GitHub didn't answer {REQUEST}"
+#: ``MALFORMED.format(name)`` is the line for an answer that raised the error of that class's name.
+MALFORMED = (
+    f"GitHub's answers to {REQUEST} can't be used: one isn't what GitHub's API documents ({{}}). What it holds isn't"
+    " shown."
+)
 UNUSABLE = (
-    f"GitHub's answer to App {APP_ID}'s request for a token for {ORGANIZATION} holds no usable token: a token is a "
-    "string of visible ASCII characters. What it holds instead isn't shown."
+    f"GitHub's answer to {REQUEST} holds no usable token: a token is a string of visible ASCII characters. What it"
+    " holds instead isn't shown."
 )
 
-#: A program that runs the command with ``arguments`` as ``ih-github`` does, with the token source a noisy
-#: :class:`FakeTokenSource`.
+#: A program that runs the command in a process as ``ih-github`` does, with the token source a noisy
+#: :class:`FakeTokenSource` that fails if ``fail`` is set. Like PyGithub up to 2.10 when it is imported, it gives the
+#: ``github`` logger a handler of its own for stderr; and it sets :data:`ANSWER_LOGGERS` to DEBUG.
 PROGRAM = """
+import logging
 from unittest import mock
 
-from infrahouse_toolkit.cli.ih_github import ih_github
-from infrahouse_toolkit.cli.ih_github.tests.test_cmd_runner_app_token import CMD, FakeTokenSource
+from botocore.exceptions import NoCredentialsError
 
-with mock.patch.object(CMD, "KMSSigner"), mock.patch.object(
-    CMD, "GitHubAppTokenSource", return_value=FakeTokenSource(noisy=True)
-):
+from infrahouse_toolkit.cli.ih_github import ih_github
+from infrahouse_toolkit.cli.ih_github.tests.test_cmd_runner_app_token import ANSWER_LOGGERS, CMD, FakeTokenSource
+
+logging.getLogger("github").addHandler(logging.StreamHandler())
+for name in ANSWER_LOGGERS:
+    logging.getLogger(name).setLevel(logging.DEBUG)
+source = FakeTokenSource(noisy=True, error=NoCredentialsError() if {fail!r} else None)
+with mock.patch.object(CMD, "KMSSigner"), mock.patch.object(CMD, "GitHubAppTokenSource", return_value=source):
     ih_github({arguments!r})
 """
-
-#: What a token source can fail with, as infrahouse-core's GitHubAppTokenSource documents it, and the command's one
-#: line about each.
-FAILURES = {
-    "kms-refused": (
-        ClientError({"Error": {"Code": "AccessDeniedException", "Message": KMS_REFUSAL}}, "Sign"),
-        f"{NOT_SIGNED}: An error occurred (AccessDeniedException) when calling the Sign operation: {KMS_REFUSAL}",
-    ),
-    "kms-key-disabled": (
-        ClientError({"Error": {"Code": "DisabledException", "Message": f"{KMS_KEY_ARN}\nis disabled.\n"}}, "Sign"),
-        f"{NOT_SIGNED}: An error occurred (DisabledException) when calling the Sign operation: {KMS_KEY_ARN} is"
-        " disabled.",
-    ),
-    "no-credentials": (NoCredentialsError(), f"{NOT_SIGNED}: Unable to locate credentials"),
-    "not-installed": (RuntimeError(NOT_INSTALLED), NOT_INSTALLED),
-    "jwt-refused": (
-        GithubException(
-            401,
-            {"message": "A JSON web token could not be decoded", "documentation_url": "https://docs.github.com/rest"},
-        ),
-        f"{REFUSED} 401: A JSON web token could not be decoded",
-    ),
-    "token-refused": (
-        GithubException(422, {"message": "The permissions requested are not granted to this installation."}),
-        f"{REFUSED} 422: The permissions requested are not granted to this installation.",
-    ),
-    "refused-without-a-message": (GithubException(502, "<html>Bad Gateway</html>"), f"{REFUSED} 502"),
-    "installation-not-read": (
-        HTTPError(f"404 Client Error: Not Found for url: {API}{INSTALLATION_PATH}"),
-        f"{NOT_GRANTED}: 404 Client Error: Not Found for url: {API}{INSTALLATION_PATH}",
-    ),
-    "github-unreachable": (
-        RequestsConnectionError("HTTPSConnectionPool(host='api.github.com', port=443): Max retries exceeded"),
-        f"{NOT_GRANTED}: HTTPSConnectionPool(host='api.github.com', port=443): Max retries exceeded",
-    ),
-}
 
 #: The command's module. mock.patch() can't find it by name: ih_github's attributes are the click commands.
 CMD = import_module("infrahouse_toolkit.cli.ih_github.cmd_runner_app_token")
@@ -131,28 +121,162 @@ CMD = import_module("infrahouse_toolkit.cli.ih_github.cmd_runner_app_token")
 GROUP = import_module("infrahouse_toolkit.cli.ih_github")
 
 
+class AnswerError:
+    """
+    Makes the errors that the libraries under the token source raise for an answer of GitHub's or AWS's, each with
+    :data:`SENTINEL_TOKEN` in every text that comes from the answer.
+    """
+
+    @staticmethod
+    def github(status: int) -> GithubException:
+        """
+        :param status: The HTTP status of GitHub's answer.
+        :return: PyGithub's error for a request that GitHub refused, with the answer's body.
+        """
+        return GithubException(status, {"message": f"Refused: {SENTINEL_TOKEN}", "token": SENTINEL_TOKEN})
+
+    @staticmethod
+    def http(status: int) -> requests.HTTPError:
+        """
+        :param status: The HTTP status of GitHub's answer.
+        :return: requests' error for it, as ``raise_for_status()`` makes it: with the answer and its reason.
+        """
+        response = requests.Response()
+        response.status_code = status
+        response.reason = SENTINEL_TOKEN
+        return requests.HTTPError(f"{status} Client Error: {SENTINEL_TOKEN} for url: {API}", response=response)
+
+    @staticmethod
+    def kms(code: str) -> ClientError:
+        """
+        :param code: The error's code in KMS's answer.
+        :return: botocore's error for a signature that KMS refused, with the answer's message.
+        """
+        return ClientError({"Error": {"Code": code, "Message": f"Refused:\n{SENTINEL_TOKEN}"}}, "Sign")
+
+
+#: What a token source can fail with, the error that names the failure, and the command's line for it.
+FAILURES: Dict[str, Tuple[Exception, Type[IHRunnerAppTokenError], str]] = {
+    "kms-refused": (
+        AnswerError.kms("AccessDeniedException"),
+        IHRunnerAppJWTNotSigned,
+        f"{NOT_SIGNED}: AccessDeniedException.",
+    ),
+    "kms-key-disabled": (
+        AnswerError.kms("DisabledException"),
+        IHRunnerAppJWTNotSigned,
+        f"{NOT_SIGNED}: DisabledException.",
+    ),
+    "kms-error-unknown": (AnswerError.kms(SENTINEL_TOKEN), IHRunnerAppJWTNotSigned, UNKNOWN_KMS_ERROR),
+    "kms-error-without-a-code": (ClientError({}, "Sign"), IHRunnerAppJWTNotSigned, UNKNOWN_KMS_ERROR),
+    "no-credentials": (
+        NoCredentialsError(),
+        IHRunnerAppJWTNotSigned,
+        f"{NOT_SIGNED}: botocore couldn't call it, NoCredentialsError.",
+    ),
+    "kms-unreachable": (
+        EndpointConnectionError(endpoint_url=f"https://kms.us-west-1.amazonaws.com/{SENTINEL_TOKEN}"),
+        IHRunnerAppJWTNotSigned,
+        f"{NOT_SIGNED}: botocore couldn't call it, EndpointConnectionError.",
+    ),
+    "botocore-error": (
+        BotoCoreError(msg=SENTINEL_TOKEN),
+        IHRunnerAppJWTNotSigned,
+        f"{NOT_SIGNED}: botocore couldn't call it, BotoCoreError.",
+    ),
+    "not-installed": (RuntimeError(f"No installation: {SENTINEL_TOKEN}"), IHRunnerAppNotInstalled, NOT_INSTALLED),
+    "jwt-refused": (AnswerError.github(401), IHRunnerAppTokenNotGranted, f"{REFUSED} 401."),
+    "token-refused": (AnswerError.github(422), IHRunnerAppTokenNotGranted, f"{REFUSED} 422."),
+    "installation-not-read": (AnswerError.http(404), IHRunnerAppTokenNotGranted, f"{REFUSED} 404."),
+    "http-error-without-an-answer": (
+        requests.HTTPError(SENTINEL_TOKEN),
+        IHRunnerAppTokenNotGranted,
+        f"{UNANSWERED}: HTTPError.",
+    ),
+    "github-unreachable": (
+        requests.ConnectionError(f"HTTPSConnectionPool(host='api.github.com', port=443): {SENTINEL_TOKEN}"),
+        IHRunnerAppTokenNotGranted,
+        f"{UNANSWERED}: ConnectionError.",
+    ),
+    "github-slow": (requests.ReadTimeout(SENTINEL_TOKEN), IHRunnerAppTokenNotGranted, f"{UNANSWERED}: ReadTimeout."),
+    "answer-not-json": (
+        json.JSONDecodeError("Expecting value", f'{{"token": "{SENTINEL_TOKEN}"', 0),
+        IHRunnerAppTokenUnusable,
+        MALFORMED.format("JSONDecodeError"),
+    ),
+    "answer-not-json-to-requests": (
+        requests.JSONDecodeError("Expecting value", f"<html>{SENTINEL_TOKEN}</html>", 0),
+        IHRunnerAppTokenUnusable,
+        MALFORMED.format("JSONDecodeError"),
+    ),
+    "answer-without-a-key": (KeyError(SENTINEL_TOKEN), IHRunnerAppTokenUnusable, MALFORMED.format("KeyError")),
+    "answer-of-another-type": (TypeError(SENTINEL_TOKEN), IHRunnerAppTokenUnusable, MALFORMED.format("TypeError")),
+    "answer-of-another-shape": (
+        AssertionError(SENTINEL_TOKEN),
+        IHRunnerAppTokenUnusable,
+        MALFORMED.format("AssertionError"),
+    ),
+    "token-not-a-string": (
+        BadAttributeException([SENTINEL_TOKEN], str, None),
+        IHRunnerAppTokenUnusable,
+        MALFORMED.format("BadAttributeException"),
+    ),
+}
+
+#: What GitHub's App API can answer with, as an attribute of :class:`FakeGitHubApp` and its value, and the command's
+#: line for what infrahouse-core's GitHubAppTokenSource and PyGithub make of it.
+GITHUB_FAILURES: Dict[str, Tuple[str, Any, str]] = {
+    "not-installed": ("organization", "another-org", NOT_INSTALLED),
+    "jwt-refused": ("refusals", {INSTALLATIONS: 401}, f"{REFUSED} 401."),
+    "installation-not-read": ("refusals", {INSTALLATION: 404}, f"{REFUSED} 404."),
+    "token-refused": ("refusals", {TOKEN: 422}, f"{REFUSED} 422."),
+    "no-token": ("bodies", {TOKEN: "{}"}, UNUSABLE),
+    "token-in-a-list": ("bodies", {TOKEN: f'["{SENTINEL_TOKEN}"]'}, UNUSABLE),
+    "token-not-a-string": (
+        "bodies",
+        {TOKEN: f'{{"token": ["{SENTINEL_TOKEN}"]}}'},
+        MALFORMED.format("BadAttributeException"),
+    ),
+    "token-answer-not-json": ("bodies", {TOKEN: f'{{"token": "{SENTINEL_TOKEN}"'}, MALFORMED.format("JSONDecodeError")),
+    "token-answer-empty": ("bodies", {TOKEN: ""}, MALFORMED.format("TypeError")),
+    "installation-without-an-account": ("bodies", {INSTALLATION: "{}"}, MALFORMED.format("KeyError")),
+    "installation-not-json": (
+        "bodies",
+        {INSTALLATION: f"<html>{SENTINEL_TOKEN}</html>"},
+        MALFORMED.format("JSONDecodeError"),
+    ),
+    "installations-not-json": ("bodies", {INSTALLATIONS: "{"}, MALFORMED.format("JSONDecodeError")),
+    "installations-not-a-list": (
+        "bodies",
+        {INSTALLATIONS: f'"{SENTINEL_TOKEN}"'},
+        MALFORMED.format("AssertionError"),
+    ),
+    "installations-of-numbers": ("bodies", {INSTALLATIONS: "[5]"}, MALFORMED.format("TypeError")),
+}
+
+
 class FakeGitHubApp:
     """
-    GitHub's REST API for a GitHub App with one installation, in :data:`ORGANIZATION`, in memory: as much of it as
-    infrahouse-core's ``GitHubAppTokenSource`` uses. It answers through :mod:`responses`, so PyGithub's own requests
-    reach it, and only the requests made with :data:`FAKE_JWT`.
+    GitHub's REST API for a GitHub App with one installation, in memory: as much of it as infrahouse-core's
+    ``GitHubAppTokenSource`` uses. It answers through :mod:`responses`, so PyGithub's own requests reach it, and only
+    the requests made with :data:`FAKE_JWT`.
 
     It grants :data:`SENTINEL_TOKEN` with the permissions requested, plus ``metadata: read``, as GitHub does.
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         #: The bodies of the requests for an installation token.
         self.token_requests: List[Any] = []
         #: The organization the App is installed in. Tests may set another.
         self.organization = ORGANIZATION
-        #: Its answer to a request for a token, without the permissions. Tests may change it.
-        self.token_answer: Dict[str, Any] = {
-            "token": SENTINEL_TOKEN,
-            "expires_at": "2026-12-18T03:00:00Z",
-            "repository_selection": "all",
-        }
-        #: The requests it refuses, by method and path, and the status and message it answers each with.
-        self.refusals: Dict[Tuple[str, str], Tuple[int, str]] = {}
+        #: The requests it refuses, by method and path, and the status it answers each with. The refusal's message
+        #: is :data:`SENTINEL_TOKEN`.
+        self.refusals: Dict[Tuple[str, str], int] = {}
+        #: The bodies it answers with as they are, by method and path, in place of its own: answers that aren't what
+        #: GitHub's API documents.
+        self.bodies: Dict[Tuple[str, str], str] = {}
+
+    # --- Public methods ---
 
     def register(self, requests_mock: responses.RequestsMock) -> None:
         """
@@ -164,33 +288,52 @@ class FakeGitHubApp:
             # PyGithub names the port: https://api.github.com:443/...
             requests_mock.add_callback(method, re.compile(rf"{re.escape(API)}(:443)?/.*"), callback=self._answer)
 
-    def _answer(self, request) -> Tuple[int, dict, str]:
-        path = urlsplit(request.url).path
+    # --- Private methods ---
+
+    def _answer(self, request: requests.PreparedRequest) -> Tuple[int, Dict[str, str], str]:
+        """
+        :param request: A request to GitHub's API.
+        :return: The answer's status, headers and body.
+        """
+        asked = (str(request.method), urlsplit(request.url).path)
         if request.headers.get("Authorization") != f"Bearer {FAKE_JWT}":
             return self._json(401, {"message": "A JSON web token could not be decoded"})
-        if (request.method, path) in self.refusals:
-            status, message = self.refusals[(request.method, path)]
-            return self._json(status, {"message": message, "documentation_url": "https://docs.github.com/rest"})
+        if asked in self.refusals:
+            return self._json(self.refusals[asked], {"message": SENTINEL_TOKEN, "token": SENTINEL_TOKEN})
+        if asked == TOKEN:
+            self.token_requests.append(json.loads(request.body or "null"))
+        if asked in self.bodies:
+            return (201 if asked == TOKEN else 200), {"Content-Type": "application/json"}, self.bodies[asked]
         installation = {"id": INSTALLATION_ID, "target_type": "Organization", "account": {"login": self.organization}}
-        if (request.method, path) == ("GET", INSTALLATIONS_PATH):
+        if asked == INSTALLATIONS:
             return self._json(200, [installation])
-        if (request.method, path) == ("GET", INSTALLATION_PATH):
+        if asked == INSTALLATION:
             return self._json(200, installation)
-        if (request.method, path) == ("POST", TOKEN_PATH):
-            body = json.loads(request.body)
-            self.token_requests.append(body)
-            return self._json(201, {**self.token_answer, "permissions": {**body["permissions"], "metadata": "read"}})
+        if asked == TOKEN:
+            answer = {
+                "token": SENTINEL_TOKEN,
+                "expires_at": "2026-12-18T03:00:00Z",
+                "permissions": {**self.token_requests[-1]["permissions"], "metadata": "read"},
+                "repository_selection": "all",
+            }
+            return self._json(201, answer)
         return self._json(404, {"message": "Not Found"})
 
     @staticmethod
-    def _json(status: int, data: Any) -> Tuple[int, dict, str]:
+    def _json(status: int, data: Any) -> Tuple[int, Dict[str, str], str]:
+        """
+        :param status: An answer's HTTP status.
+        :param data: Its body, to be written as JSON.
+        :return: The answer's status, headers and body.
+        """
         return status, {"Content-Type": "application/json"}, json.dumps(data)
 
 
 class FakeSigner:
     """A JWT signer, in KMSSigner's place, that signs every payload as :data:`FAKE_JWT`."""
 
-    def __init__(self):
+    def __init__(self) -> None:
+        #: The payloads it signed.
         self.payloads: List[dict] = []
 
     def sign(self, payload: dict) -> str:
@@ -207,16 +350,17 @@ class FakeTokenSource(GitHubTokenSource):
     A token source, in GitHubAppTokenSource's place, that returns ``token`` or raises ``error``, and records what it
     was asked for.
 
-    With ``noisy``, it first logs as the libraries under GitHubAppTokenSource can: at DEBUG, GitHub's answer with
-    the token, as PyGithub logs it, and KMS's with the signature, as botocore logs it; at INFO, a record of the
-    toolkit and PyGithub's of a request it retries.
+    With ``noisy``, it first logs as the libraries under GitHubAppTokenSource can. At DEBUG: GitHub's answer with
+    the token, as PyGithub logs it, and KMS's with the signature, as botocore logs it. At INFO: a record of the
+    toolkit, and PyGithub's of a request it retries. At WARNING: urllib3's of a connection it retries.
 
     :param token: The token it returns. Tests may set another, of any type.
     :param error: The exception it raises instead. Tests may set it later.
     :param noisy: Whether it logs. Tests may set it later.
     """
 
-    def __init__(self, token: object = SENTINEL_TOKEN, error: Optional[Exception] = None, noisy: bool = False):
+    def __init__(self, token: object = SENTINEL_TOKEN, error: Optional[Exception] = None, noisy: bool = False) -> None:
+        #: What it was asked for, a call at a time.
         self.requests: List[dict] = []
         self.token = token
         self.error = error
@@ -225,6 +369,13 @@ class FakeTokenSource(GitHubTokenSource):
     def installation_token(
         self, github_org_name: str, permissions: Optional[dict] = None, repositories: Optional[List[str]] = None
     ) -> str:
+        """
+        :param github_org_name: The organization.
+        :param permissions: The permissions asked for.
+        :param repositories: The repositories asked for.
+        :return: The token it was made with.
+        :raises Exception: The error it was made with, if any.
+        """
         self.requests.append(
             {"github_org_name": github_org_name, "permissions": permissions, "repositories": repositories}
         )
@@ -234,26 +385,115 @@ class FakeTokenSource(GitHubTokenSource):
                 logging.getLogger(name).debug('POST %s/app/installations ==> 201 {"token": "%s"}', API, self.token)
             logging.getLogger("github.GithubRetry").info(LIBRARY_INFO)
             logging.getLogger("infrahouse_toolkit.cli").info(TOOLKIT_INFO)
+            logging.getLogger("urllib3.connectionpool").warning(LIBRARY_WARNING)
         if self.error is not None:
             raise self.error
-        return self.token
+        return self.token  # type: ignore[return-value]
 
 
 class RecordList(logging.Handler):
     """A log handler that keeps every record it gets."""
 
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(logging.DEBUG)
+        #: The records, in order.
         self.records: List[logging.LogRecord] = []
+
+    # --- Public properties ---
 
     @property
     def text(self) -> str:
-        """Every record, formatted with its exception and stack, if any."""
+        """
+        :return: Every record, formatted with its exception and stack, if any.
+        """
         formatter = logging.Formatter("%(name)s %(levelname)s %(message)s")
         return "\n".join(formatter.format(record) for record in self.records)
 
+    # --- Public methods ---
+
     def emit(self, record: logging.LogRecord) -> None:
+        """
+        :param record: A log record, to keep.
+        """
         self.records.append(record)
+
+
+class CommandLine:
+    """
+    ``ih-github [--debug] runner-app-token --app-id APP_ID --kms-key-arn KMS_KEY_ARN --org ORGANIZATION``, run
+    through click's runner, which keeps stdout and stderr apart. ``setup_logging()`` is the real one: see the
+    ``logs`` fixture.
+
+    ``KMSSigner`` is mocked in the command, as :attr:`signer_class`: it makes a :class:`FakeSigner`. So is
+    ``GitHubAppTokenSource``, as :attr:`source_class`, which makes the fake token source, unless a run asks for the
+    real one: then infrahouse-core's mints the token, from the fake GitHub App API.
+
+    :param token_source: The fake token source.
+    :param logs: The log records of the runs.
+    """
+
+    def __init__(self, token_source: FakeTokenSource, logs: RecordList) -> None:
+        #: The mocks of the last run's ``KMSSigner`` and ``GitHubAppTokenSource``.
+        self.signer_class = mock.Mock()
+        self.source_class = mock.Mock()
+        self._token_source = token_source
+        self._logs = logs
+
+    # --- Public methods ---
+
+    def assert_failed(self, result: Result, line: str) -> None:
+        """
+        Assert that a run failed with ``line``: exit 1, nothing on stdout, and stderr is that one line, ``Error:``
+        and ``line``, and nothing else. No log record was made, by any logger at any level, and the token is in no
+        output.
+
+        :param result: The run's result.
+        :param line: What the command says failed.
+        """
+        assert result.exit_code == 1, result.output
+        assert result.stdout == ""
+        assert result.stderr == f"Error: {line}\n"
+        assert SENTINEL_TOKEN not in result.stderr
+        assert self._logs.records == []
+
+    def assert_token_alone(self, result: Result) -> None:
+        """
+        Assert that a run printed the token and nothing else: exit 0, stdout is the token and a newline, stderr is
+        empty, and no log record was made, by any logger at any level.
+
+        :param result: The run's result.
+        """
+        assert result.exit_code == 0, result.output
+        assert result.stdout == f"{SENTINEL_TOKEN}\n"
+        assert result.stderr == ""
+        assert self._logs.records == []
+
+    def run(self, debug: bool = False, real_token_source: bool = False, **replaced: Optional[str]) -> Result:
+        """
+        Run the command.
+
+        :param debug: Whether to give ``ih-github`` ``--debug``.
+        :param real_token_source: Whether infrahouse-core's GitHubAppTokenSource mints the token, not the fake one.
+        :param replaced: Another value for an option, ``kms_key_arn="..."``, or ``None`` to leave the option out,
+            ``org=None``.
+        :return: The run's result.
+        """
+        options = {"app_id": str(APP_ID), "kms_key_arn": KMS_KEY_ARN, "org": ORGANIZATION, **replaced}
+        arguments = [*(["--debug"] if debug else []), "runner-app-token"]
+        for name, value in options.items():
+            if value is not None:
+                arguments += [f"--{name.replace('_', '-')}", value]
+        # Click 8.1 mixes stderr into stdout unless mix_stderr=False; click 8.2 removed the argument and keeps
+        # them apart.
+        split = {"mix_stderr": False} if "mix_stderr" in inspect.signature(CliRunner.__init__).parameters else {}
+        signer_patch = mock.patch.object(CMD, "KMSSigner", return_value=FakeSigner())
+        source_patch = (
+            mock.patch.object(CMD, "GitHubAppTokenSource", wraps=CMD.GitHubAppTokenSource)
+            if real_token_source
+            else mock.patch.object(CMD, "GitHubAppTokenSource", return_value=self._token_source)
+        )
+        with signer_patch as self.signer_class, source_patch as self.source_class:
+            return CliRunner(**split).invoke(ih_github, arguments)
 
 
 @pytest.fixture(name="token_source")
@@ -278,84 +518,68 @@ def _github_app() -> Iterator[FakeGitHubApp]:
 @pytest.fixture(name="logs")
 def _logs() -> Iterator[RecordList]:
     """
-    The log records of a command run with the real ``setup_logging()``: it is called as the group calls it, and then
-    a :class:`RecordList` is added to the root logger.
+    The log records of a command run with the real ``setup_logging()``, in the worst state of the loggers that the
+    command can meet. After ``setup_logging()``, called as the group calls it:
 
-    As the worst the command can meet, PyGithub's and botocore's loggers are then at DEBUG. PyGithub 2.11 leaves its
-    logger's level to the root logger, which ``setup_logging()`` sets to DEBUG; earlier releases set it to INFO when
-    imported. ``setup_logging()`` keeps botocore's above DEBUG only for a caller that doesn't ask for
-    ``debug_botocore``.
+    - a :class:`RecordList` is on the root logger, which every record reaches;
+    - each of :data:`ANSWER_LOGGERS` is at DEBUG itself, so the level of a parent doesn't count;
+    - the ``github`` logger has a handler of its own for stderr, as PyGithub up to 2.10 gives it when imported. It
+      writes on the run's stderr, whatever the root logger's handlers do.
 
-    The root logger's handlers and level, and those two loggers' levels, are restored afterwards.
+    The handlers and levels are restored afterwards.
     """
     records = RecordList()
-    root = logging.getLogger()
-    libraries = [logging.getLogger(name) for name in ("botocore", "github")]
-    saved = (list(root.handlers), root.level, [library.level for library in libraries])
+    root, library = logging.getLogger(), logging.getLogger("github")
+    loggers = [logging.getLogger(name) for name in ANSWER_LOGGERS]
+    saved = (list(root.handlers), root.level, list(library.handlers), [logger.level for logger in loggers])
     real_setup_logging = GROUP.setup_logging
 
-    def _setup_logging(**kwargs):
+    def _setup_logging(**kwargs: Any) -> None:
+        """
+        :param kwargs: ``setup_logging()``'s arguments.
+        """
         real_setup_logging(**kwargs)
-        for library in libraries:
-            library.setLevel(logging.DEBUG)
         root.addHandler(records)
+        for logger in loggers:
+            logger.setLevel(logging.DEBUG)
+        library.addHandler(logging.StreamHandler())
 
     with mock.patch.object(GROUP, "setup_logging", side_effect=_setup_logging):
         yield records
-    root.handlers = saved[0]
+    root.handlers, library.handlers = saved[0], saved[2]
     root.setLevel(saved[1])
-    for library, level in zip(libraries, saved[2]):
-        library.setLevel(level)
+    for logger, level in zip(loggers, saved[3]):
+        logger.setLevel(level)
 
 
 @pytest.fixture(name="cli")
-def _cli(logs, github_app, token_source) -> Callable[..., Result]:  # pylint: disable=unused-argument
+def _cli(logs: RecordList, github_app: FakeGitHubApp, token_source: FakeTokenSource) -> CommandLine:
     """
-    Run ``ih-github [--debug] runner-app-token --app-id APP_ID --kms-key-arn KMS_KEY_ARN --org ORGANIZATION``. A
-    keyword argument replaces an option's value, ``kms_key_arn="..."``, or leaves the option out, ``org=None``.
-
-    ``setup_logging()`` is the real one (see the ``logs`` fixture), and stdout and stderr are click's runner's, apart.
-    ``KMSSigner`` is mocked in the command, ``cli.signer_class``: it makes a :class:`FakeSigner`. So is
-    ``GitHubAppTokenSource``, ``cli.source_class``, which makes the fake token source, unless ``real_token_source``
-    is set: then infrahouse-core's mints the token, from the fake GitHub App API.
+    The command line, with the fake token source, the ``logs`` fixture's loggers, and the fake GitHub App API, which
+    keeps every test off the network.
     """
-
-    def _run(debug: bool = False, real_token_source: bool = False, **replaced: Optional[str]) -> Result:
-        options = {"app_id": str(APP_ID), "kms_key_arn": KMS_KEY_ARN, "org": ORGANIZATION, **replaced}
-        arguments = [*(["--debug"] if debug else []), "runner-app-token"]
-        for name, value in options.items():
-            if value is not None:
-                arguments += [f"--{name.replace('_', '-')}", value]
-        # Click 8.1 mixes stderr into stdout unless mix_stderr=False; click 8.2 removed the argument and keeps
-        # them apart.
-        split = {"mix_stderr": False} if "mix_stderr" in inspect.signature(CliRunner.__init__).parameters else {}
-        signer_patch = mock.patch.object(CMD, "KMSSigner", return_value=FakeSigner())
-        source_patch = (
-            mock.patch.object(CMD, "GitHubAppTokenSource", wraps=CMD.GitHubAppTokenSource)
-            if real_token_source
-            else mock.patch.object(CMD, "GitHubAppTokenSource", return_value=token_source)
-        )
-        with signer_patch as signer_class, source_patch as source_class:
-            _run.signer_class, _run.source_class = signer_class, source_class
-            return CliRunner(**split).invoke(ih_github, arguments)
-
-    return _run
+    assert github_app.token_requests == []
+    return CommandLine(token_source, logs)
 
 
 @pytest.mark.parametrize(
     "kms_key_arn, region",
-    [(KMS_KEY_ARN, "us-west-1"), (KMS_MULTI_REGION_KEY_ARN, "us-east-2"), (KMS_ALIAS_ARN, "eu-central-1")],
-    ids=["key", "multi-region-key", "alias"],
+    [
+        (KMS_KEY_ARN, "us-west-1"),
+        (KMS_MULTI_REGION_KEY_ARN, "us-east-2"),
+        (KMS_ALIAS_ARN, "eu-central-1"),
+        (KMS_LONGEST_ALIAS_ARN, "ap-southeast-2"),
+    ],
+    ids=["key", "multi-region-key", "alias", "longest-alias"],
 )
-def test_prints_the_token(cli, token_source, kms_key_arn, region):
+def test_prints_the_token(cli: CommandLine, token_source: FakeTokenSource, kms_key_arn: str, region: str) -> None:
     """
     stdout is the token and a newline. The token is the organization's, asked for with the one permission and no
     repositories, as the App, with a signer for the key in its ARN's region: a key's ARN or an alias's.
     """
-    result = cli(kms_key_arn=kms_key_arn)
+    result = cli.run(kms_key_arn=kms_key_arn)
 
-    assert result.exit_code == 0, result.output
-    assert result.stdout == f"{SENTINEL_TOKEN}\n"
+    cli.assert_token_alone(result)
     cli.signer_class.assert_called_once_with(kms_key_arn, region=region)
     cli.source_class.assert_called_once_with(APP_ID, cli.signer_class.return_value)
     assert token_source.requests == [
@@ -377,7 +601,16 @@ def test_prints_the_token(cli, token_source, kms_key_arn, region):
         ("kms_key_arn", "arn:aws:kms:us-west-1:123456789012:key/"),
         ("kms_key_arn", "arn:aws:kms:us-west-1:123456789012:key/github-app-example"),
         ("kms_key_arn", "arn:aws:kms:us-west-1:123456789012:alias/"),
+        # An alias name of 257 characters, alias/ included: one more than KMS allows.
+        ("kms_key_arn", f"arn:aws:kms:us-west-1:123456789012:alias/{'a' * 251}"),
+        # Regions that aren't of the form the aws partition's have.
         ("kms_key_arn", "arn:aws:kms::123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"),
+        ("kms_key_arn", "arn:aws:kms:-:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"),
+        ("kms_key_arn", "arn:aws:kms:us-west:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"),
+        ("kms_key_arn", "arn:aws:kms:us-west-1a:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"),
+        ("kms_key_arn", "arn:aws:kms:US-WEST-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"),
+        ("kms_key_arn", "arn:aws:kms:us-gov-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"),
+        ("kms_key_arn", "arn:aws:kms:uswest1:123456789012:alias/github-app-example"),
         ("kms_key_arn", "arn:aws:kms:us-west-1:1234:key/1234abcd-12ab-34cd-56ef-1234567890ab"),
         ("kms_key_arn", "arn:aws:kms:us-west-1:123456789012:1234abcd-12ab-34cd-56ef-1234567890ab"),
         ("kms_key_arn", "arn:aws:secretsmanager:us-west-1:123456789012:secret:github-app-example"),
@@ -395,9 +628,11 @@ def test_prints_the_token(cli, token_source, kms_key_arn, region):
         ("org", ""),
     ],
 )
-def test_malformed_input_signs_nothing(cli, token_source, option, value):
+def test_malformed_input_signs_nothing(
+    cli: CommandLine, token_source: FakeTokenSource, logs: RecordList, option: str, value: str
+) -> None:
     """A value of the wrong form exits 2 and says which option, before anything is signed or asked for."""
-    result = cli(**{option: value})
+    result = cli.run(**{option: value})
 
     assert result.exit_code == 2
     assert result.stdout == ""
@@ -405,176 +640,177 @@ def test_malformed_input_signs_nothing(cli, token_source, option, value):
     cli.signer_class.assert_not_called()
     cli.source_class.assert_not_called()
     assert token_source.requests == []
+    assert logs.records == []
 
 
 @pytest.mark.parametrize("organization", ["e", "Example-Org-2", "example--org", "e" * 39])
-def test_organization_as_github_allows_it(cli, token_source, organization):
+def test_organization_as_github_allows_it(cli: CommandLine, token_source: FakeTokenSource, organization: str) -> None:
     """An organization's name is 39 letters, digits and hyphens at most, with no hyphen first or last."""
-    result = cli(org=organization)
+    result = cli.run(org=organization)
 
-    assert result.exit_code == 0, result.output
-    assert result.stdout == f"{SENTINEL_TOKEN}\n"
+    cli.assert_token_alone(result)
     assert [request["github_org_name"] for request in token_source.requests] == [organization]
 
 
 @pytest.mark.parametrize("option", ["app_id", "kms_key_arn", "org"])
-def test_missing_input_signs_nothing(cli, token_source, option):
+def test_missing_input_signs_nothing(cli: CommandLine, token_source: FakeTokenSource, option: str) -> None:
     """Each input is required: without one, the command exits 2 before anything is signed or asked for."""
-    result = cli(**{option: None})
+    result = cli.run(**{option: None})
 
     assert result.exit_code == 2
     assert result.stdout == ""
     assert f"Missing option '--{option.replace('_', '-')}'" in result.stderr
     cli.signer_class.assert_not_called()
+    cli.source_class.assert_not_called()
     assert token_source.requests == []
 
 
 @pytest.mark.parametrize("debug", [False, True], ids=["no-debug", "debug"])
-def test_stdout_is_the_token_alone(cli, token_source, logs, debug):
+def test_noisy_token_source_logs_nothing(cli: CommandLine, token_source: FakeTokenSource, debug: bool) -> None:
     """
-    With a token source that logs as the libraries can, stdout is still the token and nothing else, and the token
-    and the JWT's signature are in no output and in no log record, with and without --debug.
-
-    The INFO records, which ``setup_logging()`` sends to stdout, are on stderr instead. With --debug the other
-    loggers' DEBUG records are on stderr too, the command's own among them: so PyGithub's and botocore's would be,
-    had they been logged.
+    A token source that logs as the libraries can, at DEBUG, INFO and WARNING, on loggers that are at DEBUG
+    themselves and under a handler of the library's own: stdout is the token alone, stderr is empty, and no record
+    was made, with and without --debug. So the token and the JWT's signature are in no log.
     """
     token_source.noisy = True
 
-    result = cli(debug=debug)
+    result = cli.run(debug=debug)
 
-    assert result.exit_code == 0, result.output
-    assert result.stdout == f"{SENTINEL_TOKEN}\n"
-    assert TOOLKIT_INFO in result.stderr
-    assert LIBRARY_INFO in result.stderr
-    assert (COMMAND_DEBUG in result.stderr) is debug
-    for secret in (SENTINEL_TOKEN, SENTINEL_SIGNATURE):
-        assert secret not in result.stderr
-        assert secret not in logs.text
-    assert COMMAND_DEBUG in logs.text
-
-
-def test_stdout_is_the_token_alone_in_a_process():
-    """
-    The same in a process of its own, run as runnerd runs its ``token_command``: click's runner replaces
-    ``sys.stdout``, and it is the process's own stdout that the log handlers must leave to the token.
-    """
-    arguments = ["--debug", "runner-app-token", "--app-id", str(APP_ID), "--kms-key-arn", KMS_KEY_ARN]
-    arguments += ["--org", ORGANIZATION]
-
-    result = subprocess.run(
-        [sys.executable, "-c", PROGRAM.format(arguments=arguments)], check=False, capture_output=True, text=True
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert result.stdout == f"{SENTINEL_TOKEN}\n"
-    for record in (TOOLKIT_INFO, LIBRARY_INFO, COMMAND_DEBUG):
-        assert record in result.stderr
-    for secret in (SENTINEL_TOKEN, SENTINEL_SIGNATURE):
-        assert secret not in result.stderr
-
-
-@pytest.mark.parametrize(
-    "unprotected, leak",
-    [
-        ("_keep_logs_off_stdout", lambda result: TOOLKIT_INFO in result.stdout and LIBRARY_INFO in result.stdout),
-        (
-            "_keep_bodies_out_of_logs",
-            lambda result: SENTINEL_TOKEN in result.stderr and SENTINEL_SIGNATURE in result.stderr,
-        ),
-    ],
-    ids=["info-on-stdout", "bodies-on-stderr"],
-)
-def test_noisy_token_source_leaks_without_the_command_s_care(cli, token_source, unprotected, leak):
-    """
-    The control of ``test_stdout_is_the_token_alone``: with either of the command's two changes to logging patched
-    out, the same token source puts INFO records on stdout, or the token and the signature on stderr. So that test
-    fails if the command stops making either change.
-    """
-    token_source.noisy = True
-
-    with mock.patch.object(CMD, unprotected):
-        result = cli(debug=True)
-
-    assert result.exit_code == 0, result.output
-    assert leak(result)
+    cli.assert_token_alone(result)
 
 
 @pytest.mark.parametrize("debug", [False, True], ids=["no-debug", "debug"])
-def test_core_token_source(cli, github_app, logs, debug):
+@pytest.mark.parametrize("fail", [False, True], ids=["token", "failure"])
+def test_output_of_a_process(debug: bool, fail: bool) -> None:
     """
-    With infrahouse-core's GitHubAppTokenSource, a fake signer in KMS's place, and PyGithub's own logging: GitHub is
-    asked for a token with the one permission and no repositories, as the App; stdout is the token alone; and the
-    token is in no other output and in no log record, with and without --debug.
+    The same in a process of its own, run and captured as runnerd runs its ``token_command``, with the noisy token
+    source: click's runner replaces ``sys.stdout`` and ``sys.stderr``, and a library's own handler writes on the
+    process's. stdout is the token alone and stderr is empty; or, when the token source fails, stdout is empty and
+    stderr is the one line.
     """
-    result = cli(debug=debug, real_token_source=True)
+    arguments = [*(["--debug"] if debug else []), "runner-app-token", "--app-id", str(APP_ID)]
+    arguments += ["--kms-key-arn", KMS_KEY_ARN, "--org", ORGANIZATION]
+
+    result = subprocess.run(
+        [sys.executable, "-c", PROGRAM.format(arguments=arguments, fail=fail)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    if fail:
+        expected = (1, "", f"Error: {NOT_SIGNED}: botocore couldn't call it, NoCredentialsError.\n")
+    else:
+        expected = (0, f"{SENTINEL_TOKEN}\n", "")
+    assert (result.returncode, result.stdout, result.stderr) == expected
+
+
+def test_noisy_token_source_leaks_without_the_silence(cli: CommandLine, token_source: FakeTokenSource) -> None:
+    """
+    The control of ``test_noisy_token_source_logs_nothing``: with the command's silence patched out, the same token
+    source puts INFO records on stdout, and the token, the signature and a warning on stderr. So that test fails if
+    the command stops keeping the loggers silent.
+    """
+    token_source.noisy = True
+
+    with mock.patch.object(CMD.RunnerAppToken, "_no_logging", contextlib.nullcontext):
+        result = cli.run(debug=True)
 
     assert result.exit_code == 0, result.output
-    assert result.stdout == f"{SENTINEL_TOKEN}\n"
+    for record in (TOOLKIT_INFO, LIBRARY_INFO):
+        assert record in result.stdout
+    for record in (SENTINEL_TOKEN, SENTINEL_SIGNATURE, LIBRARY_WARNING):
+        assert record in result.stderr
+
+
+@pytest.mark.parametrize("debug", [False, True], ids=["no-debug", "debug"])
+def test_core_token_source(cli: CommandLine, github_app: FakeGitHubApp, debug: bool) -> None:
+    """
+    With infrahouse-core's GitHubAppTokenSource, a fake signer in KMS's place, and PyGithub's own logging, on a
+    ``github.Requester`` logger that is at DEBUG itself: GitHub is asked for a token with the one permission and no
+    repositories, as the App; stdout is the token alone, stderr is empty, and no log record was made.
+    """
+    result = cli.run(debug=debug, real_token_source=True)
+
+    cli.assert_token_alone(result)
     cli.signer_class.assert_called_once_with(KMS_KEY_ARN, region="us-west-1")
     cli.source_class.assert_called_once_with(APP_ID, cli.signer_class.return_value)
     assert cli.signer_class.return_value.payloads
     assert all(payload["iss"] == str(APP_ID) for payload in cli.signer_class.return_value.payloads)
     assert github_app.token_requests == [{"permissions": PERMISSIONS}]
-    assert SENTINEL_TOKEN not in result.stderr
-    assert SENTINEL_TOKEN not in logs.text
-    assert (COMMAND_DEBUG in result.stderr) is debug
 
 
-def test_pygithub_logs_the_token_without_the_command_s_care(cli, logs):
+def test_pygithub_logs_the_token_without_the_silence(cli: CommandLine, logs: RecordList) -> None:
     """
-    The control of ``test_core_token_source``, and why the command keeps PyGithub's logger above DEBUG: without
-    that, PyGithub logs GitHub's answer, the token in it, and --debug prints it on stderr.
+    The control of ``test_core_token_source``, and why the command keeps the loggers silent: without that, PyGithub
+    logs GitHub's answer, the token in it, on ``github.Requester``, and it is on stderr, by the ``github`` logger's
+    own handler and, with --debug, by the root logger's.
 
-    If PyGithub stops logging answers, this fails, and the command needs that care no more.
+    If PyGithub stops logging answers, this fails, and the token no longer depends on the silence.
     """
-    with mock.patch.object(CMD, "_keep_bodies_out_of_logs"):
-        result = cli(debug=True, real_token_source=True)
+    with mock.patch.object(CMD.RunnerAppToken, "_no_logging", contextlib.nullcontext):
+        result = cli.run(debug=True, real_token_source=True)
 
     assert result.exit_code == 0, result.output
     assert result.stdout == f"{SENTINEL_TOKEN}\n"
-    assert SENTINEL_TOKEN in result.stderr
+    assert result.stderr.count(SENTINEL_TOKEN) == 2
     assert [record.name for record in logs.records if SENTINEL_TOKEN in record.getMessage()] == ["github.Requester"]
 
 
-def assert_failed(result: Result, logs: RecordList, line: str, debug: bool) -> None:
-    """
-    Assert that the command failed with ``line``: exit 1, nothing on stdout, and one line on stderr, ``Error:`` and
-    ``line``. With ``debug``, that line is stderr's last, after the log records. The token is in no output and in no
-    log record.
-    """
-    assert result.exit_code == 1, result.output
-    assert result.stdout == ""
-    if debug:
-        assert result.stderr.endswith(f"\nError: {line}\n")
-        assert [text for text in result.stderr.splitlines() if text.startswith("Error: ")] == [f"Error: {line}"]
-    else:
-        assert result.stderr == f"Error: {line}\n"
-    assert SENTINEL_TOKEN not in result.stderr
-    assert SENTINEL_TOKEN not in logs.text
-
-
 @pytest.mark.parametrize("debug", [False, True], ids=["no-debug", "debug"])
-@pytest.mark.parametrize("error, line", FAILURES.values(), ids=FAILURES.keys())
-def test_failure_is_one_line_on_stderr(cli, token_source, logs, error, line, debug):
+@pytest.mark.parametrize("error, _, line", FAILURES.values(), ids=FAILURES.keys())
+def test_failure_is_one_line_on_stderr(
+    cli: CommandLine,
+    token_source: FakeTokenSource,
+    error: Exception,
+    _: Type[IHRunnerAppTokenError],
+    line: str,
+    debug: bool,
+) -> None:
     """
-    KMS didn't sign, the App isn't installed in the organization, or GitHub gave no token: exit 1, nothing on stdout,
-    and one line on stderr that says what failed, even when the error's own message has several. With --debug, the
-    token source also logs the token, as the libraries can, before it fails: the token is still in no output.
+    KMS didn't sign, the App isn't installed in the organization, GitHub gave no token, or its answer can't be used:
+    exit 1, nothing on stdout, and stderr is one line that says what failed, with and without --debug, though the
+    token source logs as the libraries can before it fails. The error under the failure has the token in every text
+    of GitHub's or AWS's answer; the line has none of it.
     """
     token_source.error = error
-    token_source.noisy = debug
+    token_source.noisy = True
 
-    result = cli(debug=debug)
+    result = cli.run(debug=debug)
 
-    assert_failed(result, logs, line, debug)
+    cli.assert_failed(result, line)
 
 
-def test_bug_in_the_token_source_is_not_a_failure_to_report(cli, token_source):
+@pytest.mark.parametrize("error, named, line", FAILURES.values(), ids=FAILURES.keys())
+def test_error_names_the_failure_and_shows_no_answer(
+    token_source: FakeTokenSource, error: Exception, named: Type[IHRunnerAppTokenError], line: str
+) -> None:
+    """
+    ``RunnerAppToken.mint()`` raises the error that names the failure, with the command's line as its message. The
+    error under it isn't chained, so the traceback of the one raised, causes included, has nothing of GitHub's or
+    AWS's answer.
+    """
+    token_source.error = error
+    signer_patch = mock.patch.object(CMD, "KMSSigner")
+    source_patch = mock.patch.object(CMD, "GitHubAppTokenSource", return_value=token_source)
+
+    with signer_patch, source_patch, pytest.raises(IHRunnerAppTokenError) as raised:
+        CMD.RunnerAppToken(APP_ID, KMS_KEY_ARN, ORGANIZATION).mint()
+
+    assert type(raised.value) is named
+    assert str(raised.value) == line
+    assert raised.value.__cause__ is None
+    shown = "".join(traceback.format_exception(raised.value))
+    assert line in shown
+    assert SENTINEL_TOKEN not in shown
+    assert type(error).__name__ not in shown.replace(line, "")
+
+
+def test_bug_in_the_token_source_is_not_a_failure_to_report(cli: CommandLine, token_source: FakeTokenSource) -> None:
     """A subclass of RuntimeError is a bug, not a missing installation: it is raised as it is, and nothing printed."""
     token_source.error = NotImplementedError("This source can't limit a token to repositories.")
 
-    result = cli()
+    result = cli.run()
 
     assert result.exit_code == 1
     assert result.stdout == ""
@@ -586,56 +822,38 @@ def test_bug_in_the_token_source_is_not_a_failure_to_report(cli, token_source):
     [None, "", 12345, [SENTINEL_TOKEN], "two\nlines", "ends-with-a-newline\n", "has a space", "tab\tbed", "na\u00efve"],
     ids=["none", "empty", "number", "list", "two-lines", "newline", "space", "tab", "not-ascii"],
 )
-def test_unusable_token_is_not_printed(cli, token_source, logs, token):
+def test_unusable_token_is_not_printed(cli: CommandLine, token_source: FakeTokenSource, token: object) -> None:
     """
     A token that isn't a string of visible ASCII characters can't be one line of stdout, nor sent in a header: it
     counts as no token. Nothing is on stdout, and the one line on stderr doesn't show it.
     """
     token_source.token = token
 
-    result = cli()
+    result = cli.run()
 
-    assert_failed(result, logs, UNUSABLE, debug=False)
+    cli.assert_failed(result, UNUSABLE)
 
 
 @pytest.mark.parametrize("debug", [False, True], ids=["no-debug", "debug"])
-@pytest.mark.parametrize(
-    "break_github, line",
-    [
-        (lambda app: setattr(app, "organization", "another-org"), NOT_INSTALLED),
-        (
-            lambda app: app.refusals.update({("GET", INSTALLATIONS_PATH): (401, "Bad credentials")}),
-            f"{REFUSED} 401: Bad credentials",
-        ),
-        (
-            lambda app: app.refusals.update({("GET", INSTALLATION_PATH): (404, "Not Found")}),
-            f"{NOT_GRANTED}: 404 Client Error: Not Found for url: {API}{INSTALLATION_PATH}",
-        ),
-        (
-            lambda app: app.refusals.update({("POST", TOKEN_PATH): (422, "The permissions requested are not granted")}),
-            f"{REFUSED} 422: The permissions requested are not granted",
-        ),
-        (lambda app: app.token_answer.pop("token"), UNUSABLE),
-        (lambda app: app.token_answer.update(token=[SENTINEL_TOKEN]), UNUSABLE),
-    ],
-    ids=["not-installed", "jwt-refused", "installation-not-read", "token-refused", "no-token", "token-not-a-string"],
-)
-def test_core_token_source_failures(cli, github_app, logs, break_github, line, debug):
+@pytest.mark.parametrize("attribute, value, line", GITHUB_FAILURES.values(), ids=GITHUB_FAILURES.keys())
+def test_core_token_source_failures(
+    cli: CommandLine, github_app: FakeGitHubApp, attribute: str, value: Any, line: str, debug: bool
+) -> None:
     """
-    The same failures as infrahouse-core's GitHubAppTokenSource and PyGithub raise them, against the fake GitHub App
-    API: each is the command's one line, and none is a traceback. A token that GitHub sends as something else than
-    a string is in PyGithub's error; it is in no output.
+    The failures as infrahouse-core's GitHubAppTokenSource and PyGithub raise them, against the fake GitHub App API:
+    a refusal, with the token in its message; an answer that isn't JSON, or isn't of the shape GitHub's API
+    documents, with the token in it. Each is the command's one line, with nothing of the answer, and none is a
+    traceback.
     """
-    break_github(github_app)
+    setattr(github_app, attribute, value)
 
-    result = cli(debug=debug, real_token_source=True)
+    result = cli.run(debug=debug, real_token_source=True)
 
-    assert_failed(result, logs, line, debug)
-    assert "Traceback" not in result.stderr
+    cli.assert_failed(result, line)
 
 
-def test_help_says_what_stdout_is():
-    """ih-github lists the command, and its --help names the inputs and says what stdout and a failure are."""
+def test_help_says_what_stdout_is() -> None:
+    """ih-github lists the command, and its --help names the inputs and says what stdout, the logs and a failure are."""
     runner = CliRunner()
 
     assert "runner-app-token  Print an installation token of the runner GitHub App." in (
@@ -652,8 +870,9 @@ def test_help_says_what_stdout_is():
         "--org",
         "organization_self_hosted_runners: write and no other",
         "stdout is the token and a newline",
-        "Log records never go to stdout here",
+        "Nothing is logged while the token is asked for, so --debug adds nothing here",
         "one line on stderr that says what failed, and exits 1",
+        "The line has no text from GitHub's or AWS's answers.",
         "A value of the wrong form exits 2 before anything is signed.",
     ):
         assert text in help_text

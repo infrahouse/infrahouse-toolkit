@@ -51,14 +51,17 @@ KMS_ALIAS_ARN = PatternType(
     r"arn:aws:kms:[a-z0-9-]+:[0-9]{12}:alias/[A-Za-z0-9/_-]+",
     "a KMS alias ARN, arn:aws:kms:<region>:<account>:alias/<name>",
 )
-#: The ARN of a KMS key, or of a key's alias. Its fourth field is the key's region. A key's ID is as AWS writes it:
-#: a UUID in lowercase, or ``mrk-`` and 32 hex digits for a multi-Region key.
+#: The ARN of a KMS key, or of a key's alias, in the ``aws`` partition. Its fourth field is the key's region, of the
+#: form that partition's regions have: ``us-west-1``. A key's ID is as AWS writes it: a UUID in lowercase, or
+#: ``mrk-`` and 32 hex digits for a multi-Region key. An alias's name, ``alias/`` included, is 256 characters at most,
+#: as KMS allows.
 KMS_KEY_ARN = PatternType(
     "arn",
-    r"arn:aws:kms:[a-z0-9-]+:[0-9]{12}:"
-    r"(?:key/(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|mrk-[0-9a-f]{32})|alias/[A-Za-z0-9/_-]+)",
+    r"arn:aws:kms:[a-z]{2}-[a-z]+-[0-9]{1,2}:[0-9]{12}:"
+    r"(?:key/(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|mrk-[0-9a-f]{32})|alias/[A-Za-z0-9/_-]{1,250})",
     "a KMS key ARN, arn:aws:kms:<region>:<account>:key/<key ID>, or a KMS alias ARN, "
-    "arn:aws:kms:<region>:<account>:alias/<name>",
+    "arn:aws:kms:<region>:<account>:alias/<name>, with a region such as us-west-1 and an alias name of 256 "
+    "characters at most",
 )
 #: A GitHub organization's name, as GitHub allows one: 39 letters, digits and hyphens at most, with no hyphen first
 #: or last.
