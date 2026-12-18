@@ -51,5 +51,16 @@ KMS_ALIAS_ARN = PatternType(
     r"arn:aws:kms:[a-z0-9-]+:[0-9]{12}:alias/[A-Za-z0-9/_-]+",
     "a KMS alias ARN, arn:aws:kms:<region>:<account>:alias/<name>",
 )
+#: The ARN of a KMS key, or of a key's alias. Its fourth field is the key's region. A key's ID is as AWS writes it:
+#: a UUID in lowercase, or ``mrk-`` and 32 hex digits for a multi-Region key.
+KMS_KEY_ARN = PatternType(
+    "arn",
+    r"arn:aws:kms:[a-z0-9-]+:[0-9]{12}:"
+    r"(?:key/(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|mrk-[0-9a-f]{32})|alias/[A-Za-z0-9/_-]+)",
+    "a KMS key ARN, arn:aws:kms:<region>:<account>:key/<key ID>, or a KMS alias ARN, "
+    "arn:aws:kms:<region>:<account>:alias/<name>",
+)
+#: A GitHub organization's name, as the owner in :data:`REPOSITORY`.
+ORGANIZATION = PatternType("organization", r"[A-Za-z0-9-]+", "an organization's name: letters, digits and '-'")
 #: A repository, ``owner/name``, as ``GITHUB_REPOSITORY`` has it.
 REPOSITORY = PatternType("owner/name", r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", "a repository, owner/name")
