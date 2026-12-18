@@ -705,6 +705,25 @@ def test_output_of_a_process(debug: bool, fail: bool) -> None:
     assert (result.returncode, result.stdout, result.stderr) == expected
 
 
+@pytest.mark.parametrize("fail", [False, True], ids=["token", "failure"])
+def test_loggers_log_again_afterwards(
+    cli: CommandLine, token_source: FakeTokenSource, logs: RecordList, fail: bool
+) -> None:
+    """
+    The silence ends with the request for the token, whether it gave one or failed: a record made afterwards is
+    logged, the one before it and the token source's own aren't.
+    """
+    token_source.noisy = True
+    token_source.error = NoCredentialsError() if fail else None
+    logger = logging.getLogger("infrahouse_toolkit.cli")
+
+    result = cli.run()
+    logger.debug("A record made after the command.")
+
+    assert result.exit_code == int(fail), result.output
+    assert logs.text == "infrahouse_toolkit.cli DEBUG A record made after the command."
+
+
 def test_noisy_token_source_leaks_without_the_silence(cli: CommandLine, token_source: FakeTokenSource) -> None:
     """
     The control of ``test_noisy_token_source_logs_nothing``: with the command's silence patched out, the same token

@@ -110,8 +110,8 @@ class RunnerAppToken:  # pylint: disable=too-few-public-methods
     :type organization: str
     """
 
-    #: The error codes that ``kms:Sign`` documents, and those that every AWS API may answer with. An error's code is
-    #: in a message only if it is one of them: any other is text of AWS's answer.
+    #: The error codes that ``kms:Sign`` documents, and common ones of every AWS API. An error's code is in a message
+    #: only if it is one of them: any other is text of AWS's answer.
     KMS_ERROR_CODES = frozenset(
         {
             "AccessDeniedException",
