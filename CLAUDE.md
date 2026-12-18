@@ -245,7 +245,7 @@ Entry points are registered in `setup.py` `console_scripts`.
   environment variable, argument, file or URL. Tests: `FakeGitHub` (`config_drift/tests/conftest.py`), GitHub's API
   for one repository in memory through `responses`, with a fake token source; it patches out PyGithub's one-second
   wait between writes
-- `infrahouse_toolkit/cli/ih_github/cmd_runner_app_token/` — `ih-github runner-app-token` (SEC-94), for runnerd's
+- `infrahouse_toolkit/cli/ih_github/cmd_runner_app_token/` â€” `ih-github runner-app-token` (SEC-94), for runnerd's
   `token_command`: prints the token of the runner App's installation in `--org`, and nothing else. The token comes
   from core's `GitHubAppTokenSource` and `KMSSigner` (`--kms-key-arn` is a key's ARN or an alias's; the region is the
   ARN's), with `organization_self_hosted_runners: write` only and no repositories, so PyGithub makes the exchange.
