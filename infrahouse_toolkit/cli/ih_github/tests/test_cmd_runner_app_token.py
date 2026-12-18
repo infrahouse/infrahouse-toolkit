@@ -10,14 +10,18 @@ import json
 import logging
 import re
 from importlib import import_module
-from typing import Any, Callable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from unittest import mock
 from urllib.parse import urlsplit
 
 import pytest
 import responses
+from botocore.exceptions import ClientError, NoCredentialsError
 from click.testing import CliRunner, Result
+from github import GithubException
 from infrahouse_core.github import GitHubTokenSource
+from requests import ConnectionError as RequestsConnectionError
+from requests import HTTPError
 
 from infrahouse_toolkit.cli.ih_github import ih_github
 
@@ -45,6 +49,62 @@ API = "https://api.github.com"
 #: The App JWT that :class:`FakeSigner` signs, and the App's installation in :data:`ORGANIZATION`.
 FAKE_JWT = "fake-header.fake-payload.fake-signature"
 INSTALLATION_ID = 42
+INSTALLATIONS_PATH = "/app/installations"
+INSTALLATION_PATH = f"{INSTALLATIONS_PATH}/{INSTALLATION_ID}"
+TOKEN_PATH = f"{INSTALLATION_PATH}/access_tokens"
+
+#: KMS's refusal of a role that may not sign with the key.
+KMS_REFUSAL = (
+    "User: arn:aws:sts::123456789012:assumed-role/example-host/i-0123456789abcdef0 is not authorized to perform: "
+    f"kms:Sign on resource: {KMS_KEY_ARN} because no identity-based policy allows the kms:Sign action"
+)
+#: The start of the error for a JWT that wasn't signed, and of the two for a token that GitHub didn't grant.
+NOT_SIGNED = f"KMS didn't sign the JWT of App {APP_ID} with {KMS_KEY_ARN}"
+REFUSED = f"GitHub refused App {APP_ID} a token for {ORGANIZATION}: it answered"
+NOT_GRANTED = f"GitHub gave App {APP_ID} no token for {ORGANIZATION}"
+#: infrahouse-core's error for an App with no installation in the organization, which is the command's too.
+NOT_INSTALLED = f"Could not find installation of {APP_ID} in organization {ORGANIZATION}"
+#: The error for an answer of GitHub's without a token that can be printed. It never shows what the answer held.
+UNUSABLE = (
+    f"GitHub's answer to App {APP_ID}'s request for a token for {ORGANIZATION} holds no usable token: a token is a "
+    "string of visible ASCII characters. What it holds instead isn't shown."
+)
+
+#: What a token source can fail with, as infrahouse-core's GitHubAppTokenSource documents it, and the command's one
+#: line about each.
+FAILURES = {
+    "kms-refused": (
+        ClientError({"Error": {"Code": "AccessDeniedException", "Message": KMS_REFUSAL}}, "Sign"),
+        f"{NOT_SIGNED}: An error occurred (AccessDeniedException) when calling the Sign operation: {KMS_REFUSAL}",
+    ),
+    "kms-key-disabled": (
+        ClientError({"Error": {"Code": "DisabledException", "Message": f"{KMS_KEY_ARN}\nis disabled.\n"}}, "Sign"),
+        f"{NOT_SIGNED}: An error occurred (DisabledException) when calling the Sign operation: {KMS_KEY_ARN} is"
+        " disabled.",
+    ),
+    "no-credentials": (NoCredentialsError(), f"{NOT_SIGNED}: Unable to locate credentials"),
+    "not-installed": (RuntimeError(NOT_INSTALLED), NOT_INSTALLED),
+    "jwt-refused": (
+        GithubException(
+            401,
+            {"message": "A JSON web token could not be decoded", "documentation_url": "https://docs.github.com/rest"},
+        ),
+        f"{REFUSED} 401: A JSON web token could not be decoded",
+    ),
+    "token-refused": (
+        GithubException(422, {"message": "The permissions requested are not granted to this installation."}),
+        f"{REFUSED} 422: The permissions requested are not granted to this installation.",
+    ),
+    "refused-without-a-message": (GithubException(502, "<html>Bad Gateway</html>"), f"{REFUSED} 502"),
+    "installation-not-read": (
+        HTTPError(f"404 Client Error: Not Found for url: {API}{INSTALLATION_PATH}"),
+        f"{NOT_GRANTED}: 404 Client Error: Not Found for url: {API}{INSTALLATION_PATH}",
+    ),
+    "github-unreachable": (
+        RequestsConnectionError("HTTPSConnectionPool(host='api.github.com', port=443): Max retries exceeded"),
+        f"{NOT_GRANTED}: HTTPSConnectionPool(host='api.github.com', port=443): Max retries exceeded",
+    ),
+}
 
 #: The command's module. mock.patch() can't find it by name: ih_github's attributes are the click commands.
 CMD = import_module("infrahouse_toolkit.cli.ih_github.cmd_runner_app_token")
@@ -64,6 +124,16 @@ class FakeGitHubApp:
     def __init__(self):
         #: The bodies of the requests for an installation token.
         self.token_requests: List[Any] = []
+        #: The organization the App is installed in. Tests may set another.
+        self.organization = ORGANIZATION
+        #: Its answer to a request for a token, without the permissions. Tests may change it.
+        self.token_answer: Dict[str, Any] = {
+            "token": SENTINEL_TOKEN,
+            "expires_at": "2026-12-18T03:00:00Z",
+            "repository_selection": "all",
+        }
+        #: The requests it refuses, by method and path, and the status and message it answers each with.
+        self.refusals: Dict[Tuple[str, str], Tuple[int, str]] = {}
 
     def register(self, requests_mock: responses.RequestsMock) -> None:
         """
@@ -79,21 +149,18 @@ class FakeGitHubApp:
         path = urlsplit(request.url).path
         if request.headers.get("Authorization") != f"Bearer {FAKE_JWT}":
             return self._json(401, {"message": "A JSON web token could not be decoded"})
-        installation = {"id": INSTALLATION_ID, "target_type": "Organization", "account": {"login": ORGANIZATION}}
-        if (request.method, path) == ("GET", "/app/installations"):
+        if (request.method, path) in self.refusals:
+            status, message = self.refusals[(request.method, path)]
+            return self._json(status, {"message": message, "documentation_url": "https://docs.github.com/rest"})
+        installation = {"id": INSTALLATION_ID, "target_type": "Organization", "account": {"login": self.organization}}
+        if (request.method, path) == ("GET", INSTALLATIONS_PATH):
             return self._json(200, [installation])
-        if (request.method, path) == ("GET", f"/app/installations/{INSTALLATION_ID}"):
+        if (request.method, path) == ("GET", INSTALLATION_PATH):
             return self._json(200, installation)
-        if (request.method, path) == ("POST", f"/app/installations/{INSTALLATION_ID}/access_tokens"):
+        if (request.method, path) == ("POST", TOKEN_PATH):
             body = json.loads(request.body)
             self.token_requests.append(body)
-            answer = {
-                "token": SENTINEL_TOKEN,
-                "expires_at": "2026-12-18T03:00:00Z",
-                "permissions": {**body["permissions"], "metadata": "read"},
-                "repository_selection": "all",
-            }
-            return self._json(201, answer)
+            return self._json(201, {**self.token_answer, "permissions": {**body["permissions"], "metadata": "read"}})
         return self._json(404, {"message": "Not Found"})
 
     @staticmethod
@@ -414,3 +481,100 @@ def test_pygithub_logs_the_token_without_the_command_s_care(cli, logs):
     assert result.stdout == f"{SENTINEL_TOKEN}\n"
     assert SENTINEL_TOKEN in result.stderr
     assert [record.name for record in logs.records if SENTINEL_TOKEN in record.getMessage()] == ["github.Requester"]
+
+
+def assert_failed(result: Result, logs: RecordList, line: str, debug: bool) -> None:
+    """
+    Assert that the command failed with ``line``: exit 1, nothing on stdout, and one line on stderr, ``Error:`` and
+    ``line``. With ``debug``, that line is stderr's last, after the log records. The token is in no output and in no
+    log record.
+    """
+    assert result.exit_code == 1, result.output
+    assert result.stdout == ""
+    if debug:
+        assert result.stderr.endswith(f"\nError: {line}\n")
+        assert [text for text in result.stderr.splitlines() if text.startswith("Error: ")] == [f"Error: {line}"]
+    else:
+        assert result.stderr == f"Error: {line}\n"
+    assert SENTINEL_TOKEN not in result.stderr
+    assert SENTINEL_TOKEN not in logs.text
+
+
+@pytest.mark.parametrize("debug", [False, True], ids=["no-debug", "debug"])
+@pytest.mark.parametrize("error, line", FAILURES.values(), ids=FAILURES.keys())
+def test_failure_is_one_line_on_stderr(cli, token_source, logs, error, line, debug):
+    """
+    KMS didn't sign, the App isn't installed in the organization, or GitHub gave no token: exit 1, nothing on stdout,
+    and one line on stderr that says what failed, even when the error's own message has several. With --debug, the
+    token source also logs the token, as the libraries can, before it fails: the token is still in no output.
+    """
+    token_source.error = error
+    token_source.noisy = debug
+
+    result = cli(debug=debug)
+
+    assert_failed(result, logs, line, debug)
+
+
+def test_bug_in_the_token_source_is_not_a_failure_to_report(cli, token_source):
+    """A subclass of RuntimeError is a bug, not a missing installation: it is raised as it is, and nothing printed."""
+    token_source.error = NotImplementedError("This source can't limit a token to repositories.")
+
+    result = cli()
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert isinstance(result.exception, NotImplementedError)
+
+
+@pytest.mark.parametrize(
+    "token",
+    [None, "", 12345, [SENTINEL_TOKEN], "two\nlines", "ends-with-a-newline\n", "has a space", "tab\tbed", "na\u00efve"],
+    ids=["none", "empty", "number", "list", "two-lines", "newline", "space", "tab", "not-ascii"],
+)
+def test_unusable_token_is_not_printed(cli, token_source, logs, token):
+    """
+    A token that isn't a string of visible ASCII characters can't be one line of stdout, nor sent in a header: it
+    counts as no token. Nothing is on stdout, and the one line on stderr doesn't show it.
+    """
+    token_source.token = token
+
+    result = cli()
+
+    assert_failed(result, logs, UNUSABLE, debug=False)
+
+
+@pytest.mark.parametrize("debug", [False, True], ids=["no-debug", "debug"])
+@pytest.mark.parametrize(
+    "break_github, line",
+    [
+        (lambda app: setattr(app, "organization", "another-org"), NOT_INSTALLED),
+        (
+            lambda app: app.refusals.update({("GET", INSTALLATIONS_PATH): (401, "Bad credentials")}),
+            f"{REFUSED} 401: Bad credentials",
+        ),
+        (
+            lambda app: app.refusals.update({("GET", INSTALLATION_PATH): (404, "Not Found")}),
+            f"{NOT_GRANTED}: 404 Client Error: Not Found for url: {API}{INSTALLATION_PATH}",
+        ),
+        (
+            lambda app: app.refusals.update({("POST", TOKEN_PATH): (422, "The permissions requested are not granted")}),
+            f"{REFUSED} 422: The permissions requested are not granted",
+        ),
+        (lambda app: app.token_answer.pop("token"), UNUSABLE),
+        (lambda app: app.token_answer.update(token=[SENTINEL_TOKEN]), UNUSABLE),
+    ],
+    ids=["not-installed", "jwt-refused", "installation-not-read", "token-refused", "no-token", "token-not-a-string"],
+)
+def test_core_token_source_failures(cli, github_app, logs, break_github, line, debug):
+    """
+    The same failures as infrahouse-core's GitHubAppTokenSource and PyGithub raise them, against the fake GitHub App
+    API: each is the command's one line, and none is a traceback. A token that GitHub sends as something else than
+    a string is in PyGithub's error; it is in no output.
+    """
+    break_github(github_app)
+
+    result = cli(debug=debug, real_token_source=True)
+
+    assert_failed(result, logs, line, debug)
+    assert "Traceback" not in result.stderr
