@@ -245,20 +245,25 @@ Entry points are registered in `setup.py` `console_scripts`.
   environment variable, argument, file or URL. Tests: `FakeGitHub` (`config_drift/tests/conftest.py`), GitHub's API
   for one repository in memory through `responses`, with a fake token source; it patches out PyGithub's one-second
   wait between writes
-- `infrahouse_toolkit/cli/ih_github/cmd_runner_app_token/` — `ih-github runner-app-token` (SEC-94), for runnerd's
-  `token_command`: prints the token of the runner App's installation in `--org`, and nothing else. The token comes
-  from core's `GitHubAppTokenSource` and `KMSSigner` (`--kms-key-arn` is a key's ARN or an alias's; the region is the
-  ARN's), with `organization_self_hosted_runners: write` only and no repositories, so PyGithub makes the exchange.
-  `setup_logging()` sends INFO to stdout, which is the token's: the command first points the root logger's stdout
-  handlers at stderr. At DEBUG, PyGithub logs GitHub's answer, the token in it (2.11 leaves its logger's level to the
-  root logger; earlier releases set INFO), and botocore logs KMS's: the command keeps the `github` and `botocore`
-  loggers above DEBUG, so `--debug` shows the other loggers' records only. A failure is an `IHRunnerAppTokenError`
-  (`cli/ih_github/exceptions.py`: JWT not signed, App not installed, token not granted, token unusable), which the
-  command turns into one line on stderr and exit 1. Core's plain `RuntimeError` is the missing installation; its
-  subclasses propagate. A token that isn't a string of visible ASCII characters is never printed: PyGithub gives
-  `None` for an answer without one. Tests (`cli/ih_github/tests/`): click's runner with the real `setup_logging()`, a
-  stubbed token source that logs as the libraries can, core's own against a fake of GitHub's App API, a run in a
-  process of its own, and control tests that patch each logging change out and show the leak
+- `infrahouse_toolkit/cli/ih_github/cmd_runner_app_token/` — `RunnerAppToken`, behind `ih-github runner-app-token`
+  (SEC-94), for runnerd's `token_command`: the command prints the token of the runner App's installation in `--org`,
+  and nothing else. `mint()` gets it from core's `GitHubAppTokenSource` and `KMSSigner` (`--kms-key-arn` is a key's
+  ARN or an alias's, in the `aws` partition; the region is the ARN's), with `organization_self_hosted_runners: write`
+  only and no repositories, so PyGithub makes the exchange. `setup_logging()` sends INFO to stdout, which is the
+  token's, and at DEBUG PyGithub logs GitHub's answer, the token in it, and botocore logs KMS's. So `mint()` runs
+  under `logging.disable(CRITICAL)`: no logger makes a record, whatever its own level or handlers (a child logger at
+  DEBUG; the stderr handler that PyGithub up to 2.10 gives the `github` logger), and `--debug` adds nothing. A failure
+  is an `IHRunnerAppTokenError` (`cli/ih_github/exceptions.py`: JWT not signed, App not installed, token not granted,
+  token unusable), which the command turns into one line on stderr, all of stderr, and exit 1. The message is made of
+  the inputs and GitHub's HTTP status, a KMS error code in `KMS_ERROR_CODES` or an error's class name, never of text
+  from GitHub's or AWS's answers; the error under it isn't chained (`from None`), since PyGithub's holds GitHub's
+  answer. Core's plain `RuntimeError` is the missing installation; its subclasses propagate. An answer that isn't
+  JSON or isn't of the documented shape (`MALFORMED_ANSWER_ERRORS`, PyGithub's `assert`s among them) and a token that
+  isn't a string of visible ASCII characters are both "unusable": PyGithub gives `None` for an answer without a
+  token. Tests (`cli/ih_github/tests/`): click's runner with the real `setup_logging()`, the answers' loggers at DEBUG
+  themselves and a handler on `github`; a stubbed token source that logs as the libraries can; core's own against a
+  fake of GitHub's App API; runs in a process of its own; and control tests that patch the silence out and show the
+  leak
 
 ### Key Dependencies
 

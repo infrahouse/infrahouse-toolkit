@@ -1000,8 +1000,9 @@ The ``ih-github runner-app-token`` command prints an installation token of the r
 registers an organization's self-hosted runners, and nothing else. It is for runnerd's ``token_command``, which runs
 it for each call to GitHub's API and takes the whole of its stdout as the token. A runnerd host runs it with AWS
 credentials that may sign with the App's key in KMS. The token has the permission
-``organization_self_hosted_runners: write`` and no other. Log records go to stderr, and the token is in none of them,
-with ``--debug`` too.
+``organization_self_hosted_runners: write`` and no other. Nothing is logged while the token is asked for, so the token
+is in no log and ``--debug`` adds nothing. A failure is one line on stderr, with no text from GitHub's or AWS's
+answers, and exit 1.
 
 .. code-block:: bash
 
