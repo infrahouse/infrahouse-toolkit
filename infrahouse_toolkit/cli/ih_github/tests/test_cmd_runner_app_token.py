@@ -9,6 +9,8 @@ import inspect
 import json
 import logging
 import re
+import subprocess
+import sys
 from importlib import import_module
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from unittest import mock
@@ -69,6 +71,20 @@ UNUSABLE = (
     f"GitHub's answer to App {APP_ID}'s request for a token for {ORGANIZATION} holds no usable token: a token is a "
     "string of visible ASCII characters. What it holds instead isn't shown."
 )
+
+#: A program that runs the command with ``arguments`` as ``ih-github`` does, with the token source a noisy
+#: :class:`FakeTokenSource`.
+PROGRAM = """
+from unittest import mock
+
+from infrahouse_toolkit.cli.ih_github import ih_github
+from infrahouse_toolkit.cli.ih_github.tests.test_cmd_runner_app_token import CMD, FakeTokenSource
+
+with mock.patch.object(CMD, "KMSSigner"), mock.patch.object(
+    CMD, "GitHubAppTokenSource", return_value=FakeTokenSource(noisy=True)
+):
+    ih_github({arguments!r})
+"""
 
 #: What a token source can fail with, as infrahouse-core's GitHubAppTokenSource documents it, and the command's one
 #: line about each.
@@ -262,9 +278,10 @@ def _logs() -> Iterator[RecordList]:
     The log records of a command run with the real ``setup_logging()``: it is called as the group calls it, and then
     a :class:`RecordList` is added to the root logger.
 
-    As the worst the command can meet, PyGithub's and botocore's loggers are then at DEBUG: PyGithub 2.5 and later
-    leave theirs to the root logger, which ``setup_logging()`` sets to DEBUG, and ``setup_logging()`` keeps
-    botocore's above DEBUG only for a caller that doesn't ask for ``debug_botocore``.
+    As the worst the command can meet, PyGithub's and botocore's loggers are then at DEBUG. PyGithub 2.11 leaves its
+    logger's level to the root logger, which ``setup_logging()`` sets to DEBUG; earlier releases set it to INFO when
+    imported. ``setup_logging()`` keeps botocore's above DEBUG only for a caller that doesn't ask for
+    ``debug_botocore``.
 
     The root logger's handlers and level, and those two loggers' levels, are restored afterwards.
     """
@@ -418,6 +435,26 @@ def test_stdout_is_the_token_alone(cli, token_source, logs, debug):
         assert secret not in result.stderr
         assert secret not in logs.text
     assert COMMAND_DEBUG in logs.text
+
+
+def test_stdout_is_the_token_alone_in_a_process():
+    """
+    The same in a process of its own, run as runnerd runs its ``token_command``: click's runner replaces
+    ``sys.stdout``, and it is the process's own stdout that the log handlers must leave to the token.
+    """
+    arguments = ["--debug", "runner-app-token", "--app-id", str(APP_ID), "--kms-key-arn", KMS_KEY_ARN]
+    arguments += ["--org", ORGANIZATION]
+
+    result = subprocess.run(
+        [sys.executable, "-c", PROGRAM.format(arguments=arguments)], check=False, capture_output=True, text=True
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{SENTINEL_TOKEN}\n"
+    for record in (TOOLKIT_INFO, LIBRARY_INFO, COMMAND_DEBUG):
+        assert record in result.stderr
+    for secret in (SENTINEL_TOKEN, SENTINEL_SIGNATURE):
+        assert secret not in result.stderr
 
 
 @pytest.mark.parametrize(
