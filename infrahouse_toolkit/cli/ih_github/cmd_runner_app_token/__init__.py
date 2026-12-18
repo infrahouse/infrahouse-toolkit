@@ -52,8 +52,8 @@
       couldn't be called (no credentials, no connection).
     - The App has no installation in the organization.
     - GitHub gave no token: it refused the App's JWT or the request for the token, or didn't answer.
-    - GitHub's answers can't be used: one isn't what its API documents, or it holds no token of visible ASCII
-      characters.
+    - GitHub's answers can't be used: one isn't what its API documents, in its body, its status or a header, or it
+      holds no token of visible ASCII characters.
 
     The line is made of the command's own words and inputs, and of GitHub's HTTP status, a known error code of KMS's
     or the name of an error's class. It never has text from GitHub's or AWS's answers, which no error of the command
@@ -62,7 +62,6 @@
     A value of the wrong form, or a missing option, exits 2 before anything is signed or sent.
 """
 
-import json
 import re
 
 import click
@@ -136,17 +135,29 @@ class RunnerAppToken:  # pylint: disable=too-few-public-methods
             "ValidationException",
         }
     )
-    #: What infrahouse-core and PyGithub raise for an answer of GitHub's that isn't JSON, or isn't of the shape that
-    #: GitHub's API documents: PyGithub checks an answer's shape with ``assert``, and its error for a token that isn't
-    #: a string is ``BadAttributeException``. :meth:`_ask` catches them around its one call of the token source, where
-    #: they are GitHub's failure; anywhere else such an error is a bug.
+    #: What infrahouse-core, PyGithub, requests and urllib3 raise for an answer of GitHub's that isn't what GitHub's
+    #: API documents, in its body, its status or its headers. :meth:`_ask` catches them around its one call of the
+    #: token source, where they are GitHub's failure; anywhere else such an error is a bug.
+    #:
+    #: - ``AssertionError``: PyGithub checks the shape of a list of installations with ``assert``.
+    #: - ``AttributeError``: PyGithub reads a refusal whose body isn't a JSON object, or whose ``message`` isn't a
+    #:   string.
+    #: - ``BadAttributeException``: PyGithub's error for a token that isn't a string.
+    #: - ``KeyError`` and ``TypeError``: infrahouse-core and PyGithub read an answer of another shape.
+    #: - ``OverflowError`` and ``ValueError``: a header that should be a number isn't one, such as an
+    #:   ``X-RateLimit-Reset`` of ``1e309`` or ``abc``, or a ``Link`` header doesn't parse. Both of json's and requests'
+    #:   ``JSONDecodeError``, for a body that isn't JSON, are ``ValueError``, and so is requests' ``InvalidHeader``,
+    #:   for a ``Retry-After`` that urllib3 can't read.
+    #: - ``RecursionError``: PyGithub asks again on each 202, every two seconds, by calling itself, with no limit.
     MALFORMED_ANSWER_ERRORS = (
         AssertionError,
+        AttributeError,
         BadAttributeException,
-        json.JSONDecodeError,
-        requests.JSONDecodeError,
         KeyError,
+        OverflowError,
+        RecursionError,
         TypeError,
+        ValueError,
     )
     #: What the token may do: register and remove the organization's self-hosted runners. Nothing else, even if the
     #: App is later given more.

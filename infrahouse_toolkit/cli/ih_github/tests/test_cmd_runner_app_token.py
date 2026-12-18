@@ -221,6 +221,31 @@ FAILURES: Dict[str, Tuple[Exception, Type[IHRunnerAppTokenError], str]] = {
         IHRunnerAppTokenUnusable,
         MALFORMED.format("BadAttributeException"),
     ),
+    "refusal-not-an-object": (
+        AttributeError(f"'list' object has no attribute 'get': {SENTINEL_TOKEN}"),
+        IHRunnerAppTokenUnusable,
+        MALFORMED.format("AttributeError"),
+    ),
+    "header-not-a-number": (
+        ValueError(f"could not convert string to float: '{SENTINEL_TOKEN}'"),
+        IHRunnerAppTokenUnusable,
+        MALFORMED.format("ValueError"),
+    ),
+    "header-infinite": (
+        OverflowError(f"cannot convert float infinity to integer: {SENTINEL_TOKEN}"),
+        IHRunnerAppTokenUnusable,
+        MALFORMED.format("OverflowError"),
+    ),
+    "header-malformed-to-requests": (
+        requests.exceptions.InvalidHeader(f"Invalid Retry-After header: {SENTINEL_TOKEN}"),
+        IHRunnerAppTokenUnusable,
+        MALFORMED.format("InvalidHeader"),
+    ),
+    "accepted-again-and-again": (
+        RecursionError(f"maximum recursion depth exceeded: {SENTINEL_TOKEN}"),
+        IHRunnerAppTokenUnusable,
+        MALFORMED.format("RecursionError"),
+    ),
 }
 
 #: What GitHub's App API can answer with, as an attribute of :class:`FakeGitHubApp` and its value, and the command's
@@ -230,28 +255,54 @@ GITHUB_FAILURES: Dict[str, Tuple[str, Any, str]] = {
     "jwt-refused": ("refusals", {INSTALLATIONS: 401}, f"{REFUSED} 401."),
     "installation-not-read": ("refusals", {INSTALLATION: 404}, f"{REFUSED} 404."),
     "token-refused": ("refusals", {TOKEN: 422}, f"{REFUSED} 422."),
-    "no-token": ("bodies", {TOKEN: "{}"}, UNUSABLE),
-    "token-in-a-list": ("bodies", {TOKEN: f'["{SENTINEL_TOKEN}"]'}, UNUSABLE),
+    "no-token": ("bodies", {TOKEN: (201, "{}")}, UNUSABLE),
+    "token-in-a-list": ("bodies", {TOKEN: (201, f'["{SENTINEL_TOKEN}"]')}, UNUSABLE),
     "token-not-a-string": (
         "bodies",
-        {TOKEN: f'{{"token": ["{SENTINEL_TOKEN}"]}}'},
+        {TOKEN: (201, f'{{"token": ["{SENTINEL_TOKEN}"]}}')},
         MALFORMED.format("BadAttributeException"),
     ),
-    "token-answer-not-json": ("bodies", {TOKEN: f'{{"token": "{SENTINEL_TOKEN}"'}, MALFORMED.format("JSONDecodeError")),
-    "token-answer-empty": ("bodies", {TOKEN: ""}, MALFORMED.format("TypeError")),
-    "installation-without-an-account": ("bodies", {INSTALLATION: "{}"}, MALFORMED.format("KeyError")),
-    "installation-not-json": (
+    "token-answer-not-json": (
         "bodies",
-        {INSTALLATION: f"<html>{SENTINEL_TOKEN}</html>"},
+        {TOKEN: (201, f'{{"token": "{SENTINEL_TOKEN}"')},
         MALFORMED.format("JSONDecodeError"),
     ),
-    "installations-not-json": ("bodies", {INSTALLATIONS: "{"}, MALFORMED.format("JSONDecodeError")),
+    "token-answer-empty": ("bodies", {TOKEN: (201, "")}, MALFORMED.format("TypeError")),
+    "installation-without-an-account": ("bodies", {INSTALLATION: (200, "{}")}, MALFORMED.format("KeyError")),
+    "installation-not-json": (
+        "bodies",
+        {INSTALLATION: (200, f"<html>{SENTINEL_TOKEN}</html>")},
+        MALFORMED.format("JSONDecodeError"),
+    ),
+    "installations-not-json": ("bodies", {INSTALLATIONS: (200, "{")}, MALFORMED.format("JSONDecodeError")),
     "installations-not-a-list": (
         "bodies",
-        {INSTALLATIONS: f'"{SENTINEL_TOKEN}"'},
+        {INSTALLATIONS: (200, f'"{SENTINEL_TOKEN}"')},
         MALFORMED.format("AssertionError"),
     ),
-    "installations-of-numbers": ("bodies", {INSTALLATIONS: "[5]"}, MALFORMED.format("TypeError")),
+    "installations-of-numbers": ("bodies", {INSTALLATIONS: (200, "[5]")}, MALFORMED.format("TypeError")),
+    "token-refusal-of-a-list": (
+        "bodies",
+        {TOKEN: (422, f'["{SENTINEL_TOKEN}"]')},
+        MALFORMED.format("AttributeError"),
+    ),
+    "refusal-message-not-a-string": (
+        "bodies",
+        {INSTALLATIONS: (401, f'{{"message": ["{SENTINEL_TOKEN}"]}}')},
+        MALFORMED.format("AttributeError"),
+    ),
+    "rate-limit-reset-not-a-number": (
+        "headers",
+        {TOKEN: {"X-RateLimit-Reset": SENTINEL_TOKEN}},
+        MALFORMED.format("ValueError"),
+    ),
+    "rate-limit-reset-infinite": (
+        "headers",
+        {INSTALLATIONS: {"X-RateLimit-Reset": "1e309"}},
+        MALFORMED.format("OverflowError"),
+    ),
+    "link-malformed": ("headers", {INSTALLATIONS: {"Link": SENTINEL_TOKEN}}, MALFORMED.format("ValueError")),
+    "accepted-again-and-again": ("bodies", {INSTALLATIONS: (202, "[]")}, MALFORMED.format("RecursionError")),
 }
 
 
@@ -272,9 +323,11 @@ class FakeGitHubApp:
         #: The requests it refuses, by method and path, and the status it answers each with. The refusal's message
         #: is :data:`SENTINEL_TOKEN`.
         self.refusals: Dict[Tuple[str, str], int] = {}
-        #: The bodies it answers with as they are, by method and path, in place of its own: answers that aren't what
-        #: GitHub's API documents.
-        self.bodies: Dict[Tuple[str, str], str] = {}
+        #: The answers it gives as they are, a status and a body by method and path, in place of its own: answers that
+        #: aren't what GitHub's API documents.
+        self.bodies: Dict[Tuple[str, str], Tuple[int, str]] = {}
+        #: The headers it adds to its answers, by method and path.
+        self.headers: Dict[Tuple[str, str], Dict[str, str]] = {}
 
     # --- Public methods ---
 
@@ -293,10 +346,11 @@ class FakeGitHubApp:
     def _answer(self, request: requests.PreparedRequest) -> Tuple[int, Dict[str, str], str]:
         """
         :param request: A request to GitHub's API.
-        :return: The answer's status, headers and body.
+        :return: The answer's status, headers and body, with the headers :attr:`headers` adds.
         """
         asked = (str(request.method), urlsplit(request.url).path)
-        return self._respond(request, asked)
+        status, headers, body = self._respond(request, asked)
+        return status, {**headers, **self.headers.get(asked, {})}, body
 
     @staticmethod
     def _json(status: int, data: Any) -> Tuple[int, Dict[str, str], str]:
@@ -320,7 +374,8 @@ class FakeGitHubApp:
         if asked == TOKEN:
             self.token_requests.append(json.loads(request.body or "null"))
         if asked in self.bodies:
-            return (201 if asked == TOKEN else 200), {"Content-Type": "application/json"}, self.bodies[asked]
+            status, body = self.bodies[asked]
+            return status, {"Content-Type": "application/json"}, body
         installation = {"id": INSTALLATION_ID, "target_type": "Organization", "account": {"login": self.organization}}
         if asked == INSTALLATIONS:
             return self._json(200, [installation])

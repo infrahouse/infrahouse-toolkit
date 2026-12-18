@@ -259,9 +259,11 @@ Entry points are registered in `setup.py` `console_scripts`.
   token unusable), which the command turns into one line on stderr, all of stderr, and exit 1. The message is made of
   the inputs and GitHub's HTTP status, a KMS error code in `KMS_ERROR_CODES` or an error's class name, never of text
   from GitHub's or AWS's answers; the error under it isn't chained (`from None`), since PyGithub's holds GitHub's
-  answer. Core's plain `RuntimeError` is the missing installation; its subclasses propagate. An answer that isn't
-  JSON or isn't of the documented shape (`MALFORMED_ANSWER_ERRORS`, PyGithub's `assert`s among them) and a token that
-  isn't a string of visible ASCII characters are both "unusable": PyGithub gives `None` for an answer without a
+  answer. Core's plain `RuntimeError` is the missing installation; its other subclasses propagate. An answer that
+  isn't what GitHub's API documents, in its body, status or headers (`MALFORMED_ANSWER_ERRORS`, caught around the one
+  call of the token source: PyGithub's `assert`s, its `AttributeError` on a refusal that isn't a JSON object, a
+  `ValueError` or `OverflowError` on a rate-limit or `Link` header, a `RecursionError` on 202 after 202) and a token
+  that isn't a string of visible ASCII characters are both "unusable": PyGithub gives `None` for an answer without a
   token. Tests (`cli/ih_github/tests/`): click's runner with the real `setup_logging()`, the answers' loggers at DEBUG
   themselves and a handler on `github`; a stubbed token source that logs as the libraries can; core's own against a
   fake of GitHub's App API; runs in a process of its own; and control tests that patch the silence out and show the
