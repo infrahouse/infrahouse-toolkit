@@ -10,6 +10,7 @@ Subpackages
    infrahouse_toolkit.cli.ih_github.cmd_config_drift_pr
    infrahouse_toolkit.cli.ih_github.cmd_run
    infrahouse_toolkit.cli.ih_github.cmd_runner
+   infrahouse_toolkit.cli.ih_github.cmd_runner_app_token
    infrahouse_toolkit.cli.ih_github.cmd_scan
 
 Submodules

@@ -82,7 +82,7 @@ Entry points are registered in `setup.py` `console_scripts`.
 | `ih-certbot` | Bundled certbot wrapper |
 | `ih-ec2` | EC2 instance management; Session Manager shells and tunnels, SSM Run Command |
 | `ih-elastic` | Elasticsearch cluster operations |
-| `ih-github` | GitHub integration (runners, CI/CD); `config-drift-pr` opens the drift pull request as the App |
+| `ih-github` | GitHub: runners, CI/CD; `config-drift-pr`: the drift pull request; `runner-app-token`: runnerd's token |
 | `ih-mysql` | MySQL/Percona cluster bootstrap |
 | `ih-openvpn` | OpenVPN certificate management |
 | `ih-plan` | Terraform plan helpers; `has-changes` says whether a saved plan has changes |
@@ -245,6 +245,20 @@ Entry points are registered in `setup.py` `console_scripts`.
   environment variable, argument, file or URL. Tests: `FakeGitHub` (`config_drift/tests/conftest.py`), GitHub's API
   for one repository in memory through `responses`, with a fake token source; it patches out PyGithub's one-second
   wait between writes
+- `infrahouse_toolkit/cli/ih_github/cmd_runner_app_token/` — `ih-github runner-app-token` (SEC-94), for runnerd's
+  `token_command`: prints the token of the runner App's installation in `--org`, and nothing else. The token comes
+  from core's `GitHubAppTokenSource` and `KMSSigner` (`--kms-key-arn` is a key's ARN or an alias's; the region is the
+  ARN's), with `organization_self_hosted_runners: write` only and no repositories, so PyGithub makes the exchange.
+  `setup_logging()` sends INFO to stdout, which is the token's: the command first points the root logger's stdout
+  handlers at stderr. At DEBUG, PyGithub logs GitHub's answer, the token in it (2.11 leaves its logger's level to the
+  root logger; earlier releases set INFO), and botocore logs KMS's: the command keeps the `github` and `botocore`
+  loggers above DEBUG, so `--debug` shows the other loggers' records only. A failure is an `IHRunnerAppTokenError`
+  (`cli/ih_github/exceptions.py`: JWT not signed, App not installed, token not granted, token unusable), which the
+  command turns into one line on stderr and exit 1. Core's plain `RuntimeError` is the missing installation; its
+  subclasses propagate. A token that isn't a string of visible ASCII characters is never printed: PyGithub gives
+  `None` for an answer without one. Tests (`cli/ih_github/tests/`): click's runner with the real `setup_logging()`, a
+  stubbed token source that logs as the libraries can, core's own against a fake of GitHub's App API, a run in a
+  process of its own, and control tests that patch each logging change out and show the leak
 
 ### Key Dependencies
 

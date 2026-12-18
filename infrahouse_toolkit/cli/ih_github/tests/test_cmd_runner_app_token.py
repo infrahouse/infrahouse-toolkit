@@ -615,3 +615,28 @@ def test_core_token_source_failures(cli, github_app, logs, break_github, line, d
 
     assert_failed(result, logs, line, debug)
     assert "Traceback" not in result.stderr
+
+
+def test_help_says_what_stdout_is():
+    """ih-github lists the command, and its --help names the inputs and says what stdout and a failure are."""
+    runner = CliRunner()
+
+    assert "runner-app-token  Print an installation token of the runner GitHub App." in (
+        runner.invoke(ih_github, ["--help"]).output
+    )
+    result = runner.invoke(ih_github, ["runner-app-token", "--help"])
+
+    assert result.exit_code == 0, result.output
+    help_text = " ".join(result.output.split())
+    for text in (
+        "Print an installation token of the runner GitHub App, and nothing else.",
+        "--app-id",
+        "--kms-key-arn",
+        "--org",
+        "organization_self_hosted_runners: write and no other",
+        "stdout is the token and a newline",
+        "Log records never go to stdout here",
+        "one line on stderr that says what failed, and exits 1",
+        "A value of the wrong form exits 2 before anything is signed.",
+    ):
+        assert text in help_text

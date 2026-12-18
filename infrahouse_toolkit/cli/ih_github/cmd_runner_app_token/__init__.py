@@ -2,9 +2,57 @@
 .. topic:: ``ih-github runner-app-token``
 
     A ``ih-github runner-app-token`` subcommand: prints an installation token of the runner App, the GitHub App that
-    registers and removes an organization's self-hosted runners.
+    registers and removes an organization's self-hosted runners, and nothing else. It is for runnerd's
+    ``token_command``: runnerd runs the command each time it calls GitHub's API, takes the whole of its stdout as the
+    token, and stores nothing.
 
-    See ``ih-github runner-app-token --help`` for more details.
+    A runnerd host runs it with its instance role, which may sign with the App's private key in KMS; a job in a slot
+    can't reach that role. In runnerd's configuration the command is an argument list:
+
+    .. code-block:: json
+
+        {
+            "token_command": [
+                "ih-github", "runner-app-token",
+                "--app-id", "123456",
+                "--kms-key-arn", "arn:aws:kms:us-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+                "--org", "example-org"
+            ]
+        }
+
+    **Inputs.** Each is an option, and all three are required. None comes from an environment variable: the argument
+    list is the whole request.
+
+    - ``--app-id``: the App's ID.
+    - ``--kms-key-arn``: the ARN of the KMS key that holds the App's private key, or of an alias of that key. The
+      key's region is the ARN's.
+    - ``--org``: the organization. The token is of the App's installation in it.
+
+    **What it does.** It asks GitHub for the token of the App's installation in the organization, with the
+    permission ``organization_self_hosted_runners: write`` and no other, and for no repositories in particular,
+    through infrahouse-core's ``GitHubAppTokenSource`` and ``KMSSigner``: KMS signs the App's JWT, and the private key
+    never leaves KMS. GitHub expires the token after an hour.
+
+    **Output.** One line on stdout: the token, and a newline. Nothing else is ever on stdout, with ``--debug`` too.
+    ``ih-github`` sends INFO log records to stdout; while this command runs they go to stderr, where the warnings and
+    errors are, whether the toolkit or a library logs them.
+
+    **The token** is on stdout and nowhere else: not on stderr, and in no log record, environment variable, argument
+    or file. At DEBUG, PyGithub logs GitHub's answers, the token among them, and botocore logs KMS's, the JWT's
+    signature among them. The command keeps both libraries' loggers above DEBUG, so ``--debug`` shows the other
+    loggers' DEBUG records only, on stderr.
+
+    **Failures** print nothing on stdout and one line on stderr, ``Error:`` and what failed, and exit 1:
+
+    - KMS didn't sign the App's JWT: it refused to (the role may not sign with the key, the key is disabled), or it
+      couldn't be called (no credentials, no connection).
+    - The App has no installation in the organization.
+    - GitHub gave no token: it refused the App's JWT or the request for the token, or couldn't be reached. The line
+      has GitHub's status and message.
+    - GitHub's answer holds no token that can be printed: one of visible ASCII characters. What it holds instead is
+      never shown.
+
+    A value of the wrong form, or a missing option, exits 2 before anything is signed or sent.
 """
 
 import re
@@ -171,13 +219,21 @@ def cmd_runner_app_token(app_id: int, kms_key_arn: str, org: str) -> None:
     """
     Print an installation token of the runner GitHub App, and nothing else.
 
-    It needs AWS credentials that may call kms:Sign on the App's key. It gets the token of the App's installation in
-    --org, with the permission organization_self_hosted_runners: write and no other, and prints it on stdout,
-    followed by a newline.
+    It is for runnerd's token_command, which takes the whole of stdout as the token. It needs AWS credentials that
+    may call kms:Sign on the App's key: a runnerd host's role. KMS signs the App's JWT, and GitHub gives the token of
+    the App's installation in --org, with the permission organization_self_hosted_runners: write and no other.
 
-    If it can't, it prints nothing on stdout and one line on stderr that says what failed, and exits 1: KMS didn't
-    sign the App's JWT, the App has no installation in --org, GitHub gave no token, or its answer holds none that
-    can be printed.
+    \b
+    stdout is the token and a newline:
+        ih-github runner-app-token --app-id 123456 --org example-org \\
+            --kms-key-arn arn:aws:kms:us-west-1:123456789012:alias/example
+
+    Log records never go to stdout here, INFO ones among them: they go to stderr. The token is in none of them, with
+    --debug too, and in no environment variable, argument or file.
+
+    If it can't get the token, it prints nothing on stdout and one line on stderr that says what failed, and exits
+    1: KMS didn't sign the App's JWT, the App has no installation in --org, GitHub gave no token, or its answer holds
+    none that can be printed. A value of the wrong form exits 2 before anything is signed.
     """
     # First, before anything can be logged: stdout is the token's alone, and no log record holds the token.
     _keep_logs_off_stdout()
