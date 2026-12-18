@@ -248,10 +248,12 @@ Entry points are registered in `setup.py` `console_scripts`.
 - `infrahouse_toolkit/cli/ih_github/cmd_runner_app_token/` — `RunnerAppToken`, behind `ih-github runner-app-token`
   (SEC-94), for runnerd's `token_command`: the command prints the token of the runner App's installation in `--org`,
   and nothing else. `mint()` gets it from core's `GitHubAppTokenSource` and `KMSSigner` (`--kms-key-arn` is a key's
-  ARN or an alias's, in the `aws` partition; the region is the ARN's), with `organization_self_hosted_runners: write`
-  only and no repositories, so PyGithub makes the exchange. `setup_logging()` sends INFO to stdout, which is the
-  token's, and at DEBUG PyGithub logs GitHub's answer, the token in it, and botocore logs KMS's. So `mint()` runs
-  under `logging.disable(CRITICAL)`: no logger makes a record, whatever its own level or handlers (a child logger at
+  ARN or an alias's; the region is the ARN's, and `AWSPartitionARN` in `params.py` refuses one that botocore's
+  `get_partition_for_region()` doesn't put in `aws`, such as `cn-north-1`), with `organization_self_hosted_runners:
+  write` only and no repositories, so PyGithub makes the exchange. `setup_logging()` sends INFO to stdout, which is
+  the token's, and at DEBUG PyGithub logs GitHub's answer, the token in it, and botocore logs KMS's. So `mint()`, and
+  the region's lookup, which botocore logs at DEBUG, run in a `NoLogging` block (`cli/ih_github/silence.py`,
+  `logging.disable(CRITICAL)`): no logger makes a record, whatever its own level or handlers (a child logger at
   DEBUG; the stderr handler that PyGithub up to 2.10 gives the `github` logger), and `--debug` adds nothing. A failure
   is an `IHRunnerAppTokenError` (`cli/ih_github/exceptions.py`: JWT not signed, App not installed, token not granted,
   token unusable), which the command turns into one line on stderr, all of stderr, and exit 1. The message is made of

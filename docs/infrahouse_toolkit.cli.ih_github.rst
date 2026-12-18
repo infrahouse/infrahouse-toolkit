@@ -40,6 +40,14 @@ infrahouse\_toolkit.cli.ih\_github.params module
    :undoc-members:
    :show-inheritance:
 
+infrahouse\_toolkit.cli.ih\_github.silence module
+-------------------------------------------------
+
+.. automodule:: infrahouse_toolkit.cli.ih_github.silence
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 Module contents
 ---------------
 

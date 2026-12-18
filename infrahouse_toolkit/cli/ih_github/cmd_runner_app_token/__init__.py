@@ -25,7 +25,8 @@
 
     - ``--app-id``: the App's ID.
     - ``--kms-key-arn``: the ARN of the KMS key that holds the App's private key, or of an alias of that key. The
-      key's region is the ARN's.
+      key's region is the ARN's, and must be one that botocore puts in the ``aws`` partition: botocore would call
+      another partition's KMS for a region of China's, such as ``cn-north-1``.
     - ``--org``: the organization. The token is of the App's installation in it.
 
     **What it does.** It asks GitHub for the token of the App's installation in the organization, with the
@@ -35,10 +36,11 @@
 
     **Output.** One line on stdout: the token, and a newline. Nothing else is ever on stdout.
 
-    **Logs.** None. While the token is asked for, no log record is made: not by the toolkit and not by a library, at
-    any level, whatever a logger's own level or handlers. So ``--debug`` adds nothing to this command. ``ih-github``
-    sends INFO records to stdout, which is the token's alone here. And at DEBUG, PyGithub logs GitHub's answers, the
-    token among them, and botocore logs KMS's, the signature of the App's JWT among them.
+    **Logs.** None. While the command checks ``--kms-key-arn``'s region and asks for the token, no log record is made:
+    not by the toolkit and not by a library, at any level, whatever a logger's own level or handlers. So ``--debug``
+    adds nothing to this command. ``ih-github`` sends INFO records to stdout, which is the token's alone here. And at
+    DEBUG, PyGithub logs GitHub's answers, the token among them, and botocore logs KMS's, the signature of the App's
+    JWT among them.
 
     **The token** is on stdout and nowhere else: not on stderr, and in no log record, environment variable, argument
     or file.
@@ -61,10 +63,7 @@
 """
 
 import json
-import logging
 import re
-from contextlib import contextmanager
-from typing import Iterator
 
 import click
 import requests
@@ -80,6 +79,7 @@ from infrahouse_toolkit.cli.ih_github.exceptions import (
     IHRunnerAppTokenUnusable,
 )
 from infrahouse_toolkit.cli.ih_github.params import KMS_KEY_ARN, ORGANIZATION
+from infrahouse_toolkit.cli.ih_github.silence import NoLogging
 
 
 class RunnerAppToken:  # pylint: disable=too-few-public-methods
@@ -94,9 +94,10 @@ class RunnerAppToken:  # pylint: disable=too-few-public-methods
     A runner with this token receives any job of the organization, so the token leaves :meth:`mint` as its return
     value and in no other way:
 
-    - No log record is made while it runs. ``logging.disable()`` turns every call of every logger into nothing,
-      whatever the logger's level and handlers, a library's own handler among them. At DEBUG, PyGithub logs GitHub's
-      answers, the token among them, and botocore logs KMS's, the signature of the App's JWT among them.
+    - No log record is made while it runs: it asks for the token in a :class:`NoLogging` block, in which every call
+      of every logger does nothing, whatever the logger's level and handlers, a library's own handler among them. At
+      DEBUG, PyGithub logs GitHub's answers, the token among them, and botocore logs KMS's, the signature of the App's
+      JWT among them.
     - No error it raises has text from GitHub's or AWS's answers, in its message or in a cause: the message is made
       here, of the constructor's arguments, an HTTP status, an error code in :attr:`KMS_ERROR_CODES` or the name of
       an error's class, and the error under it isn't chained.
@@ -174,7 +175,7 @@ class RunnerAppToken:  # pylint: disable=too-few-public-methods
             of visible ASCII characters.
         :raises RuntimeError: A subclass of it, such as ``NotImplementedError``: a bug, raised as it is.
         """
-        with self._no_logging():
+        with NoLogging():
             token = self._ask()
         # PyGithub gives None for an answer without a token. Printed, it would be the token runnerd sends to GitHub.
         if not isinstance(token, str) or not self.USABLE_TOKEN.fullmatch(token):
@@ -264,24 +265,6 @@ class RunnerAppToken:  # pylint: disable=too-few-public-methods
             return code
         return "an error whose code isn't one that kms:Sign documents, so it isn't shown"
 
-    @staticmethod
-    @contextmanager
-    def _no_logging() -> Iterator[None]:
-        """
-        Make no log record while the block runs, in any logger, at any level up to CRITICAL: a call of a logger does
-        nothing then, whatever the logger's own level, and whatever handlers it or its parents have. The earlier
-        setting is back afterwards.
-
-        :return: A context manager.
-        :rtype: Iterator[None]
-        """
-        earlier = logging.root.manager.disable
-        logging.disable(logging.CRITICAL)
-        try:
-            yield
-        finally:
-            logging.disable(earlier)
-
     def _refusal(self, status: int) -> str:
         """
         :param status: The HTTP status GitHub answered with.
@@ -313,7 +296,7 @@ class RunnerAppToken:  # pylint: disable=too-few-public-methods
     type=KMS_KEY_ARN,
     required=True,
     help="The ARN of the KMS key that holds the App's private key, or of an alias of that key. The key's region is "
-    "the ARN's.",
+    "the ARN's, a region of the aws partition.",
 )
 @click.option(
     "--org",

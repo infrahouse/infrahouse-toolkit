@@ -5,7 +5,11 @@ Click parameter types of ``ih-github`` commands.
 import re
 from typing import Any, Optional
 
+import botocore.session
 import click
+from botocore.exceptions import UnknownRegionError
+
+from infrahouse_toolkit.cli.ih_github.silence import NoLogging
 
 
 class PatternType(click.ParamType):
@@ -37,6 +41,52 @@ class PatternType(click.ParamType):
         return value
 
 
+class AWSPartitionARN(PatternType):
+    """
+    An ARN that a regular expression matches in full, whose region, its fourth field, botocore puts in the ``aws``
+    partition.
+
+    botocore calls a service at an endpoint of the partition that it puts the region in: for ``cn-north-1`` it would
+    call the China partition's, whatever the ARN's own partition field says. So the region is looked up as botocore
+    looks it up, with its own data of the partitions' regions, and a region of another partition, or of none, is
+    refused. The lookup makes no log record: botocore logs at DEBUG as it loads its data.
+
+    :param name: The type's name, for ``--help``.
+    :type name: str
+    :param pattern: The regular expression. Its fourth field, between the third and fourth colon, is the region.
+    :type pattern: str
+    :param description: What a value is, for the error: "<value> isn't <description>."
+    :type description: str
+    """
+
+    #: The partition that the ARN's region must be in.
+    PARTITION = "aws"
+
+    def convert(self, value: Any, param: Optional[click.Parameter], ctx: Optional[click.Context]) -> str:
+        """
+        :param value: The value.
+        :param param: The parameter.
+        :param ctx: The context.
+        :return: The value, as given.
+        """
+        arn = super().convert(value, param, ctx)
+        region = arn.split(":")[3]
+        with NoLogging():
+            try:
+                partition = botocore.session.get_session().get_partition_for_region(region)
+            except UnknownRegionError:
+                partition = None
+        if partition != self.PARTITION:
+            where = f"the partition {partition}" if partition else "no partition"
+            self.fail(
+                f"{value!r} isn't an ARN of the {self.PARTITION} partition: botocore puts its region, {region}, in"
+                f" {where}.",
+                param,
+                ctx,
+            )
+        return arn
+
+
 #: A commit's full SHA, as ``GITHUB_SHA`` has it.
 COMMIT_SHA = PatternType("sha", r"[0-9a-f]{40}", "a commit's full SHA, 40 lowercase hex digits")
 #: A drift branch. Only such a branch is ever moved by force.
@@ -52,10 +102,10 @@ KMS_ALIAS_ARN = PatternType(
     "a KMS alias ARN, arn:aws:kms:<region>:<account>:alias/<name>",
 )
 #: The ARN of a KMS key, or of a key's alias, in the ``aws`` partition. Its fourth field is the key's region, of the
-#: form that partition's regions have: ``us-west-1``. A key's ID is as AWS writes it: a UUID in lowercase, or
-#: ``mrk-`` and 32 hex digits for a multi-Region key. An alias's name, ``alias/`` included, is 256 characters at most,
-#: as KMS allows.
-KMS_KEY_ARN = PatternType(
+#: form that partition's regions have, ``us-west-1``, and one that botocore puts in that partition. A key's ID is as
+#: AWS writes it: a UUID in lowercase, or ``mrk-`` and 32 hex digits for a multi-Region key. An alias's name,
+#: ``alias/`` included, is 256 characters at most, as KMS allows.
+KMS_KEY_ARN = AWSPartitionARN(
     "arn",
     r"arn:aws:kms:[a-z]{2}-[a-z]+-[0-9]{1,2}:[0-9]{12}:"
     r"(?:key/(?:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|mrk-[0-9a-f]{32})|alias/[A-Za-z0-9/_-]{1,250})",

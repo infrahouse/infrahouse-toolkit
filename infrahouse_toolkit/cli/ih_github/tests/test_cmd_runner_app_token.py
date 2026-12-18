@@ -296,6 +296,23 @@ class FakeGitHubApp:
         :return: The answer's status, headers and body.
         """
         asked = (str(request.method), urlsplit(request.url).path)
+        return self._respond(request, asked)
+
+    @staticmethod
+    def _json(status: int, data: Any) -> Tuple[int, Dict[str, str], str]:
+        """
+        :param status: An answer's HTTP status.
+        :param data: Its body, to be written as JSON.
+        :return: The answer's status, headers and body.
+        """
+        return status, {"Content-Type": "application/json"}, json.dumps(data)
+
+    def _respond(self, request: requests.PreparedRequest, asked: Tuple[str, str]) -> Tuple[int, Dict[str, str], str]:
+        """
+        :param request: A request to GitHub's API.
+        :param asked: Its method and path.
+        :return: The answer's status, headers and body.
+        """
         if request.headers.get("Authorization") != f"Bearer {FAKE_JWT}":
             return self._json(401, {"message": "A JSON web token could not be decoded"})
         if asked in self.refusals:
@@ -318,15 +335,6 @@ class FakeGitHubApp:
             }
             return self._json(201, answer)
         return self._json(404, {"message": "Not Found"})
-
-    @staticmethod
-    def _json(status: int, data: Any) -> Tuple[int, Dict[str, str], str]:
-        """
-        :param status: An answer's HTTP status.
-        :param data: Its body, to be written as JSON.
-        :return: The answer's status, headers and body.
-        """
-        return status, {"Content-Type": "application/json"}, json.dumps(data)
 
 
 class FakeSigner:
@@ -611,6 +619,10 @@ def test_prints_the_token(cli: CommandLine, token_source: FakeTokenSource, kms_k
         ("kms_key_arn", "arn:aws:kms:US-WEST-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"),
         ("kms_key_arn", "arn:aws:kms:us-gov-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"),
         ("kms_key_arn", "arn:aws:kms:uswest1:123456789012:alias/github-app-example"),
+        # Regions of the aws partition's form that botocore puts in another partition, China's, or in none.
+        ("kms_key_arn", "arn:aws:kms:cn-north-1:123456789012:alias/github-app-example"),
+        ("kms_key_arn", "arn:aws:kms:cn-northwest-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab"),
+        ("kms_key_arn", "arn:aws:kms:zz-west-1:123456789012:alias/github-app-example"),
         ("kms_key_arn", "arn:aws:kms:us-west-1:1234:key/1234abcd-12ab-34cd-56ef-1234567890ab"),
         ("kms_key_arn", "arn:aws:kms:us-west-1:123456789012:1234abcd-12ab-34cd-56ef-1234567890ab"),
         ("kms_key_arn", "arn:aws:secretsmanager:us-west-1:123456789012:secret:github-app-example"),
@@ -639,6 +651,31 @@ def test_malformed_input_signs_nothing(
     assert f"Invalid value for '--{option.replace('_', '-')}'" in result.stderr
     cli.signer_class.assert_not_called()
     cli.source_class.assert_not_called()
+    assert token_source.requests == []
+    assert logs.records == []
+
+
+@pytest.mark.parametrize(
+    "region, where",
+    [("cn-north-1", "the partition aws-cn"), ("cn-northwest-1", "the partition aws-cn"), ("zz-west-1", "no partition")],
+)
+def test_region_of_another_partition_is_refused(
+    cli: CommandLine, token_source: FakeTokenSource, logs: RecordList, region: str, where: str
+) -> None:
+    """
+    botocore calls KMS in the partition that it puts the region in, so a key's region must be one of the aws
+    partition's as botocore sees it. The error names the partition botocore found, and botocore's lookup, which logs
+    at DEBUG as it loads its data, made no log record.
+    """
+    kms_key_arn = f"arn:aws:kms:{region}:123456789012:alias/github-app-example"
+
+    result = cli.run(debug=True, kms_key_arn=kms_key_arn)
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    message = f"isn't an ARN of the aws partition: botocore puts its region, {region}, in {where}."
+    assert message in " ".join(result.stderr.split())
+    cli.signer_class.assert_not_called()
     assert token_source.requests == []
     assert logs.records == []
 
@@ -732,7 +769,7 @@ def test_noisy_token_source_leaks_without_the_silence(cli: CommandLine, token_so
     """
     token_source.noisy = True
 
-    with mock.patch.object(CMD.RunnerAppToken, "_no_logging", contextlib.nullcontext):
+    with mock.patch.object(CMD, "NoLogging", contextlib.nullcontext):
         result = cli.run(debug=True)
 
     assert result.exit_code == 0, result.output
@@ -767,7 +804,7 @@ def test_pygithub_logs_the_token_without_the_silence(cli: CommandLine, logs: Rec
 
     If PyGithub stops logging answers, this fails, and the token no longer depends on the silence.
     """
-    with mock.patch.object(CMD.RunnerAppToken, "_no_logging", contextlib.nullcontext):
+    with mock.patch.object(CMD, "NoLogging", contextlib.nullcontext):
         result = cli.run(debug=True, real_token_source=True)
 
     assert result.exit_code == 0, result.output
