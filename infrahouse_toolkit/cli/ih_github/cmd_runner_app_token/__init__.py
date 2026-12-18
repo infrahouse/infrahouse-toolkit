@@ -26,7 +26,8 @@
     - ``--app-id``: the App's ID.
     - ``--kms-key-arn``: the ARN of the KMS key that holds the App's private key, or of an alias of that key. The
       key's region is the ARN's, and must be one that botocore puts in the ``aws`` partition: botocore would call
-      another partition's KMS for a region of China's, such as ``cn-north-1``.
+      another partition's KMS for a region of China's, such as ``cn-north-1``. The check reads botocore's own data of
+      the partitions' regions, and no AWS profile or configuration.
     - ``--org``: the organization. The token is of the App's installation in it.
 
     **What it does.** It asks GitHub for the token of the App's installation in the organization, with the
@@ -49,7 +50,8 @@
     all of stderr, with ``--debug`` too:
 
     - KMS didn't sign the App's JWT: it refused to (the role may not sign with the key, the key is disabled), or it
-      couldn't be called (no credentials, no connection).
+      couldn't be called (no credentials, no connection, an AWS profile that doesn't exist, a config or credentials
+      file that botocore can't read).
     - The App has no installation in the organization.
     - GitHub gave no token: it refused the App's JWT or the request for the token, or didn't answer.
     - GitHub's answers can't be used: one isn't what its API documents, in its body, its status or a header, or it
@@ -59,7 +61,9 @@
     or the name of an error's class. It never has text from GitHub's or AWS's answers, which no error of the command
     holds or chains.
 
-    A value of the wrong form, or a missing option, exits 2 before anything is signed or sent.
+    A value of the wrong form, or a missing option, exits 2 before anything is signed or sent. If botocore can't read
+    its own data of the partitions, to check ``--kms-key-arn``'s region, the command fails with one line and exit 1,
+    and nothing is signed or sent: only a broken installation of botocore does that.
 """
 
 import re

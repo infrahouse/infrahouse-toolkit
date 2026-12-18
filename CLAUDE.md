@@ -249,8 +249,11 @@ Entry points are registered in `setup.py` `console_scripts`.
   (SEC-94), for runnerd's `token_command`: the command prints the token of the runner App's installation in `--org`,
   and nothing else. `mint()` gets it from core's `GitHubAppTokenSource` and `KMSSigner` (`--kms-key-arn` is a key's
   ARN or an alias's; the region is the ARN's, and `AWSPartitionARN` in `params.py` refuses one that botocore's
-  `get_partition_for_region()` doesn't put in `aws`, such as `cn-north-1`), with `organization_self_hosted_runners:
-  write` only and no repositories, so PyGithub makes the exchange. `setup_logging()` sends INFO to stdout, which is
+  `EndpointResolver.get_partition_for_region()` doesn't put in `aws`, such as `cn-north-1`: it loads botocore's data
+  with `create_loader()` and makes no session, so it reads no AWS profile or config, and an error botocore raises
+  while it loads the data is one line and exit 1), with `organization_self_hosted_runners: write` only and no
+  repositories, so PyGithub makes the exchange. An AWS profile or config that botocore can't use fails when
+  `KMSSigner` makes its client, inside `mint()`, as one line. `setup_logging()` sends INFO to stdout, which is
   the token's, and at DEBUG PyGithub logs GitHub's answer, the token in it, and botocore logs KMS's. So `mint()`, and
   the region's lookup, which botocore logs at DEBUG, run in a `NoLogging` block (`cli/ih_github/silence.py`,
   `logging.disable(CRITICAL)`): no logger makes a record, whatever its own level or handlers (a child logger at

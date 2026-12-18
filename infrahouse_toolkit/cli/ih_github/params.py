@@ -5,9 +5,10 @@ Click parameter types of ``ih-github`` commands.
 import re
 from typing import Any, Optional
 
-import botocore.session
 import click
-from botocore.exceptions import UnknownRegionError
+from botocore.exceptions import BotoCoreError, UnknownRegionError
+from botocore.loaders import create_loader
+from botocore.regions import EndpointResolver
 
 from infrahouse_toolkit.cli.ih_github.silence import NoLogging
 
@@ -49,7 +50,12 @@ class AWSPartitionARN(PatternType):
     botocore calls a service at an endpoint of the partition that it puts the region in: for ``cn-north-1`` it would
     call the China partition's, whatever the ARN's own partition field says. So the region is looked up as botocore
     looks it up, with its own data of the partitions' regions, and a region of another partition, or of none, is
-    refused. The lookup makes no log record: botocore logs at DEBUG as it loads its data.
+    refused as a bad value.
+
+    The lookup reads that data and nothing else: no botocore session is made, so no AWS profile or configuration is
+    read, and one that botocore can't use fails later, where the command calls AWS. If botocore can't read its data,
+    which only a broken installation of botocore does, the command fails with one line and exit 1, not as a bad
+    value. The lookup makes no log record: botocore logs at DEBUG as it loads its data.
 
     :param name: The type's name, for ``--help``.
     :type name: str
@@ -73,9 +79,13 @@ class AWSPartitionARN(PatternType):
         region = arn.split(":")[3]
         with NoLogging():
             try:
-                partition = botocore.session.get_session().get_partition_for_region(region)
+                partition = self._partition(region)
             except UnknownRegionError:
                 partition = None
+            except BotoCoreError as err:
+                raise click.ClickException(
+                    f"botocore couldn't look up the partition of the region {region}: {type(err).__name__}."
+                ) from None
         if partition != self.PARTITION:
             where = f"the partition {partition}" if partition else "no partition"
             self.fail(
@@ -85,6 +95,18 @@ class AWSPartitionARN(PatternType):
                 ctx,
             )
         return arn
+
+    @staticmethod
+    def _partition(region: str) -> str:
+        """
+        :param region: A region's name.
+        :type region: str
+        :return: The partition that botocore puts the region in, by its data of the partitions' regions alone.
+        :rtype: str
+        :raises UnknownRegionError: If botocore puts the region in no partition.
+        :raises BotoCoreError: If botocore can't read its data.
+        """
+        return EndpointResolver(create_loader().load_data("endpoints")).get_partition_for_region(region)
 
 
 #: A commit's full SHA, as ``GITHUB_SHA`` has it.

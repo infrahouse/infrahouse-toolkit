@@ -12,11 +12,13 @@ import contextlib
 import inspect
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
 import traceback
 from importlib import import_module
+from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Type
 from unittest import mock
 from urllib.parse import urlsplit
@@ -27,6 +29,7 @@ import responses
 from botocore.exceptions import (
     BotoCoreError,
     ClientError,
+    DataNotFoundError,
     EndpointConnectionError,
     NoCredentialsError,
 )
@@ -119,6 +122,16 @@ with mock.patch.object(CMD, "KMSSigner"), mock.patch.object(CMD, "GitHubAppToken
 CMD = import_module("infrahouse_toolkit.cli.ih_github.cmd_runner_app_token")
 #: The ih-github group's module, which calls setup_logging().
 GROUP = import_module("infrahouse_toolkit.cli.ih_github")
+#: The module of ih-github's parameter types, whose KMS_KEY_ARN looks the region's partition up with botocore's data.
+PARAMS = import_module("infrahouse_toolkit.cli.ih_github.params")
+
+#: The ways an AWS configuration can be one that botocore can't use, by :meth:`AWSConfiguration.break_it`, and the
+#: class of botocore's error for each.
+BROKEN_AWS_CONFIGURATIONS = {
+    "missing-profile": "ProfileNotFound",
+    "config-not-ini": "ConfigParseError",
+    "credentials-not-ini": "ConfigParseError",
+}
 
 
 class AnswerError:
@@ -306,6 +319,50 @@ GITHUB_FAILURES: Dict[str, Tuple[str, Any, str]] = {
 }
 
 
+class AWSConfiguration:
+    """
+    The AWS environment of one test: no credentials and no AWS setting from the environment the tests run in, no
+    instance metadata, and AWS's config and credentials files of the test's own, empty. :meth:`break_it` makes it one
+    that botocore can't use.
+
+    :param monkeypatch: The test's ``monkeypatch``, which restores the environment afterwards.
+    :param directory: A directory of the test's own, for the files.
+    """
+
+    #: Text that botocore can't read as an INI file.
+    NOT_INI = "this isn't [an INI file\n["
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
+        self._monkeypatch = monkeypatch
+        self._config = directory / "config"
+        self._credentials = directory / "credentials"
+        for path in (self._config, self._credentials):
+            path.write_text("", encoding="utf-8")
+        for name in [name for name in os.environ if name.startswith("AWS_")]:
+            monkeypatch.delenv(name)
+        monkeypatch.setenv("AWS_CONFIG_FILE", str(self._config))
+        monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", str(self._credentials))
+        monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+
+    # --- Public methods ---
+
+    def break_it(self, how: str) -> None:
+        """
+        Make the configuration one that botocore can't use.
+
+        :param how: One of :data:`BROKEN_AWS_CONFIGURATIONS`: ``missing-profile``, ``AWS_PROFILE`` names a profile that
+            the files don't have; ``config-not-ini`` or ``credentials-not-ini``, that file isn't an INI file.
+        """
+        if how == "missing-profile":
+            self._monkeypatch.setenv("AWS_PROFILE", "missing-profile")
+        elif how == "config-not-ini":
+            self._config.write_text(self.NOT_INI, encoding="utf-8")
+        elif how == "credentials-not-ini":
+            self._credentials.write_text(self.NOT_INI, encoding="utf-8")
+        else:
+            raise ValueError(f"No way to break the AWS configuration called {how!r}")
+
+
 class FakeGitHubApp:
     """
     GitHub's REST API for a GitHub App with one installation, in memory: as much of it as infrahouse-core's
@@ -316,6 +373,8 @@ class FakeGitHubApp:
     """
 
     def __init__(self) -> None:
+        #: Every request it got, by method and path.
+        self.requests: List[Tuple[str, str]] = []
         #: The bodies of the requests for an installation token.
         self.token_requests: List[Any] = []
         #: The organization the App is installed in. Tests may set another.
@@ -349,6 +408,7 @@ class FakeGitHubApp:
         :return: The answer's status, headers and body, with the headers :attr:`headers` adds.
         """
         asked = (str(request.method), urlsplit(request.url).path)
+        self.requests.append(asked)
         status, headers, body = self._respond(request, asked)
         return status, {**headers, **self.headers.get(asked, {})}, body
 
@@ -531,12 +591,16 @@ class CommandLine:
         assert result.stderr == ""
         assert self._logs.records == []
 
-    def run(self, debug: bool = False, real_token_source: bool = False, **replaced: Optional[str]) -> Result:
+    def run(
+        self, debug: bool = False, real_token_source: bool = False, real_signer: bool = False, **replaced: Optional[str]
+    ) -> Result:
         """
         Run the command.
 
         :param debug: Whether to give ``ih-github`` ``--debug``.
         :param real_token_source: Whether infrahouse-core's GitHubAppTokenSource mints the token, not the fake one.
+        :param real_signer: Whether infrahouse-core's KMSSigner signs the App's JWTs, not :class:`FakeSigner`. Only a
+            test whose AWS configuration fails before a request to KMS may ask for it.
         :param replaced: Another value for an option, ``kms_key_arn="..."``, or ``None`` to leave the option out,
             ``org=None``.
         :return: The run's result.
@@ -549,7 +613,11 @@ class CommandLine:
         # Click 8.1 mixes stderr into stdout unless mix_stderr=False; click 8.2 removed the argument and keeps
         # them apart.
         split = {"mix_stderr": False} if "mix_stderr" in inspect.signature(CliRunner.__init__).parameters else {}
-        signer_patch = mock.patch.object(CMD, "KMSSigner", return_value=FakeSigner())
+        signer_patch = (
+            mock.patch.object(CMD, "KMSSigner", wraps=CMD.KMSSigner)
+            if real_signer
+            else mock.patch.object(CMD, "KMSSigner", return_value=FakeSigner())
+        )
         source_patch = (
             mock.patch.object(CMD, "GitHubAppTokenSource", wraps=CMD.GitHubAppTokenSource)
             if real_token_source
@@ -557,6 +625,12 @@ class CommandLine:
         )
         with signer_patch as self.signer_class, source_patch as self.source_class:
             return CliRunner(**split).invoke(ih_github, arguments)
+
+
+@pytest.fixture(name="aws_configuration")
+def _aws_configuration(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AWSConfiguration:
+    """An AWS environment of the test's own: see :class:`AWSConfiguration`."""
+    return AWSConfiguration(monkeypatch, tmp_path)
 
 
 @pytest.fixture(name="token_source")
@@ -733,6 +807,72 @@ def test_region_of_another_partition_is_refused(
     cli.signer_class.assert_not_called()
     assert token_source.requests == []
     assert logs.records == []
+
+
+@pytest.mark.parametrize("how", BROKEN_AWS_CONFIGURATIONS.keys())
+def test_region_check_reads_no_aws_configuration(
+    cli: CommandLine, aws_configuration: AWSConfiguration, logs: RecordList, how: str
+) -> None:
+    """
+    The check of --kms-key-arn's region reads botocore's data of the partitions and no AWS configuration: with one
+    that botocore can't use, a region of China's is still refused as a bad value, exit 2, and nothing is signed.
+    """
+    aws_configuration.break_it(how)
+
+    result = cli.run(kms_key_arn="arn:aws:kms:cn-north-1:123456789012:alias/github-app-example")
+
+    assert result.exit_code == 2
+    assert result.stdout == ""
+    assert "botocore puts its region, cn-north-1, in the partition aws-cn." in " ".join(result.stderr.split())
+    cli.signer_class.assert_not_called()
+    assert logs.records == []
+
+
+@pytest.mark.parametrize("debug", [False, True], ids=["no-debug", "debug"])
+@pytest.mark.parametrize("how, error", BROKEN_AWS_CONFIGURATIONS.items(), ids=BROKEN_AWS_CONFIGURATIONS.keys())
+def test_aws_configuration_botocore_cant_use(
+    cli: CommandLine,
+    github_app: FakeGitHubApp,
+    aws_configuration: AWSConfiguration,
+    how: str,
+    error: str,
+    debug: bool,
+) -> None:
+    """
+    An AWS profile that doesn't exist, or a config or credentials file that isn't INI, with valid options: the
+    region's check passes, and botocore can't make the KMS client that infrahouse-core's KMSSigner asks for. So
+    nothing is signed, no request reaches AWS or GitHub, and the command fails with its one line, exit 1, as for any
+    other botocore failure.
+    """
+    aws_configuration.break_it(how)
+    request_to_aws = mock.patch(
+        "botocore.httpsession.URLLib3Session.send", side_effect=AssertionError("A request to AWS")
+    )
+
+    with request_to_aws as send:
+        result = cli.run(debug=debug, real_token_source=True, real_signer=True)
+
+    cli.assert_failed(result, f"{NOT_SIGNED}: botocore couldn't call it, {error}.")
+    cli.signer_class.assert_called_once_with(KMS_KEY_ARN, region="us-west-1")
+    send.assert_not_called()
+    assert github_app.requests == []
+
+
+@pytest.mark.parametrize("debug", [False, True], ids=["no-debug", "debug"])
+def test_region_lookup_failure_is_one_line(cli: CommandLine, token_source: FakeTokenSource, debug: bool) -> None:
+    """
+    botocore can't read its own data of the partitions, as only a broken installation of botocore can't: the check
+    of --kms-key-arn's region fails with one line and exit 1, not as a bad value, and nothing is signed. The line has
+    the class of botocore's error, not its text.
+    """
+    loader = mock.Mock(**{"load_data.side_effect": DataNotFoundError(data_path=f"endpoints {SENTINEL_TOKEN}")})
+
+    with mock.patch.object(PARAMS, "create_loader", return_value=loader):
+        result = cli.run(debug=debug)
+
+    cli.assert_failed(result, "botocore couldn't look up the partition of the region us-west-1: DataNotFoundError.")
+    cli.signer_class.assert_not_called()
+    assert token_source.requests == []
 
 
 @pytest.mark.parametrize("organization", ["e", "Example-Org-2", "example--org", "e" * 39])
