@@ -1,5 +1,8 @@
 """
-Tests for ``ih-github runner-app-token`` (SEC-94), through click's runner, with the token source stubbed.
+Tests for ``ih-github runner-app-token`` (SEC-94), through click's runner, with the real ``setup_logging()``.
+
+The token source is a stub, :class:`FakeTokenSource`, or infrahouse-core's own against a fake of GitHub's App API,
+:class:`FakeGitHubApp`, with a fake signer in KMS's place. One test runs the command in a process of its own.
 
 Nothing here reaches GitHub or AWS. Every value that looks like a credential is fake, and the AWS account in the ARNs
 is AWS's documented example account.
