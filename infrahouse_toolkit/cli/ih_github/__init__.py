@@ -15,6 +15,7 @@ from infrahouse_toolkit.cli.ih_github.cmd_backup import cmd_backup
 from infrahouse_toolkit.cli.ih_github.cmd_config_drift_pr import cmd_config_drift_pr
 from infrahouse_toolkit.cli.ih_github.cmd_run import cmd_run
 from infrahouse_toolkit.cli.ih_github.cmd_runner import cmd_runner
+from infrahouse_toolkit.cli.ih_github.cmd_runner_app_token import cmd_runner_app_token
 from infrahouse_toolkit.cli.ih_github.cmd_scan import cmd_scan
 
 LOG = getLogger()
@@ -40,6 +41,6 @@ def ih_github(ctx, **kwargs):  # pylint: disable=unused-argument
     setup_logging(debug=kwargs["debug"])
 
 
-for cmd in [cmd_run, cmd_runner, cmd_backup, cmd_scan, cmd_config_drift_pr]:
+for cmd in [cmd_run, cmd_runner, cmd_backup, cmd_scan, cmd_config_drift_pr, cmd_runner_app_token]:
     # noinspection PyTypeChecker
     ih_github.add_command(cmd)

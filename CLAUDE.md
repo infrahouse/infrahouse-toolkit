@@ -82,7 +82,7 @@ Entry points are registered in `setup.py` `console_scripts`.
 | `ih-certbot` | Bundled certbot wrapper |
 | `ih-ec2` | EC2 instance management; Session Manager shells and tunnels, SSM Run Command |
 | `ih-elastic` | Elasticsearch cluster operations |
-| `ih-github` | GitHub integration (runners, CI/CD); `config-drift-pr` opens the drift pull request as the App |
+| `ih-github` | GitHub: runners, CI/CD; `config-drift-pr`: the drift pull request; `runner-app-token`: runnerd's token |
 | `ih-mysql` | MySQL/Percona cluster bootstrap |
 | `ih-openvpn` | OpenVPN certificate management |
 | `ih-plan` | Terraform plan helpers; `has-changes` says whether a saved plan has changes |
@@ -245,6 +245,32 @@ Entry points are registered in `setup.py` `console_scripts`.
   environment variable, argument, file or URL. Tests: `FakeGitHub` (`config_drift/tests/conftest.py`), GitHub's API
   for one repository in memory through `responses`, with a fake token source; it patches out PyGithub's one-second
   wait between writes
+- `infrahouse_toolkit/cli/ih_github/cmd_runner_app_token/` — `RunnerAppToken`, behind `ih-github runner-app-token`
+  (SEC-94), for runnerd's `token_command`: the command prints the token of the runner App's installation in `--org`,
+  and nothing else. `mint()` gets it from core's `GitHubAppTokenSource` and `KMSSigner` (`--kms-key-arn` is a key's
+  ARN or an alias's; the region is the ARN's, and `AWSPartitionARN` in `params.py` refuses one that botocore's
+  `EndpointResolver.get_partition_for_region()` doesn't put in `aws`, such as `cn-north-1`: it loads botocore's data
+  with `create_loader()` and makes no session, so it reads no AWS profile or config, and an error botocore raises
+  while it loads the data is one line and exit 1), with `organization_self_hosted_runners: write` only and no
+  repositories, so PyGithub makes the exchange. An AWS profile or config that botocore can't use fails when
+  `KMSSigner` makes its client, inside `mint()`, as one line. `setup_logging()` sends INFO to stdout, which is
+  the token's, and at DEBUG PyGithub logs GitHub's answer, the token in it, and botocore logs KMS's. So `mint()`, and
+  the region's lookup, which botocore logs at DEBUG, run in a `NoLogging` block (`cli/ih_github/silence.py`,
+  `logging.disable(CRITICAL)`): no logger makes a record, whatever its own level or handlers (a child logger at
+  DEBUG; the stderr handler that PyGithub up to 2.10 gives the `github` logger), and `--debug` adds nothing. A failure
+  is an `IHRunnerAppTokenError` (`cli/ih_github/exceptions.py`: JWT not signed, App not installed, token not granted,
+  token unusable), which the command turns into one line on stderr, all of stderr, and exit 1. The message is made of
+  the inputs and GitHub's HTTP status, a KMS error code in `KMS_ERROR_CODES` or an error's class name, never of text
+  from GitHub's or AWS's answers; the error under it isn't chained (`from None`), since PyGithub's holds GitHub's
+  answer. Core's plain `RuntimeError` is the missing installation; its other subclasses propagate. An answer that
+  isn't what GitHub's API documents, in its body, status or headers (`MALFORMED_ANSWER_ERRORS`, caught around the one
+  call of the token source: PyGithub's `assert`s, its `AttributeError` on a refusal that isn't a JSON object, a
+  `ValueError` or `OverflowError` on a rate-limit or `Link` header, a `RecursionError` on 202 after 202) and a token
+  that isn't a string of visible ASCII characters are both "unusable": PyGithub gives `None` for an answer without a
+  token. Tests (`cli/ih_github/tests/`): click's runner with the real `setup_logging()`, the answers' loggers at DEBUG
+  themselves and a handler on `github`; a stubbed token source that logs as the libraries can; core's own against a
+  fake of GitHub's App API; runs in a process of its own; and control tests that patch the silence out and show the
+  leak
 
 ### Key Dependencies
 

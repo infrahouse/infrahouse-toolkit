@@ -896,11 +896,12 @@ As the name suggests, the ``ih-github`` command works with GitHub.
       --help     Show this message and exit.
 
     Commands:
-      backup           infrahouse-github-backup implementation.
-      config-drift-pr  Open or update the drift pull request as the GitHub App.
-      run              Run a command and publish its output to as a comment...
-      runner           Manage self-hosted runners.
-      scan             Scan the current directory for dependency...
+      backup            infrahouse-github-backup implementation.
+      config-drift-pr   Open or update the drift pull request as the GitHub App.
+      run               Run a command and publish its output to as a comment...
+      runner            Manage self-hosted runners.
+      runner-app-token  Print an installation token of the runner GitHub App.
+      scan              Scan the current directory for dependency...
 
 
 The ``ih-github run`` command can run a command and publish its output as a command in a pull request.
@@ -994,6 +995,22 @@ App ID, the KMS alias ARN, the repository, the planned commit and the workflow r
     Opened https://github.com/infrahouse/aws-service-example/pull/12
 
 See ``ih-github config-drift-pr --help``.
+
+The ``ih-github runner-app-token`` command prints an installation token of the runner App, the GitHub App that
+registers an organization's self-hosted runners, and nothing else. It is for runnerd's ``token_command``, which runs
+it for each call to GitHub's API and takes the whole of its stdout as the token. A runnerd host runs it with AWS
+credentials that may sign with the App's key in KMS. The token has the permission
+``organization_self_hosted_runners: write`` and no other. Nothing is logged while the token is asked for, so the token
+is in no log and ``--debug`` adds nothing. A failure is one line on stderr, with no text from GitHub's or AWS's
+answers, and exit 1.
+
+.. code-block:: bash
+
+    $ ih-github runner-app-token --app-id 123456 --org example-org \
+        --kms-key-arn arn:aws:kms:us-west-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab
+    <the installation token>
+
+See ``ih-github runner-app-token --help``.
 
 
 ``ih-plan``: summarize and publish Terraform plan to pull request
