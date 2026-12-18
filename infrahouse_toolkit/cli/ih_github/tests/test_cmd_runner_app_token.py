@@ -388,6 +388,10 @@ def test_prints_the_token(cli, token_source, kms_key_arn, region):
         ("org", "https://github.com/example-org"),
         ("org", "example org"),
         ("org", f"{ORGANIZATION}\n"),
+        ("org", "-example-org"),
+        ("org", "example-org-"),
+        ("org", "-"),
+        ("org", "e" * 40),
         ("org", ""),
     ],
 )
@@ -401,6 +405,16 @@ def test_malformed_input_signs_nothing(cli, token_source, option, value):
     cli.signer_class.assert_not_called()
     cli.source_class.assert_not_called()
     assert token_source.requests == []
+
+
+@pytest.mark.parametrize("organization", ["e", "Example-Org-2", "example--org", "e" * 39])
+def test_organization_as_github_allows_it(cli, token_source, organization):
+    """An organization's name is 39 letters, digits and hyphens at most, with no hyphen first or last."""
+    result = cli(org=organization)
+
+    assert result.exit_code == 0, result.output
+    assert result.stdout == f"{SENTINEL_TOKEN}\n"
+    assert [request["github_org_name"] for request in token_source.requests] == [organization]
 
 
 @pytest.mark.parametrize("option", ["app_id", "kms_key_arn", "org"])

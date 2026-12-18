@@ -60,7 +60,12 @@ KMS_KEY_ARN = PatternType(
     "a KMS key ARN, arn:aws:kms:<region>:<account>:key/<key ID>, or a KMS alias ARN, "
     "arn:aws:kms:<region>:<account>:alias/<name>",
 )
-#: A GitHub organization's name, as the owner in :data:`REPOSITORY`.
-ORGANIZATION = PatternType("organization", r"[A-Za-z0-9-]+", "an organization's name: letters, digits and '-'")
+#: A GitHub organization's name, as GitHub allows one: 39 letters, digits and hyphens at most, with no hyphen first
+#: or last.
+ORGANIZATION = PatternType(
+    "organization",
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?",
+    "an organization's name: 39 letters, digits and '-' at most, and neither the first nor the last is '-'",
+)
 #: A repository, ``owner/name``, as ``GITHUB_REPOSITORY`` has it.
 REPOSITORY = PatternType("owner/name", r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", "a repository, owner/name")
