@@ -11,19 +11,12 @@
   "rebaseWhen": "conflicted",
   "packageRules": [
     {
-      "matchManagers": ["github-actions"],
-      "matchFileNames": [
-        ".github/workflows/checkov.yml",
-        ".github/workflows/terraform-CI.yml",
-        ".github/workflows/terraform-CD.yml",
-        ".github/workflows/vuln-scanner-pr-public.yml",
-        ".github/workflows/vuln-scanner-pr-private.yml",
-        ".github/workflows/vuln-scanner-pr.yml",
-        ".github/workflows/terraform-review.yml",
-        ".github/workflows/docs.yml",
-        ".github/workflows/release.yml",
-        ".github/workflows/notify-on-failure.yml"
+      "description": [
+        "Actions are pinned by SHA and updated in infrahouse/workflows only (SEC-46 slice 6): the workflows here call",
+        "infrahouse/workflows at v1 and pin nothing, and a workflow that pins an action in place is refreshed by hand.",
+        "infrahouse/workflows' override turns the manager back on there."
       ],
+      "matchManagers": ["github-actions"],
       "enabled": false
     }
   ]

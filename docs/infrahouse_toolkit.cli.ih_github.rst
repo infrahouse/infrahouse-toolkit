@@ -10,6 +10,7 @@ Subpackages
    infrahouse_toolkit.cli.ih_github.cmd_config_drift_pr
    infrahouse_toolkit.cli.ih_github.cmd_run
    infrahouse_toolkit.cli.ih_github.cmd_runner
+   infrahouse_toolkit.cli.ih_github.cmd_runner_app_token
    infrahouse_toolkit.cli.ih_github.cmd_scan
 
 Submodules
@@ -35,6 +36,14 @@ infrahouse\_toolkit.cli.ih\_github.params module
 ------------------------------------------------
 
 .. automodule:: infrahouse_toolkit.cli.ih_github.params
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
+infrahouse\_toolkit.cli.ih\_github.silence module
+-------------------------------------------------
+
+.. automodule:: infrahouse_toolkit.cli.ih_github.silence
    :members:
    :undoc-members:
    :show-inheritance:
