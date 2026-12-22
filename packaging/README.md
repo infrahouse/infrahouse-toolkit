@@ -381,9 +381,8 @@ this repository.
 2. In `aws-control-493370826424`, add a second `aws_kms_external_key` next to `homebrew_tap_app`
    (`aws_kms_external_key.homebrew-tap-app.tf`), with `key_spec = "RSA_2048"`, the same other arguments, and no
    `import` block. Merge it: its apply creates the key, waiting for its material.
-3. Import the new App key into it and check it, with the "GitHub App key in KMS" runbook
-   ([terraform-aws-actions-runner#118](https://github.com/infrahouse/terraform-aws-actions-runner/pull/118), in the
-   module's README once it merges), from its import step on. Delete the PEM.
+3. Import the new App key into it and check it, from its import step on, with infrahouse-core's runbook
+   ["GitHub App key in KMS"](https://infrahouse-core.readthedocs.io/en/stable/github_app_kms.html). Delete the PEM.
 4. In `aws-control-493370826424`, point the alias and the role's grant at the new key, and delete the old key's
    resource and its `import` block (an `import` block whose resource is gone fails the plan). Merge it: its apply
    moves the alias and the grant, and schedules the old KMS key's deletion in 30 days. A release that signs during the
