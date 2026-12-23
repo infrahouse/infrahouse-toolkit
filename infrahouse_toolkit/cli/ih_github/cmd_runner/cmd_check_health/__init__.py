@@ -8,12 +8,11 @@
 
 import logging
 import sys
-from shutil import disk_usage
-from subprocess import DEVNULL, CalledProcessError, check_call
 
 import click
 
-from infrahouse_toolkit.aws.asg_instance import ASGInstance
+from infrahouse_toolkit.github_runner.exceptions import IHRunnerHealthCheckError
+from infrahouse_toolkit.github_runner.health_check import Decision, RunnerHealthCheck
 
 LOG = logging.getLogger()
 
@@ -23,41 +22,49 @@ LOG = logging.getLogger()
 )
 @click.option(
     "--disk-usage-threshold",
-    help="How much the disk can be used in %% before the instance is considered healthy.",
+    help="How much of the root disk can be used in % before the instance is considered unhealthy.",
     default=99.0,
     show_default=True,
 )
-def cmd_check_health(**kwargs):
+@click.option(
+    "--disk-usage-critical-threshold",
+    help="How much of the root disk can be used in % before an instance with a running job is drained. "
+    "It can't be below --disk-usage-threshold. Without it, such an instance is never drained.",
+    type=float,
+    default=None,
+)
+def cmd_check_health(**kwargs) -> None:
     """
-    Check if runner is online and healthy. If not healthy, make the instance as Unhealthy
-    in the autoscaling group.
+    Check if the runner on this instance is healthy, and act if it isn't.
+
+    If the actions-runner service isn't active, the instance is marked as Unhealthy in its autoscaling group,
+    which replaces it. Otherwise it depends on the root disk, and on whether a job is running:
+
+    \b
+    Root disk is over                Idle instance    Instance with a job
+    -------------------------------  ---------------  -------------------
+    --disk-usage-threshold           marked Unhealthy left alone
+    --disk-usage-critical-threshold  marked Unhealthy drained
+
+    To drain an instance, the check starts the systemd unit gha-drain.service, which waits for the job to end and
+    then has the instance replaced. The check itself never stops the runner, because that cancels the job. If it
+    can't tell whether a job is running, it treats the instance as one with a job.
+
+    Every run writes one line to syslog, tagged gha-check-health: what the check found and what it decided. A
+    healthy run prints nothing.
 
     Exit code is zero if healthy. Otherwise, 1.
     """
-    checks = {_disk_usage: {"threshold": kwargs["disk_usage_threshold"]}, _check_is_service_running: {}}
-    for func, keywargs in checks.items():
-        if not func(**keywargs):
-            ASGInstance().mark_unhealthy()
-            sys.exit(1)
-
-
-def _disk_usage(path="/", threshold=99.0) -> bool:
-    stat = disk_usage(path)
-    du_pct = 100 * stat.used / stat.total
-    if du_pct > threshold:
-        LOG.error("Disk usage on partition %s is %f%%, more than threshold %f%%", path, du_pct, threshold)
-        return False
-    LOG.debug("Disk usage on partition %s is %f%%", path, du_pct)
-    return True
-
-
-def _check_is_service_running(service_name="actions-runner") -> bool:
-    try:
-        check_call(
-            ["systemctl", "is-active", service_name],
-            stdout=DEVNULL,
+    threshold, critical_threshold = kwargs["disk_usage_threshold"], kwargs["disk_usage_critical_threshold"]
+    if critical_threshold is not None and critical_threshold < threshold:
+        raise click.UsageError(
+            f"--disk-usage-critical-threshold ({critical_threshold:g}) can't be below "
+            f"--disk-usage-threshold ({threshold:g})."
         )
-        return True
-    except CalledProcessError as err:
-        LOG.error("Error checking service status: %s", err)
-        return False
+    try:
+        decision = RunnerHealthCheck(threshold, critical_threshold).run()
+    except IHRunnerHealthCheckError as err:
+        LOG.error(err)
+        sys.exit(1)
+    if decision is not Decision.HEALTHY:
+        sys.exit(1)
