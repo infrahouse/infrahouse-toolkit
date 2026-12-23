@@ -231,6 +231,15 @@ Entry points are registered in `setup.py` `console_scripts`.
   runner's `config.sh` with a registration token delivered over SSM (infrahouse-core's `RegistrationTokenReceiver`),
   from a Secrets Manager secret (deleted after a successful registration), or from the GitHub API. The token goes to
   `config.sh` only in `ACTIONS_RUNNER_INPUT_TOKEN`, never in argv or logs; SIGTERM unwinds the registration
+- `infrahouse_toolkit/github_runner/health_check.py` — `RunnerHealthCheck`, behind `ih-github runner check-health`
+  (SEC-121), which root's cron runs on every runner host. Marking a host unhealthy ends its job, so `decision` marks
+  one only if `actions-runner` isn't active (first, whatever else is true), or if the disk is over the threshold and
+  no job runs (`pgrep` finds no `Runner.Worker`). A busy host is left alone, and over the critical threshold its drain
+  is started: `gha-drain.service` (`DRAIN_UNIT`), a contract with puppet-code, which ships the unit. The check never
+  stops, restarts or signals the runner: a stop cancels the job. An error never ends a job: a `pgrep` that fails means
+  busy, and a `systemctl is-active` that fails (any exit code but 0, 3 and 4) doesn't mean inactive. `Syslog` writes
+  one line per run, tagged `gha-check-health`, before the action, and a second one if the action fails. A healthy run
+  prints nothing, since cron mails what it prints: a reading that failed is then only in syslog
 - `infrahouse_toolkit/config_drift/` — `ConfigDriftPullRequest`, behind `ih-github config-drift-pr` (IH-215): opens
   an environment's drift pull request, or pushes an empty commit to the open one, as the GitHub App
   `infrahouse-config-drift`, so that CI plans it (GitHub starts no workflow for what a job's `GITHUB_TOKEN` pushes).
