@@ -955,6 +955,7 @@ The ``ih-github runner`` command allows to manipulate with self-hosted action ru
       --help                      Show this message and exit.
 
     Commands:
+      check-health   Check if the runner on this instance is healthy, and act...
       deregister     deregister a self-hosted runner.
       download       Download an actions-runner release tar-ball.
       is-registered  Check if a runner with the given name is already...
@@ -983,6 +984,27 @@ For example, I can see what runners are offline.
     "Name: ip-10-1-2-7, Status: offline"
     "Name: ip-10-1-3-61, Status: offline"
     "Name: ip-10-1-3-65, Status: offline"
+
+The ``ih-github runner check-health`` command checks the runner on the instance it runs on. It is for root's cron. An
+instance whose ``actions-runner`` service isn't active is marked unhealthy in its autoscaling group, which replaces it.
+So is an idle one whose root disk is over ``--disk-usage-threshold``. Replacing an instance cancels its job, so a full
+disk never does that to an instance with a running job: over ``--disk-usage-threshold`` the check only logs it, and
+over ``--disk-usage-critical-threshold`` it starts the systemd unit ``gha-drain.service``, which waits for the job to
+end and then has the instance replaced. Without the second option there is no critical level.
+
+.. code-block:: bash
+
+    $ ih-github runner check-health --disk-usage-threshold 80 --disk-usage-critical-threshold 90
+
+A healthy run prints nothing and exits with 0. If the instance isn't healthy, or the action fails, the exit code is 1.
+Every run writes a line to syslog, tagged ``gha-check-health``, before it acts, and a second one if the action fails.
+
+.. code-block:: bash
+
+    $ journalctl -t gha-check-health -o cat -n 1
+    service_active=yes disk_used=85.31% threshold=80% critical_threshold=90% job_running=yes decision=leave-alone
+
+See ``ih-github runner check-health --help``.
 
 The ``ih-github config-drift-pr`` command opens the drift pull request of a Terraform environment, or pushes a new
 empty commit to the open one, as the GitHub App ``infrahouse-config-drift``, so that CI plans it. A drift workflow's
