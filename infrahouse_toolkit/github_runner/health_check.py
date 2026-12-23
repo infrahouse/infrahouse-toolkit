@@ -20,7 +20,9 @@ runner, and marks the host unhealthy. The check only starts it: it never stops, 
 because a stop cancels the running job.
 
 An error never ends a host with a job. When the check can't tell whether a job runs, it takes the host for a busy one:
-a wrong "idle" ends a job, and a wrong "busy" costs the time to the next check.
+a wrong "idle" ends a job, and a wrong "busy" costs the time to the next check. When it can't tell whether the service
+is active, the job decides: an idle host is marked unhealthy, because its runner may be dead, and a busy one is judged
+by its disk.
 
 Each check writes one line to syslog, tagged :data:`SYSLOG_TAG`, before it acts, because the host may be gone soon
 after. An action that fails gets a second line.
@@ -32,7 +34,7 @@ import subprocess
 from enum import Enum
 from functools import cached_property
 from logging import getLogger
-from shutil import disk_usage
+from shutil import disk_usage, which
 from typing import List, Optional, Sequence
 
 from botocore.exceptions import BotoCoreError, ClientError
@@ -163,11 +165,11 @@ class RunnerHealthCheck:
         """
         if self.service_active is Answer.NO:
             return Decision.MARK_UNHEALTHY
-        if self._is_disk_over_threshold:
-            if self.job_running is Answer.NO:
-                return Decision.MARK_UNHEALTHY
-            return Decision.START_DRAIN if self._is_disk_over_critical_threshold else Decision.LEAVE_ALONE
-        return Decision.HEALTHY if self.service_active is Answer.YES else Decision.LEAVE_ALONE
+        if self.service_active is Answer.YES and not self._is_disk_over_threshold:
+            return Decision.HEALTHY
+        if self.job_running is Answer.NO:
+            return Decision.MARK_UNHEALTHY
+        return Decision.START_DRAIN if self._is_disk_over_critical_threshold else Decision.LEAVE_ALONE
 
     @cached_property
     def disk_used(self) -> Optional[float]:
@@ -185,10 +187,15 @@ class RunnerHealthCheck:
     @cached_property
     def job_running(self) -> Answer:
         """
-        :return: Whether a job is running on the host.
+        :return: Whether a job is running on the host. A machine without systemctl is no runner host, but it can be a
+            container on one, where pgrep doesn't see the host's processes. So its "no" is no answer there.
         :rtype: Answer
         """
-        return self._ask(JOB_COMMAND, NO_JOB)
+        answer = self._ask(JOB_COMMAND, NO_JOB)
+        if answer is Answer.NO and which(SERVICE_COMMAND[0]) is None:
+            self._problems.append("Without systemctl this may be a container, and a job may run outside it")
+            return Answer.UNKNOWN
+        return answer
 
     @cached_property
     def service_active(self) -> Answer:

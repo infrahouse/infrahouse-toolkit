@@ -237,7 +237,8 @@ Entry points are registered in `setup.py` `console_scripts`.
   no job runs (`pgrep` finds no `Runner.Worker`). A busy host is left alone, and over the critical threshold its drain
   is started: `gha-drain.service` (`DRAIN_UNIT`), a contract with puppet-code, which ships the unit. The check never
   stops, restarts or signals the runner: a stop cancels the job. An error never ends a job: a `pgrep` that fails means
-  busy, and a `systemctl is-active` that fails (any exit code but 0, 3 and 4) doesn't mean inactive. `Syslog` writes
+  busy, and a `systemctl is-active` that fails (any exit code but 0, 3 and 4) gets only an idle host marked, not a busy
+  one, and none on a machine without `systemctl`: in a container `pgrep` doesn't see the host's job. `Syslog` writes
   one line per run, tagged `gha-check-health`, before the action, and a second one if the action fails. A healthy run
   prints nothing, since cron mails what it prints: a reading that failed is then only in syslog
 - `infrahouse_toolkit/config_drift/` — `ConfigDriftPullRequest`, behind `ih-github config-drift-pr` (IH-215): opens

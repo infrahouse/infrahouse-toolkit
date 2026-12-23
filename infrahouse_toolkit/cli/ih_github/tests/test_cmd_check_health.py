@@ -428,7 +428,7 @@ def test_service_not_active_and_nothing_else_can_be_read(host: RunnerHost) -> No
 @pytest.mark.parametrize(
     "disk, job, decision",
     [
-        (50, IDLE, "leave-alone"),
+        (50, IDLE, "mark-unhealthy"),
         (50, BUSY, "leave-alone"),
         (85, IDLE, "mark-unhealthy"),
         (85, BUSY, "leave-alone"),
@@ -438,7 +438,10 @@ def test_service_not_active_and_nothing_else_can_be_read(host: RunnerHost) -> No
 def test_service_unknown(  # pylint: disable=too-many-arguments
     host: RunnerHost, exit_code: int, stderr: str, disk: float, job: int, decision: str
 ) -> None:
-    """A systemctl that fails doesn't say that the service isn't active. The disk decides; without it, nothing is done."""
+    """
+    A systemctl that fails doesn't say whether the runner works. An idle host is replaced, whatever its disk: its runner
+    may be dead. A failure can't end a job, so for a busy host the disk decides.
+    """
     host.set_service(exit_code, stderr=stderr)
     if exit_code < 0:
         host.set_program("systemctl", '[ "$1" = start ] || kill -9 $$')
@@ -460,17 +463,43 @@ def test_service_unknown(  # pylint: disable=too-many-arguments
     assert result.exit_code == 1
 
 
-def test_no_systemd(host: RunnerHost) -> None:
-    """On a machine without systemd, such as a container or a Mac, the check runs, and does nothing to the machine."""
+@pytest.mark.parametrize("job", [2, 3])
+@pytest.mark.parametrize("disk, decision", [(50, "leave-alone"), (85, "leave-alone"), (95, "start-drain")])
+def test_service_and_job_unknown(host: RunnerHost, disk: float, decision: str, job: int) -> None:
+    """If neither systemctl nor pgrep answers, a job may be running, so the host isn't marked unhealthy."""
+    host.set_service(1, stderr="Failed to connect to bus: Connection refused")
+    host.set_job(job)
+    host.disk = disk
+
+    result = host.check(*THRESHOLDS)
+
+    assert f"service_active=unknown disk_used={disk:.2f}%" in host.syslog_lines[0]
+    assert f"job_running=unknown decision={decision} problems=" in host.syslog_lines[0]
+    assert host.events[3:] == ACTIONS[decision]
+    assert result.exit_code == 1
+
+
+@pytest.mark.parametrize("disk, decision", [(50, "leave-alone"), (85, "leave-alone"), (95, "start-drain")])
+def test_no_systemctl(host: RunnerHost, disk: float, decision: str) -> None:
+    """
+    A machine without systemctl, such as a container or a Mac, is never marked unhealthy. In a container on a runner
+    host, pgrep finds no job even if one runs on the host, and SetInstanceHealth would end that host.
+    """
     host.remove("systemctl")
+    host.disk = disk
 
     result = host.check(*THRESHOLDS)
 
     assert host.events[0] == JOB_TEST
     assert "service_active=unknown" in host.events[1]
-    assert "decision=leave-alone" in host.events[1]
+    assert f"job_running=unknown decision={decision} " in host.events[1]
     assert "Can't run systemctl is-active actions-runner: " in host.events[1]
-    assert len(host.events) == 2
+    assert "a job may run outside it" in host.events[1]
+    if decision == "start-drain":
+        assert host.events[2].startswith("gha-check-health err: action=start-drain result=failed error=")
+        assert len(host.events) == 3
+    else:
+        assert len(host.events) == 2
     assert result.exit_code == 1
 
 
