@@ -531,6 +531,18 @@ def test_job_unknown(  # pylint: disable=too-many-arguments
     assert problem in result.output
 
 
+def test_job_unknown_with_undecodable_output(host: RunnerHost) -> None:
+    """What a command prints doesn't stop the check, even if it isn't text."""
+    host.set_program("pgrep", "printf 'pgrep: \\377' >&2; exit 3")
+    host.disk = 85
+
+    result = host.check(*THRESHOLDS)
+
+    problem = r"pgrep -f 'Runner\\.Worker' exited with 3: pgrep: " + "\N{REPLACEMENT CHARACTER}"
+    assert host.events[2:] == [line("leave-alone", disk="85.00%", job="unknown", problems=problem)]
+    assert result.exit_code == 1
+
+
 @pytest.mark.parametrize("disk, decision", [(85, "leave-alone"), (95, "start-drain")])
 def test_no_pgrep(host: RunnerHost, disk: float, decision: str) -> None:
     """A host without pgrep counts as a busy one."""
