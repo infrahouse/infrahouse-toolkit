@@ -246,22 +246,36 @@ Entry points are registered in `setup.py` `console_scripts`.
   terraform-aws-actions-runner's `runnerd_bucket.tf`: `images/<ID>.qcow2`, and core's S3 lock at `locks/<ID>`
   (`S3Bucket.lock()`, core 1.16), which picks the host that builds. Each try looks for the image (`HeadObject`),
   downloads it without the lock, or asks for the lock once (`timeout=0`), looks again and builds; a host without the
-  lock tries again every 2 seconds until `--timeout`. What counts is this host's image: once it is built, a refused
-  (412) or failed upload, a lost lock and a failed release are log lines and exit 0. S3's error never makes a host
-  build: a refusal ends the run, a failure of S3's own or a missing answer (`IHSlotImageBucketUnanswered`) does after
-  3 tries in a row, a 409 never does. `SlotImageBucket.lock()` turns core's errors into these: before the block they
-  are raised, after it they are warnings. The upload sends its own parts, since boto3's `upload_file` takes no
-  `IfNoneMatch`: the condition is on `CompleteMultipartUpload` and the SHA-256 in the metadata. Parts, up and down, go
-  through a client of their own (`_transfers`): urllib3 takes `connect_timeout` as the limit of each write of a
-  request's body too, so with a short one a part that stands still for a moment on a slow uplink fails. Of S3's
-  answers a message has the HTTP status and a one-word error code, never text. `StopSignals`: SIGTERM and SIGINT only
-  set an attribute, and the work calls `check()` between its steps, so an upload's ID and a taken lock are never lost
-  to an exception from a handler; `check()` raises `SystemExit`, which botocore doesn't retry as it does an
-  `Exception` from a part's body. s3transfer is the opposite: its callback raises an `Exception`. `Runnerd` runs
-  `/usr/bin/python3` in its own session with an environment made from scratch, and ends it with SIGINT (runnerd then
-  removes its unfinished file; SIGTERM kills it at once), then SIGKILL. Tests (`slot_image/tests/`): `fake_s3.py`, an
-  HTTP server on localhost with the bucket's policy, faults and a clock the test moves, so that several processes
-  share one bucket; `fake_runnerd.py`; `Host.run()` in the test's process, `Host.start()` in its own
+  lock tries again every 2 seconds, and begins no look and no request for the lock once `--timeout` is over. What counts
+  is this host's image: once it is built, a refused (412) or failed upload, a lost lock and a failed release are log
+  lines and exit 0. S3's error never makes a host build: a refusal ends the run; a failure of S3's own, a missing answer
+  or one that isn't whole (`IHSlotImageBucketUnanswered`) does after 3 tries in a row; a 409
+  (`IHSlotImageBucketConflict`) is tried again until `--timeout`, and 3 times for a transfer. `SlotImageBucket.lock()`
+  turns core's errors into these: before the block they are raised, after it they are warnings
+  - The role needs `s3:ListBucket` on the bucket (without it S3 answers 403 for what isn't there);
+    `s3:GetObject`, `s3:PutObject` and `s3:AbortMultipartUpload` on `images/*`; `s3:GetObject`, `s3:PutObject` and
+    `s3:DeleteObject` on `locks/*`. The bucket's policy denies everybody an image that is finished without
+    `If-None-Match`, a lock written without `If-None-Match` or `If-Match`, and one deleted without `If-Match`. It must
+    let `CreateMultipartUpload` and `UploadPart` through without a condition: only `CompleteMultipartUpload` has one
+  - The upload sends its own parts, since boto3's `upload_file` takes no `IfNoneMatch`, with the SHA-256 in the
+    metadata. Nobody can replace a published image, so `BuiltImage.read()` reads each part in full and fails on an early
+    end of the file. Parts, up and down, go through a client of their own (`S3Clients.transfers`): urllib3 takes
+    `connect_timeout` as the limit of each write of a request's body too, so with a short one a part that stands still
+    for a moment on a slow uplink fails. Both clients are made by the run's first request, before any other thread runs:
+    a boto3 session isn't thread-safe
+  - Of S3's answers a message has the HTTP status and a one-word error code, never text (`S3Failure`). `LockLog` filters
+    core's lock logger while the lock is held: core logs the `repr()` of S3's errors and quotes the lock's content, and
+    logs a loss as an error. It goes by core's format strings, and a test fails if core changes them
+  - `StopSignals`: SIGTERM and SIGINT only set an attribute, and the work calls `check()` between its steps, so an
+    upload's ID and a taken lock are never lost to an exception from a handler; `check()` raises `SystemExit`, which
+    botocore doesn't retry as it does an `Exception` from a part's body. s3transfer is the opposite: its callback, and
+    the `before-call` hook on its requests, raise an `Exception`
+  - `StagedFile` publishes and removes its file only while the path is still that file's, as runnerd's `StagedImage`
+    does. `Runnerd` runs `/usr/bin/python3` in its own session with an environment made from scratch, and ends it with
+    SIGINT (runnerd then removes its unfinished file; SIGTERM kills it at once), then SIGKILL
+  - Tests (`slot_image/tests/`): `fake_s3.py`, an HTTP server on localhost with the bucket's policy, faults and a clock
+    the test moves, so that several processes share one bucket; `fake_runnerd.py`; `Host.run()` in the test's process,
+    `Host.start()` in its own; `test_wait.py` puts a clock of its own in the place of the command's
 - `infrahouse_toolkit/config_drift/` — `ConfigDriftPullRequest`, behind `ih-github config-drift-pr` (IH-215): opens
   an environment's drift pull request, or pushes an empty commit to the open one, as the GitHub App
   `infrahouse-config-drift`, so that CI plans it (GitHub starts no workflow for what a job's `GITHUB_TOKEN` pushes).

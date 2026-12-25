@@ -1057,8 +1057,10 @@ the config. The host's role needs, and nothing more:
 * ``s3:GetObject``, ``s3:PutObject`` and ``s3:AbortMultipartUpload`` on ``images/*``;
 * ``s3:GetObject``, ``s3:PutObject`` and ``s3:DeleteObject`` on ``locks/*``.
 
-The bucket's policy may refuse, to everybody, an image without ``If-None-Match`` and a lock that is written or deleted
-without a condition: every request of the command has them.
+The bucket's policy should refuse, to everybody, an image that is finished without ``If-None-Match``, a lock that is
+written without ``If-None-Match`` or ``If-Match``, and a lock that is deleted without ``If-Match``. It must let
+``CreateMultipartUpload`` and ``UploadPart`` on ``images/*`` through without a condition: of a multipart upload only the
+end, ``CompleteMultipartUpload``, has one.
 
 It exits 0 when the output is the image. That another host published first, that the upload failed, or that the lock was
 lost doesn't change that, and is in the log. It exits 1, with one line that says what failed, when the host has no

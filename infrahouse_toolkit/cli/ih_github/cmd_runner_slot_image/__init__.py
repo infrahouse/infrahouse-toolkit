@@ -18,7 +18,8 @@
     - ``--bucket`` and ``--region``: the pool's bucket.
     - ``--runnerd``: runnerd's script.
     - ``--config``: the runnerd config that the image is made from.
-    - ``--output``: the image's file on this host. Its directory must exist.
+    - ``--output``: the image's file on this host. Its directory must exist. An output that is the config or runnerd's
+      script, under any name, is refused before anything runs.
     - ``--timeout``: how long to wait for another host's image, in seconds. A host's launch hook ends it 1800 seconds
       after the launch. Some 250 of them pass before this command runs, a build after a wait that ended without an
       image takes 240, and making the slots 80. The default, 1200, leaves room for all of them.
@@ -31,17 +32,20 @@
        meanwhile. If the image still isn't there, ``runnerd.py slot-image`` builds it at the output, and the host
        uploads it.
     3. Another host has the lock: this one looks for the image, and tries for the lock, every 2 seconds. The lock of a
-       host that died is free again after its lease, 60 seconds, and one of the hosts that wait builds.
+       host that died is free again after its lease, 60 seconds, and one of the hosts that wait builds. Once
+       ``--timeout`` is over, the host doesn't look again and doesn't ask for the lock again.
 
     The host's Python, ``/usr/bin/python3``, runs runnerd, with an environment of its own that has nothing of the
     command's. What runnerd logs appears as it comes.
 
     **A download** goes in parallel parts to a new file beside the output, ``<output>.<8 hex digits>.download``. Once
     its SHA-256 is the one in the object's metadata, it gets the output's name, readable by all, as Multipass's daemon
-    needs it. Otherwise it is removed.
+    needs it. Otherwise it is removed. If that name is another file's by then, that file is neither published nor
+    removed, and the download has failed.
 
     **An upload** goes in parallel parts, with the SHA-256 in the metadata, and ends on the condition that there is no
-    such image yet. One that fails is aborted.
+    such image yet. One that fails is aborted. An image that got shorter since its SHA-256 was taken is a failed upload:
+    nobody could replace it in the bucket.
 
     **The bucket and the role.** The host's role needs, and nothing more:
 
@@ -50,10 +54,12 @@
     - ``s3:GetObject``, ``s3:PutObject`` and ``s3:AbortMultipartUpload`` on ``images/*``;
     - ``s3:GetObject``, ``s3:PutObject`` and ``s3:DeleteObject`` on ``locks/*``.
 
-    The bucket's policy may refuse, to everybody, a write under ``images/`` without ``If-None-Match``, and a write or a
-    delete under ``locks/`` without a condition: the command makes none. Only the end of a multipart upload has the
-    condition, so such a policy must let its beginning and its parts through, with ``s3:ObjectCreationOperation``. The
-    bucket's lifecycle should expire the images, and abort the uploads that a host left when it disappeared.
+    The bucket's policy should refuse, to everybody, an image that is finished without ``If-None-Match``, a lock that is
+    written without ``If-None-Match`` or ``If-Match``, and a lock that is deleted without ``If-Match``: the command does
+    none of that. It must let two requests under ``images/`` through that have no condition, ``CreateMultipartUpload``
+    and ``UploadPart``: of a multipart upload only the end, ``CompleteMultipartUpload``, has one. In a policy the key
+    ``s3:ObjectCreationOperation`` tells them apart. The bucket's lifecycle should expire the images, and abort the
+    uploads that a host left when it disappeared.
 
     **Exit codes.** 0: the output is the image. These don't change that, and are in the log:
 
@@ -64,18 +70,22 @@
     1: the host has no image, and the last line of the log says what failed: runnerd, S3's answer to the look for the
     image or to the request for the lock, the wait, or the download. An output that was there before is untouched. The
     command never builds because S3 gave an error. What S3 refuses, such as a 403 or a bucket that isn't there, ends it
-    at once. A failure of S3's own, or no answer, ends it when it comes in three tries in a row. S3's 409, which says
-    that another request was in flight, is no error: the host tries again.
+    at once. A failure of S3's own, no answer, or one that isn't whole, ends it when it comes in three tries in a row.
+    S3's 409, which says that another request was in flight, is no error: the host looks, or asks for the lock, again
+    until ``--timeout`` is over, and a transfer is begun again, three times at most.
 
     2: an option is missing, or its value has the wrong form.
 
     143 and 130: SIGTERM or Ctrl-C stopped it. It has ended runnerd and what runnerd started, aborted the upload,
-    removed its own file and released the lock. The VM that runnerd was building in is Multipass's: it stays until the
-    next ``slot-image`` on the host, which deletes it.
+    removed its own file and released the lock. What was under way when the signal came was the last step that it took:
+    an older output is still there unless the image had its name already. The VM that runnerd was building in is
+    Multipass's: it stays until the next ``slot-image`` on the host, which deletes it.
 
     **The log.** INFO goes to stdout, warnings and errors to stderr. It says as it happens that the host waits, builds,
     uploads or downloads, and at the end one line has the image's ID, how the host got it, its size and how long each
-    step took. It quotes none of S3's text: of an answer it has the HTTP status and the error code.
+    step took. It quotes none of S3's text: of an answer it has the HTTP status and the error code. That holds for what
+    infrahouse-core's lock logs too, in which the content of another host's lock is left out. ``ih-github --debug`` adds
+    what the AWS libraries log, and that can quote S3.
 """
 
 import sys
@@ -148,6 +158,14 @@ def cmd_runner_slot_image(  # pylint: disable=too-many-arguments
         that isn't there, and the command fails;
       s3:GetObject, s3:PutObject and s3:AbortMultipartUpload on images/*;
       s3:GetObject, s3:PutObject and s3:DeleteObject on locks/*.
+
+    \b
+    The bucket's policy should deny everybody
+      an image that is finished without If-None-Match;
+      a lock that is written without If-None-Match or If-Match;
+      a lock that is deleted without If-Match.
+    It must allow CreateMultipartUpload and UploadPart on images/* without a
+    condition: only CompleteMultipartUpload has one.
 
     It exits 0 when --output is the image, also if the upload failed or the lock was lost: the log then says so. It
     exits 1, with one line that says what failed, when the host has no image: runnerd failed, S3 refused or didn't
