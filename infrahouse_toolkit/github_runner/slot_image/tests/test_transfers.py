@@ -38,6 +38,9 @@ from infrahouse_toolkit.github_runner.slot_image.tests.fake_s3 import (
 
 #: S3's answer when another request for the same key was in flight.
 CONFLICT = {"status": 409, "code": "ConditionalRequestConflict"}
+#: How many parts a transfer has under way at once: as many as the command says, and never fewer than 4, whatever that
+#: says. With one at a time a transfer would take many times as long.
+TOGETHER = max(4, SlotImageBucket.PARALLEL_PARTS)
 
 
 def _assert_upload_failed(host: Host, s3: FakeS3, result: Result) -> str:
@@ -301,10 +304,10 @@ def test_a_download_that_can_not_be_removed(host: Host, s3: FakeS3) -> None:
 
 
 def test_the_parts_of_a_download_overlap(host: Host, s3: FakeS3) -> None:
-    """As many as are to be under way at once are: S3 answers none before it has the requests for all of them."""
-    s3.put_image(IMAGE_ID, os.urandom(SlotImageBucket.PARALLEL_PARTS * PART_SIZE))
-    together = threading.Barrier(SlotImageBucket.PARALLEL_PARTS, timeout=10)
-    s3.faults.append(Fault("GetObject", times=SlotImageBucket.PARALLEL_PARTS, then=together.wait))
+    """S3 answers none of :data:`TOGETHER` requests before it has them all."""
+    s3.put_image(IMAGE_ID, os.urandom(TOGETHER * PART_SIZE))
+    together = threading.Barrier(TOGETHER, timeout=10)
+    s3.faults.append(Fault("GetObject", times=TOGETHER, then=together.wait))
     result = host.run()
     assert result.exit_code == 0, result.output
     assert not together.broken
@@ -409,10 +412,10 @@ def test_an_abort_comes_after_the_last_part(host: Host, s3: FakeS3) -> None:
 
 
 def test_the_parts_of_an_upload_overlap(pool: Pool, s3: FakeS3) -> None:
-    """As many as are to be under way at once are: S3 answers none before it has all of them."""
-    host = pool.host(image="0123456789abcdef" * (SlotImageBucket.PARALLEL_PARTS * PART_SIZE // 16000 + 1))
-    together = threading.Barrier(SlotImageBucket.PARALLEL_PARTS, timeout=10)
-    s3.faults.append(Fault("UploadPart", times=SlotImageBucket.PARALLEL_PARTS, then=together.wait))
+    """S3 answers none of :data:`TOGETHER` parts before it has them all."""
+    host = pool.host(image="0123456789abcdef" * (TOGETHER * PART_SIZE // 16000 + 1))
+    together = threading.Barrier(TOGETHER, timeout=10)
+    s3.faults.append(Fault("UploadPart", times=TOGETHER, then=together.wait))
     result = host.run()
     assert result.exit_code == 0, result.output
     assert not together.broken
