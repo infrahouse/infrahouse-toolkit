@@ -424,7 +424,9 @@ class SlotImageBucket:
         """
         with StagedFile(output) as staged:
             with self._reading("HeadObject or GetObject"):
-                self._clients.transfers.download_fileobj(
+                # s3transfer waits for its threads without an end.
+                self._stop.run(
+                    self._clients.transfers.download_fileobj,
                     self._bucket,
                     self._image_key(image.image_id),
                     staged.file,
@@ -657,7 +659,7 @@ class SlotImageBucket:
         upload_id = self._required(answer, "UploadId", "CreateMultipartUpload")
         finished = False
         try:
-            parts = self._send_parts(image, key, upload_id)
+            parts = self._stop.run(self._send_parts, image, key, upload_id)
             with self._reading("CompleteMultipartUpload"):
                 self._clients.requests.complete_multipart_upload(
                     Bucket=self._bucket,

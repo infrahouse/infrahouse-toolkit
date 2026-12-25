@@ -4,8 +4,12 @@ SIGTERM and Ctrl-C, for work that must not be cut off in the middle of a step.
 
 import signal
 import time
+from concurrent.futures import wait
+from concurrent.futures.thread import ThreadPoolExecutor
 from types import FrameType, TracebackType
-from typing import Dict, Optional, Type
+from typing import Callable, Dict, Optional, Type, TypeVar
+
+Result = TypeVar("Result")
 
 
 class StopSignals:
@@ -21,6 +25,11 @@ class StopSignals:
     a request for a connection that broke, and sends the request again.
 
     The first signal counts. Later ones change nothing: the clean-up that the first one started is under way.
+
+    Python runs a handler in the main thread only, between two instructions. A signal that another thread received, or
+    that came just before the main thread began to wait, doesn't end that wait. So the main thread waits for nothing
+    that has no end of its own, but in steps of :attr:`TICK`: with :meth:`sleep`, or with :meth:`run` for work that
+    waits somewhere inside.
     """
 
     #: The signals that ask the command to stop.
@@ -91,6 +100,26 @@ class StopSignals:
         """
         if self._signum is not None:
             raise SystemExit(128 + self._signum)
+
+    def run(self, work: Callable[..., Result], /, *args: object, **kwargs: object) -> Result:
+        """
+        Do work in another thread, while the main thread, which calls this, waits for its end. A signal is noticed
+        within :attr:`TICK`, wherever the work waits. It doesn't end the work: that has to ask for a stop itself.
+
+        :param work: The work.
+        :type work: Callable
+        :param args: Its arguments.
+        :type args: object
+        :param kwargs: Its keyword arguments.
+        :type kwargs: object
+        :return: What it returned. What it raised is raised here.
+        :rtype: Result
+        """
+        with ThreadPoolExecutor(1) as pool:
+            future = pool.submit(work, *args, **kwargs)
+            while not wait([future], timeout=self.TICK).done:
+                pass
+            return future.result()
 
     def sleep(self, seconds: float) -> None:
         """

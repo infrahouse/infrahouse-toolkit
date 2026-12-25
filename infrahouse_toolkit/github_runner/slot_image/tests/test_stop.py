@@ -6,6 +6,7 @@ Each test signals the test's own process, in which the command runs, or a host's
 
 import os
 import signal
+import threading
 import time
 from typing import Any, Callable, Dict, Iterator
 from unittest import mock
@@ -22,6 +23,7 @@ from infrahouse_toolkit.github_runner.slot_image.tests.conftest import (
     LOCK_KEY,
     OLD_IMAGE,
     PART_SIZE,
+    PATIENCE,
     Host,
     Pool,
     alive,
@@ -67,6 +69,25 @@ def _assert_stopped(host: Host, s3: FakeS3, result: Result, signum: int = signal
     assert host.files == ["slot.qcow2"]
 
 
+def _is_noticed(signum: int, seconds: float) -> bool:
+    """
+    Wait until the command, which runs in this process, has noticed a signal.
+
+    :param signum: The signal.
+    :type signum: int
+    :param seconds: For how long.
+    :type seconds: float
+    :return: Whether it has.
+    :rtype: bool
+    """
+    # The signal's handler is a method of the command's own object.
+    stop: StopSignals = signal.getsignal(signum).__self__
+    until = time.monotonic() + seconds
+    while not stop.requested and time.monotonic() < until:
+        time.sleep(0.005)
+    return stop.requested
+
+
 def _signal_during_a_request(signum: int = signal.SIGTERM) -> Callable[[], None]:
     """
     :param signum: The signal.
@@ -78,8 +99,9 @@ def _signal_during_a_request(signum: int = signal.SIGTERM) -> Callable[[], None]
     def _signal() -> None:
         """Signal the process."""
         os.kill(os.getpid(), signum)
-        # The handler runs in the main thread, which is to have had the time for it when the answer comes.
-        time.sleep(0.2)
+        # The handler runs in the main thread, which is to have had the time for it when the answer comes. While that
+        # waits for the answer itself, it may only notice the signal then.
+        _is_noticed(signum, seconds=1)
 
     return _signal
 
@@ -221,6 +243,37 @@ def test_a_download_ends_with_the_signal(host: Host, s3: FakeS3) -> None:
 
 
 @SIGNALS
+@pytest.mark.parametrize("operation", ["GetObject", "UploadPart"], ids=["download", "upload"])
+def test_a_signal_that_the_main_thread_does_not_get(pool: Pool, s3: FakeS3, operation: str, signum: int) -> None:
+    """Nothing wakes the main thread: another one gets the signal, and no part ends before the command noticed it."""
+    parts = 200
+    size = parts * PART_SIZE
+    host = pool.host(image="0" * (size // 1000))
+    host.output.write_bytes(OLD_IMAGE)
+    if operation == "GetObject":
+        s3.put_image(IMAGE_ID, os.urandom(size))
+    noticed = []
+    until = time.monotonic() + 10
+
+    def _hold() -> None:
+        """Keep the command waiting for the answer."""
+        noticed.append(_is_noticed(signum, until - time.monotonic()))
+
+    def _signal_and_hold() -> None:
+        """Signal the thread that this runs in, one of the stand-in's, once the main thread has begun to wait."""
+        time.sleep(0.5)
+        signal.pthread_kill(threading.get_ident(), signum)
+        _hold()
+
+    s3.faults.append(Fault(operation, times=1, then=_signal_and_hold))
+    s3.faults.append(Fault(operation, then=_hold))
+    _assert_stopped(host, s3, host.run(), signum)
+    assert noticed and all(noticed)
+    assert s3.operations().count(operation) < parts / 2
+    assert not s3.keys("images/") or operation == "GetObject"
+
+
+@SIGNALS
 def test_while_it_downloads(host: Host, s3: FakeS3, signum: int) -> None:
     """The command's own file is removed, and the output is as it was."""
     s3.put_image(IMAGE_ID, IMAGE)
@@ -328,6 +381,25 @@ def test_the_first_signal_counts() -> None:
         with pytest.raises(SystemExit) as second:
             stop.sleep(5)
     assert (first.value.code, second.value.code, stop.name) == (143, 143, "SIGTERM")
+
+
+def test_work_in_another_thread() -> None:
+    """The main thread notices a signal that the work's thread got, and has what the work returned or raised."""
+
+    def _work(what: str) -> str:
+        """Get the signal, and wait for the main thread to notice it."""
+        signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+        assert _is_noticed(signal.SIGTERM, PATIENCE)
+        return what
+
+    with StopSignals() as stop:
+        assert stop.run(_work, what="done") == "done"
+        with pytest.raises(SystemExit) as stopped:
+            stop.run(stop.check)
+        # The wait for the work ends with an error of this class too, every time that it isn't over.
+        with pytest.raises(TimeoutError, match="the work's own"):
+            stop.run(mock.Mock(side_effect=TimeoutError("the work's own")))
+    assert stopped.value.code == 143
 
 
 def test_a_handler_that_python_did_not_install() -> None:
