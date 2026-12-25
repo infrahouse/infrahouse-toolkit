@@ -136,6 +136,8 @@ class FiniteSeconds(click.FloatRange):
         return seconds
 
 
+#: An AWS region's name.
+AWS_REGION = PatternType("region", r"[a-z]{2}(?:-[a-z]+)+-[0-9]{1,2}", "an AWS region's name, such as us-west-1")
 #: A commit's full SHA, as ``GITHUB_SHA`` has it.
 COMMIT_SHA = PatternType("sha", r"[0-9a-f]{40}", "a commit's full SHA, 40 lowercase hex digits")
 #: A drift branch. Only such a branch is ever moved by force.
@@ -168,6 +170,12 @@ ORGANIZATION = PatternType(
     "organization",
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?",
     "an organization's name: 39 letters, digits and '-' at most, and neither the first nor the last is '-'",
+)
+#: A bucket's name, by S3's rules for the characters and the length.
+S3_BUCKET = PatternType(
+    "bucket",
+    r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]",
+    "a bucket's name: 3 to 63 lowercase letters, digits, '.' and '-', with a letter or a digit first and last",
 )
 #: A repository, ``owner/name``, as ``GITHUB_REPOSITORY`` has it.
 REPOSITORY = PatternType("owner/name", r"[A-Za-z0-9-]+/[A-Za-z0-9._-]+", "a repository, owner/name")
