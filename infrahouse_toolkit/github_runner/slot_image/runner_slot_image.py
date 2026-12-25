@@ -11,6 +11,7 @@ from typing import Dict, Iterator, Optional
 from infrahouse_toolkit.github_runner.exceptions import (
     IHSlotImageBucketConflict,
     IHSlotImageBucketUnanswered,
+    IHSlotImageError,
     IHSlotImageLockBusy,
     IHSlotImageUploadError,
     IHSlotImageWaitTimeout,
@@ -36,9 +37,9 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
        download.
     3. If it isn't, the host tries for the image's lock. If it gets the lock, it looks again, because another host may
        have published the image meanwhile. If the image still isn't there, runnerd builds it, and the host uploads it.
-    4. A host that doesn't get the lock tries 2 and 3 again every :attr:`POLL_SECONDS`, until its time is over. So it
-       starts its download within seconds of the upload's end, and one of the hosts that wait builds if the builder
-       died.
+    4. A host that doesn't get the lock tries 2 and 3 again every :attr:`POLL_SECONDS`. So it starts its download within
+       seconds of the upload's end, and one of the hosts that wait builds if the builder died. Once its time is over, it
+       doesn't look again and doesn't ask for the lock again, whatever its last try ended with.
 
     What counts is this host's image. A host that built it has it, whatever becomes of the upload or the lock: another
     host's image that was there first, a failed upload and a lost lock are in the log, and no error.
@@ -74,6 +75,7 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
         self._output = output
         self._timeout = timeout
         self._stop = stop
+        self._deadline = float("inf")
         self._seconds: Dict[str, float] = {}
         self._unanswered = 0
         self._waiting_since: Optional[float] = None
@@ -90,7 +92,12 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
         """
         with self._stop:
             try:
-                self._get()
+                try:
+                    self._get()
+                except IHSlotImageError:
+                    # If a signal came too, that is what ended the run.
+                    self._stop.check()
+                    raise
                 self._stop.check()
             except SystemExit:
                 LOG.error("Stopped by %s before it was done with the slot image %s.", self._stop.name, self._output)
@@ -124,6 +131,22 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
             return "built here, and not uploaded, because another host published it first"
         return "built here and uploaded"
 
+    def _check_time(self, image_id: str, last: Optional[IHSlotImageError] = None) -> None:
+        """
+        Go on, unless the time to wait is over.
+
+        :param image_id: The image's ID.
+        :type image_id: str
+        :param last: What the last try ended with, if it did.
+        :type last: IHSlotImageError
+        :raises IHSlotImageWaitTimeout: If it is over.
+        """
+        if time.monotonic() >= self._deadline:
+            raise IHSlotImageWaitTimeout(
+                f"No other host published {self._bucket.image_url(image_id)} in the {self._timeout:g} seconds that this"
+                f" one waits.{'' if last is None else f' The last try: {last}'}"
+            ) from last
+
     def _download(self, image: StoredImage) -> str:
         """
         Download the image.
@@ -135,6 +158,7 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
         :raises IHSlotImageDownloadError: If the download failed.
         :raises SystemExit: If a signal asked for a stop.
         """
+        self._stop.check()
         self._end_wait()
         LOG.info("Downloading %s, %d bytes, to %s.", self._bucket.image_url(image.image_id), image.size, self._output)
         with self._step("downloaded"):
@@ -172,7 +196,9 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
         :raises SystemExit: If a signal asked for a stop.
         """
         self._stop.check()
-        return self._bucket.find(image_id)
+        image = self._bucket.find(image_id)
+        self._stop.check()
+        return image
 
     def _report(self, image_id: str, how: str) -> None:
         """
@@ -211,7 +237,7 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
 
     def _try(self, image_id: str) -> Optional[str]:
         """
-        Get the image if it can be had now: from the bucket, or, with the lock, from a build. Otherwise wait a while.
+        Get the image if it can be had now: from the bucket, or, with the lock, from a build. Otherwise pause.
 
         :param image_id: The image's ID.
         :type image_id: str
@@ -220,45 +246,46 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
         :raises IHSlotImageError: If S3 refused, runnerd or the download failed, or the time to wait is over.
         :raises SystemExit: If a signal asked for a stop.
         """
+        last: IHSlotImageError
         try:
             image = self._look(image_id)
-            if image is not None:
-                return self._download(image)
-            with self._bucket.lock(image_id):
-                # Another host may have published it since. Then the next try downloads it, without the lock.
-                return self._build(image_id) if self._look(image_id) is None else None
-        except (IHSlotImageBucketConflict, IHSlotImageLockBusy):
+            if image is None:
+                self._check_time(image_id)
+                with self._bucket.lock(image_id):
+                    image = self._look(image_id)
+                    if image is None:
+                        return self._build(image_id)
+            # Without the lock, also if another host published the image just before this one got the lock.
+            return self._download(image)
+        except (IHSlotImageLockBusy, IHSlotImageBucketConflict) as err:
             self._unanswered = 0
-            self._wait(image_id)
+            self._wait_after(err)
+            last = err
         except IHSlotImageBucketUnanswered as err:
             self._unanswered += 1
             if self._unanswered == self.TRIES:
                 raise
             LOG.warning("%s Trying again.", err)
-            self._stop.sleep(self.POLL_SECONDS)
+            last = err
+        self._stop.sleep(max(0.0, min(self.POLL_SECONDS, self._deadline - time.monotonic())))
+        self._check_time(image_id, last)
         return None
 
-    def _wait(self, image_id: str) -> None:
+    def _wait_after(self, err: IHSlotImageError) -> None:
         """
-        Pause before the next look for another host's image.
+        Say why the host waits. The time that it may wait begins with the first such try.
 
-        :param image_id: The image's ID.
-        :type image_id: str
-        :raises IHSlotImageWaitTimeout: If the time to wait is over.
-        :raises SystemExit: If a signal asked for a stop.
+        :param err: What the try ended with: the lock is another host's, or S3 answered 409.
+        :type err: IHSlotImageError
         """
         now = time.monotonic()
-        if self._waiting_since is None:
+        self._deadline = min(self._deadline, now + self._timeout)
+        if isinstance(err, IHSlotImageBucketConflict):
+            LOG.info("%s Trying again.", err)
+        elif self._waiting_since is None:
             self._waiting_since = now
             LOG.info(
                 "There is no image yet, and this host doesn't have the lock: waiting for another host's image, %g"
                 " seconds at most.",
                 self._timeout,
             )
-        left = self._waiting_since + self._timeout - now
-        if left <= 0:
-            raise IHSlotImageWaitTimeout(
-                f"No other host published {self._bucket.image_url(image_id)} in the {self._timeout:g} seconds that this"
-                " one waits."
-            )
-        self._stop.sleep(min(left, self.POLL_SECONDS))
