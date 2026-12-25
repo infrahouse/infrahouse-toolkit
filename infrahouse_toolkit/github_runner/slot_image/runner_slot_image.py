@@ -39,7 +39,8 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
        have published the image meanwhile. If the image still isn't there, runnerd builds it, and the host uploads it.
     4. A host that doesn't get the lock tries 2 and 3 again every :attr:`POLL_SECONDS`. So it starts its download within
        seconds of the upload's end, and one of the hosts that wait builds if the builder died. Once its time is over, it
-       doesn't look again and doesn't ask for the lock again, whatever its last try ended with.
+       begins no look, no request for the lock and no build, whatever its last request ended with. An image that its
+       last look found is still downloaded.
 
     What counts is this host's image. A host that built it has it, whatever becomes of the upload or the lock: another
     host's image that was there first, a failed upload and a lost lock are in the log, and no error.
@@ -252,8 +253,11 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
             if image is None:
                 self._check_time(image_id)
                 with self._bucket.lock(image_id):
+                    # S3 may have taken its time with the lock, and with the look.
+                    self._check_time(image_id)
                     image = self._look(image_id)
                     if image is None:
+                        self._check_time(image_id)
                         return self._build(image_id)
             # Without the lock, also if another host published the image just before this one got the lock.
             return self._download(image)

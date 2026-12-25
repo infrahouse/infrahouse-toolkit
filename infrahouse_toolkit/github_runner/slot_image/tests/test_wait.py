@@ -121,6 +121,49 @@ def test_a_slow_look(host: Host, s3: FakeS3, clock: Clock, published: bool) -> N
     assert s3.operations("locks/").count("PutObject") == 1
 
 
+def test_a_lock_that_comes_late(host: Host, s3: FakeS3, clock: Clock) -> None:
+    """The time runs out while S3 gives this host the lock: it is released, and the host doesn't even look."""
+    s3.put(LOCK_KEY, b"another host's")
+    host.output.write_bytes(OLD_IMAGE)
+
+    def _answer_late() -> None:
+        """The other host is gone by the time that S3 handles the request."""
+        clock.sleep(0.22)
+        del s3.objects[LOCK_KEY]
+
+    s3.faults.append(Fault("PutObject", prefix="locks/", after=1, times=1, then=_answer_late))
+    result = host.run(timeout=0.1)
+    assert result.exit_code == 1
+    assert "No other host published" in result.output.splitlines()[-1]
+    assert s3.operations() == [
+        *("HeadObject", "PutObject", "GetObject"),
+        *("HeadObject", "PutObject", "GetObject", "DeleteObject"),
+    ]
+    assert not host.builds
+    assert not s3.keys("locks/")
+    assert host.output.read_bytes() == OLD_IMAGE
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["missing", "there"])
+def test_a_slow_look_under_the_lock(host: Host, s3: FakeS3, clock: Clock, published: bool) -> None:
+    """The time runs out during the look that comes after the lock: no build begins, but an image is downloaded."""
+    s3.put(LOCK_KEY, b"another host's")
+    s3.faults.append(Fault("HeadObject", after=1, times=1, then=lambda: s3.objects.pop(LOCK_KEY)))
+
+    def _answer_late() -> None:
+        """Another host published the image just before this one got the lock, or none did."""
+        clock.sleep(5)
+        if published:
+            s3.put_image(IMAGE_ID, IMAGE)
+
+    s3.faults.append(Fault("HeadObject", after=1, times=1, then=_answer_late))
+    result = host.run(timeout=1)
+    assert result.exit_code == (0 if published else 1), result.output
+    assert host.output.exists() == published
+    assert not host.builds
+    assert not s3.keys("locks/")
+
+
 @pytest.mark.usefixtures("clock")
 def test_no_time_to_wait(host: Host, s3: FakeS3) -> None:
     """With --timeout 0 a host still tries once: it doesn't wait for another one, and it builds if it needn't."""
