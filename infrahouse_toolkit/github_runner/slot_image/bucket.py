@@ -191,6 +191,8 @@ class SlotImageBucket:
     TRANSFER_ATTEMPTS = 3
     #: How much of a file is read at once, to hash it.
     CHUNK = 4 * 1024 * 1024
+    #: botocore's event before each request that it sends, also before one that it sends again.
+    EVERY_REQUEST = "request-created.s3"
     #: A SHA-256, as an upload stores it.
     SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -277,6 +279,10 @@ class SlotImageBucket:
         Once the block has ended, nothing about the lock is an error any more: one that was lost meanwhile, or that
         couldn't be released, is a warning in the log. The work that the lock was for is done.
 
+        A stop doesn't end the request for the lock. If S3 takes the lock and its answer is lost, core looks at the lock
+        to learn that it is this host's. Without that look nobody would release it before its lease is over. It is one
+        try, and the caller checks for a stop in the block, whose end releases the lock.
+
         :param image_id: The image's ID.
         :type image_id: str
         :return: Nothing: the ``with`` statement has no value.
@@ -347,11 +353,14 @@ class SlotImageBucket:
         :rtype: S3Clients
         :raises BotoCoreError: If botocore can't use its configuration, such as an AWS profile that doesn't exist.
         """
-        transfers = self._new_client(self.STILL_SECONDS)
-        # A download's requests, which s3transfer makes. An upload's parts ask for a stop themselves.
+        requests, transfers = (self._new_client(seconds) for seconds in (self.CONNECT_SECONDS, self.STILL_SECONDS))
+        # After a signal nothing more is sent, also not a request that failed before. An abort is: it is part of the
+        # stop. An upload's parts ask for a stop themselves, wherever they are.
+        for operation in ("HeadObject", "CreateMultipartUpload", "CompleteMultipartUpload"):
+            requests.meta.events.register(f"{self.EVERY_REQUEST}.{operation}", self._stop_request)
         for operation in ("HeadObject", "GetObject"):
-            transfers.meta.events.register(f"before-call.s3.{operation}", self._stop_download)
-        return S3Clients(requests=self._new_client(self.CONNECT_SECONDS), transfers=transfers)
+            transfers.meta.events.register(f"{self.EVERY_REQUEST}.{operation}", self._stop_download)
+        return S3Clients(requests=requests, transfers=transfers)
 
     @cached_property
     def _session(self) -> Session:
@@ -606,8 +615,8 @@ class SlotImageBucket:
     def _stop_download(self, *_args: object, **_kwargs: object) -> None:
         """
         Fail the download once a signal asked for a stop. s3transfer calls it, in its own threads, as bytes come, and
-        botocore before each request. s3transfer ends a transfer for an :class:`Exception` only, so this isn't
-        :meth:`StopSignals.check`.
+        botocore before each request that it sends. s3transfer ends a transfer for an :class:`Exception` only, so this
+        isn't :meth:`StopSignals.check`.
 
         :param _args: What s3transfer calls it with: how many bytes came.
         :type _args: object
@@ -617,6 +626,16 @@ class SlotImageBucket:
         """
         if self._stop.requested:
             raise RuntimeError(f"Stopped by {self._stop.name}")
+
+    def _stop_request(self, **_kwargs: object) -> None:
+        """
+        End the work once a signal asked for a stop. botocore calls it before each request that it sends.
+
+        :param _kwargs: What botocore calls it with: the request.
+        :type _kwargs: object
+        :raises SystemExit: If a signal asked for a stop.
+        """
+        self._stop.check()
 
     def _upload_once(self, image: BuiltImage, key: str) -> None:
         """
@@ -631,7 +650,6 @@ class SlotImageBucket:
             aborted: the bucket's lifecycle ends it.
         :raises SystemExit: If a signal asked for a stop.
         """
-        self._stop.check()
         with self._reading("CreateMultipartUpload"):
             answer = self._clients.requests.create_multipart_upload(
                 Bucket=self._bucket, Key=key, Metadata={"sha256": image.sha256}
@@ -640,7 +658,6 @@ class SlotImageBucket:
         finished = False
         try:
             parts = self._send_parts(image, key, upload_id)
-            self._stop.check()
             with self._reading("CompleteMultipartUpload"):
                 self._clients.requests.complete_multipart_upload(
                     Bucket=self._bucket,

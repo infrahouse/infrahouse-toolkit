@@ -134,6 +134,72 @@ def test_while_a_part_is_sent(host: Host, s3: FakeS3) -> None:
     assert s3.operations("images/").count("UploadPart") <= 4
 
 
+@SIGNALS
+@pytest.mark.parametrize("fault", [{"status": 503, "code": "SlowDown"}, {"drop": True}], ids=["503", "no-answer"])
+@pytest.mark.parametrize("operation", ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"])
+def test_an_upload_is_not_tried_again(
+    host: Host, s3: FakeS3, operation: str, fault: Dict[str, Any], signum: int
+) -> None:
+    """A request of the upload fails while the signal comes. botocore would send it again: nothing is published."""
+    s3.faults.append(Fault(operation, times=1, then=_signal_during_a_request(signum), **fault))
+    _assert_stopped(host, s3, host.run(), signum)
+    assert not s3.keys("images/")
+    sent = s3.operations("images/")
+    assert sent.count(operation) <= (4 if operation == "UploadPart" else 1)
+    assert sent.count("AbortMultipartUpload") == (0 if operation == "CreateMultipartUpload" else 1)
+
+
+@pytest.mark.parametrize("size", [100, len(IMAGE)], ids=["one-part", "parts"])
+@pytest.mark.parametrize("fault", [{"status": 503, "code": "SlowDown"}, {"drop": True}], ids=["503", "no-answer"])
+def test_a_download_is_not_tried_again(host: Host, s3: FakeS3, fault: Dict[str, Any], size: int) -> None:
+    """The same for the bytes of the image."""
+    s3.put_image(IMAGE_ID, IMAGE[:size])
+    host.output.write_bytes(OLD_IMAGE)
+    s3.faults.append(Fault("GetObject", times=1, then=_signal_during_a_request(), **fault))
+    _assert_stopped(host, s3, host.run())
+    assert s3.operations().count("GetObject") <= -(-size // PART_SIZE)
+    assert host.output.read_bytes() == OLD_IMAGE
+
+
+def test_the_clean_up_is_tried_again(host: Host, s3: FakeS3) -> None:
+    """The abort and the release of the lock go on after the signal, also when S3 fails them once."""
+    s3.faults.append(Fault("UploadPart", times=1, then=_signal_during_a_request()))
+    s3.faults.append(Fault("AbortMultipartUpload", status=503, code="SlowDown", times=1))
+    s3.faults.append(Fault("DeleteObject", prefix="locks/", status=503, code="SlowDown", times=1))
+    result = host.run()
+    _assert_stopped(host, s3, result)
+    assert s3.operations().count("AbortMultipartUpload") == 2
+    assert s3.operations().count("DeleteObject") == 2
+    assert "WARNING" not in result.output
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["free", "expired"])
+def test_a_lock_whose_answer_is_lost(host: Host, s3: FakeS3, held: bool) -> None:
+    """S3 gives this host the lock while the signal comes, and the answer is lost: the lock is still released."""
+    host.output.write_bytes(OLD_IMAGE)
+    if held:
+        s3.put(LOCK_KEY, b"another host's")
+        s3.pass_time(62)
+    s3.faults.append(
+        Fault("PutObject", prefix="locks/", after=int(held), times=1, lost=True, then=_signal_during_a_request())
+    )
+    _assert_stopped(host, s3, host.run())
+    assert s3.operations("locks/")[-1] == "DeleteObject"
+    assert s3.operations("images/") == ["HeadObject"]
+    assert not host.builds
+    assert host.output.read_bytes() == OLD_IMAGE
+
+
+@SIGNALS
+@pytest.mark.parametrize("fault", [{}, {"lost": True}], ids=["answered", "lost"])
+def test_an_upload_that_was_already_whole(host: Host, s3: FakeS3, fault: Dict[str, Any], signum: int) -> None:
+    """S3 publishes the image while the signal comes: it stays there, and its end isn't asked for again."""
+    s3.faults.append(Fault("CompleteMultipartUpload", times=1, then=_signal_during_a_request(signum), **fault))
+    _assert_stopped(host, s3, host.run(), signum)
+    assert s3.objects[IMAGE_KEY].body == IMAGE
+    assert s3.operations().count("CompleteMultipartUpload") == 1
+
+
 def test_after_the_last_part(host: Host, s3: FakeS3) -> None:
     """All parts are sent when the signal comes: the upload is aborted, not finished."""
     s3.faults.append(Fault("UploadPart", after=3, times=1, then=_signal_during_a_request()))
@@ -166,7 +232,9 @@ def test_while_it_downloads(host: Host, s3: FakeS3, signum: int) -> None:
 
 @pytest.mark.parametrize("published", [True, False], ids=["there", "missing"])
 @pytest.mark.parametrize(
-    "fault", [{}, {"status": 403, "code": "AccessDenied"}, {"status": 409}], ids=["", "403", "409"]
+    "fault",
+    [{}, {"status": 403, "code": "AccessDenied"}, {"status": 409}, {"status": 503}, {"drop": True}],
+    ids=["", "403", "409", "503", "no-answer"],
 )
 def test_while_it_looks(host: Host, s3: FakeS3, published: bool, fault: Dict[str, Any]) -> None:
     """The host does nothing with S3's answer to the look, whatever it is: that look is its only request."""
@@ -198,11 +266,12 @@ def test_while_it_looks_under_the_lock(host: Host, s3: FakeS3, published: bool) 
     assert host.output.read_bytes() == OLD_IMAGE
 
 
-def test_while_a_download_begins(host: Host, s3: FakeS3) -> None:
-    """s3transfer looks for the image before it asks for its bytes: after a signal it doesn't ask for them."""
+@pytest.mark.parametrize("fault", [{}, {"status": 503}, {"drop": True}], ids=["", "503", "no-answer"])
+def test_while_a_download_begins(host: Host, s3: FakeS3, fault: Dict[str, Any]) -> None:
+    """s3transfer looks for the image before it asks for its bytes: after a signal it does neither again."""
     s3.put_image(IMAGE_ID, IMAGE)
     host.output.write_bytes(OLD_IMAGE)
-    s3.faults.append(Fault("HeadObject", after=1, times=1, then=_signal_during_a_request()))
+    s3.faults.append(Fault("HeadObject", after=1, times=1, then=_signal_during_a_request(), **fault))
     _assert_stopped(host, s3, host.run())
     assert s3.operations() == ["HeadObject", "HeadObject"]
     assert host.output.read_bytes() == OLD_IMAGE
