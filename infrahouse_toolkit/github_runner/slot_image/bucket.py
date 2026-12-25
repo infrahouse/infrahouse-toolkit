@@ -2,6 +2,7 @@
 The pool's S3 bucket, as far as it holds slot images and their locks.
 """
 
+import errno
 import hashlib
 import io
 import os
@@ -58,6 +59,57 @@ DOWNLOAD_ERRORS = (
 )
 #: What an upload fails with.
 UPLOAD_ERRORS = (*S3_ERRORS, IHSlotImageAnswerError, OSError)
+
+
+@dataclass(frozen=True)
+class BuiltImage:
+    """
+    An image that was built here, open for its upload.
+    """
+
+    #: Its file.
+    file: io.BufferedReader
+    #: The SHA-256 of its bytes, in lowercase hex digits.
+    sha256: str
+    #: How many bytes the SHA-256 was taken of. The upload has as many, whatever becomes of the file.
+    size: int
+
+    def read(self, offset: int, size: int) -> bytes:
+        """
+        Read a range of the file, all of it: one ``pread()`` may give fewer bytes than there are.
+
+        :param offset: Where the range begins.
+        :type offset: int
+        :param size: How many bytes it has.
+        :type size: int
+        :return: The bytes.
+        :rtype: bytes
+        :raises OSError: If the range can't be read, or the file ends before the range does. It isn't the image any
+            more that its SHA-256 was taken of, and nobody could replace it in the bucket.
+        """
+        chunks: List[bytes] = []
+        left = size
+        while left > 0:
+            chunk = os.pread(self.file.fileno(), left, offset + size - left)
+            if not chunk:
+                raise OSError(errno.EIO, "the file is shorter than it was when its SHA-256 was taken")
+            chunks.append(chunk)
+            left -= len(chunk)
+        return b"".join(chunks)
+
+
+@dataclass(frozen=True)
+class S3Clients:
+    """
+    The S3 clients of a :class:`SlotImageBucket`.
+    """
+
+    #: For every request but the transfers.
+    requests: BaseClient
+    #: For the parts, up and down. urllib3 takes the time to wait for a connection as the limit of each write of a
+    #: request's body too. With a short one, a part that stands still for a moment, as parts that share a slow uplink
+    #: do, would be sent from its beginning again, and fail for good after a few times.
+    transfers: BaseClient
 
 
 @dataclass(frozen=True)
@@ -193,7 +245,7 @@ class SlotImageBucket:
         :raises IHSlotImageBucketError: If S3 refused.
         """
         try:
-            answer = self._client.head_object(Bucket=self._bucket, Key=self._image_key(image_id))
+            answer = self._clients.requests.head_object(Bucket=self._bucket, Key=self._image_key(image_id))
             return StoredImage(
                 image_id, self._required(answer, "ContentLength", "HeadObject"), answer["Metadata"].get("sha256")
             )
@@ -284,13 +336,21 @@ class SlotImageBucket:
     # --- Private properties ---
 
     @cached_property
-    def _client(self) -> BaseClient:
+    def _clients(self) -> S3Clients:
         """
-        :return: The S3 client of every request but the transfers.
-        :rtype: BaseClient
+        Both clients are made at once, by the run's first request, which is a look for the image. That is before any
+        other thread runs: neither a boto3 session nor a cached property is for several threads at once, and later the
+        parts go in threads of their own, and the lock's thread makes a client from the same session.
+
+        :return: The S3 clients.
+        :rtype: S3Clients
         :raises BotoCoreError: If botocore can't use its configuration, such as an AWS profile that doesn't exist.
         """
-        return self._new_client(self.CONNECT_SECONDS)
+        transfers = self._new_client(self.STILL_SECONDS)
+        # A download's requests, which s3transfer makes. An upload's parts ask for a stop themselves.
+        for operation in ("HeadObject", "GetObject"):
+            transfers.meta.events.register(f"before-call.s3.{operation}", self._stop_download)
+        return S3Clients(requests=self._new_client(self.CONNECT_SECONDS), transfers=transfers)
 
     @cached_property
     def _session(self) -> Session:
@@ -300,19 +360,6 @@ class SlotImageBucket:
         :raises BotoCoreError: If botocore can't use its configuration.
         """
         return Session(region_name=self._region)
-
-    @cached_property
-    def _transfers(self) -> BaseClient:
-        """
-        urllib3 takes the time to wait for a connection as the limit of each write of a request's body too. With a short
-        one, a part that stands still for a moment, as parts that share a slow uplink do, would be sent from its
-        beginning again, and fail for good after a few times.
-
-        :return: The S3 client that parts go through, up and down.
-        :rtype: BaseClient
-        :raises BotoCoreError: If botocore can't use its configuration.
-        """
-        return self._new_client(self.STILL_SECONDS)
 
     # --- Private methods ---
 
@@ -327,7 +374,7 @@ class SlotImageBucket:
         :type upload_id: str
         """
         try:
-            self._client.abort_multipart_upload(Bucket=self._bucket, Key=key, UploadId=upload_id)
+            self._clients.requests.abort_multipart_upload(Bucket=self._bucket, Key=key, UploadId=upload_id)
         except S3_ERRORS as err:
             LOG.warning("Couldn't abort the unfinished upload of s3://%s/%s: %s.", self._bucket, key, S3Failure(err))
 
@@ -366,11 +413,11 @@ class SlotImageBucket:
         """
         with StagedFile(output) as staged:
             try:
-                self._transfers.download_fileobj(
+                self._clients.transfers.download_fileobj(
                     self._bucket,
                     self._image_key(image.image_id),
                     staged.file,
-                    Callback=self._stop_transfer,
+                    Callback=self._stop_download,
                     Config=TransferConfig(
                         multipart_threshold=self.PART_SIZE,
                         multipart_chunksize=self.PART_SIZE,
@@ -416,23 +463,24 @@ class SlotImageBucket:
             ),
         )
 
-    def _publish(self, image: io.BufferedReader, image_id: str) -> bool:
+    def _publish(self, file: io.BufferedReader, image_id: str) -> bool:
         """
         Upload the image, and again if S3 answers the end of the upload with 409.
 
-        :param image: The image's file.
-        :type image: BufferedReader
+        :param file: The image's file.
+        :type file: BufferedReader
         :param image_id: The image's ID.
         :type image_id: str
         :return: True if S3 took it. False if there was an image already.
         :rtype: bool
         :raises ClientError: If S3 refuses for another reason, or answers 409 every time.
         """
-        sha256 = self._sha256(image)
+        sha256 = self._sha256(file)
+        image = BuiltImage(file, sha256, file.tell())
         attempt = 1
         while True:
             try:
-                self._upload_once(image, self._image_key(image_id), sha256)
+                self._upload_once(image, self._image_key(image_id))
                 return True
             except ClientError as err:
                 status = S3Failure(err).status
@@ -461,12 +509,12 @@ class SlotImageBucket:
             raise IHSlotImageAnswerError(f"S3's answer to {operation} has no {name}")
         return value
 
-    def _send_part(self, image: io.BufferedReader, key: str, upload_id: str, number: int) -> Dict[str, object]:
+    def _send_part(self, image: BuiltImage, key: str, upload_id: str, number: int) -> Dict[str, object]:
         """
         Upload one part.
 
-        :param image: The image's file.
-        :type image: BufferedReader
+        :param image: The image.
+        :type image: BuiltImage
         :param key: The image's key.
         :type key: str
         :param upload_id: The upload's ID.
@@ -476,11 +524,13 @@ class SlotImageBucket:
         :return: The part, as the end of the upload names it.
         :rtype: dict
         :raises IHSlotImageAnswerError: If S3 took the part and didn't say its ETag.
+        :raises OSError: If the part can't be read, all of it.
         :raises SystemExit: If a signal asked for a stop.
         """
         self._stop.check()
-        content = os.pread(image.fileno(), self.PART_SIZE, (number - 1) * self.PART_SIZE)
-        answer = self._transfers.upload_part(
+        offset = (number - 1) * self.PART_SIZE
+        content = image.read(offset, min(self.PART_SIZE, image.size - offset))
+        answer = self._clients.transfers.upload_part(
             Bucket=self._bucket,
             Key=key,
             UploadId=upload_id,
@@ -489,13 +539,13 @@ class SlotImageBucket:
         )
         return {"PartNumber": number, "ETag": self._required(answer, "ETag", "UploadPart")}
 
-    def _send_parts(self, image: io.BufferedReader, key: str, upload_id: str) -> List[Dict[str, object]]:
+    def _send_parts(self, image: BuiltImage, key: str, upload_id: str) -> List[Dict[str, object]]:
         """
         Upload the parts, :attr:`PARALLEL_PARTS` at a time. When it returns or raises, no part is under way any more: an
         abort doesn't end a part that is.
 
-        :param image: The image's file.
-        :type image: BufferedReader
+        :param image: The image.
+        :type image: BuiltImage
         :param key: The image's key.
         :type key: str
         :param upload_id: The upload's ID.
@@ -504,9 +554,8 @@ class SlotImageBucket:
         :rtype: list
         :raises SystemExit: If a signal asked for a stop.
         """
-        size = os.fstat(image.fileno()).st_size
         # An upload has one part at least.
-        count = max(1, -(-size // self.PART_SIZE))
+        count = max(1, -(-image.size // self.PART_SIZE))
         with ThreadPoolExecutor(self.PARALLEL_PARTS) as pool:
             parts = [pool.submit(self._send_part, image, key, upload_id, number) for number in range(1, count + 1)]
             try:
@@ -532,41 +581,44 @@ class SlotImageBucket:
             digest.update(chunk)
         return digest.hexdigest()
 
-    def _stop_transfer(self, _size: int) -> None:
+    def _stop_download(self, *_args: object, **_kwargs: object) -> None:
         """
-        Fail the download once a signal asked for a stop. s3transfer calls it, in its own threads, as bytes come. It
-        ends a transfer for an :class:`Exception` only, so this isn't :meth:`StopSignals.check`.
+        Fail the download once a signal asked for a stop. s3transfer calls it, in its own threads, as bytes come, and
+        botocore before each request. s3transfer ends a transfer for an :class:`Exception` only, so this isn't
+        :meth:`StopSignals.check`.
 
-        :param _size: How many bytes came.
-        :type _size: int
+        :param _args: What s3transfer calls it with: how many bytes came.
+        :type _args: object
+        :param _kwargs: What botocore calls it with: the request.
+        :type _kwargs: object
         :raises RuntimeError: If a signal asked for a stop.
         """
         if self._stop.requested:
             raise RuntimeError(f"Stopped by {self._stop.name}")
 
-    def _upload_once(self, image: io.BufferedReader, key: str, sha256: str) -> None:
+    def _upload_once(self, image: BuiltImage, key: str) -> None:
         """
         Upload the image from its beginning to its end, and abort the upload if it fails.
 
-        :param image: The image's file.
-        :type image: BufferedReader
+        :param image: The image.
+        :type image: BuiltImage
         :param key: The image's key.
         :type key: str
-        :param sha256: The SHA-256 of its bytes.
-        :type sha256: str
         :raises ClientError: If S3 refuses, with the HTTP status 412 if there is an image already.
         :raises IHSlotImageAnswerError: If an answer of S3's isn't whole. An upload whose ID it didn't say can't be
             aborted: the bucket's lifecycle ends it.
         :raises SystemExit: If a signal asked for a stop.
         """
         self._stop.check()
-        answer = self._client.create_multipart_upload(Bucket=self._bucket, Key=key, Metadata={"sha256": sha256})
+        answer = self._clients.requests.create_multipart_upload(
+            Bucket=self._bucket, Key=key, Metadata={"sha256": image.sha256}
+        )
         upload_id = self._required(answer, "UploadId", "CreateMultipartUpload")
         finished = False
         try:
             parts = self._send_parts(image, key, upload_id)
             self._stop.check()
-            self._client.complete_multipart_upload(
+            self._clients.requests.complete_multipart_upload(
                 Bucket=self._bucket,
                 Key=key,
                 UploadId=upload_id,
