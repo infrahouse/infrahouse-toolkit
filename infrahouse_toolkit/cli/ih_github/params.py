@@ -2,6 +2,7 @@
 Click parameter types of ``ih-github`` commands.
 """
 
+import math
 import re
 from typing import Any, Optional
 
@@ -107,6 +108,32 @@ class AWSPartitionARN(PatternType):
         :raises BotoCoreError: If botocore can't read its data.
         """
         return EndpointResolver(create_loader().load_data("endpoints")).get_partition_for_region(region)
+
+
+class FiniteSeconds(click.FloatRange):
+    """
+    A number of seconds, zero or more and finite: :class:`click.FloatRange` lets ``nan`` and ``inf`` through.
+    """
+
+    name = "seconds"
+
+    def convert(self, value: Any, param: Optional[click.Parameter], ctx: Optional[click.Context]) -> float:
+        """
+        Convert the value to a float, and fail on ``nan``, ``inf`` and negative numbers.
+
+        :param value: The value.
+        :type value: Any
+        :param param: The parameter.
+        :type param: click.Parameter
+        :param ctx: The context.
+        :type ctx: click.Context
+        :return: The number of seconds.
+        :rtype: float
+        """
+        seconds = super().convert(value, param, ctx)
+        if not math.isfinite(seconds):
+            self.fail(f"{value!r} is not a finite number of seconds.", param, ctx)
+        return seconds
 
 
 #: A commit's full SHA, as ``GITHUB_SHA`` has it.
