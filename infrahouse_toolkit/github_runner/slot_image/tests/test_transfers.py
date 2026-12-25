@@ -38,6 +38,11 @@ from infrahouse_toolkit.github_runner.slot_image.tests.fake_s3 import (
 
 #: S3's answer when another request for the same key was in flight.
 CONFLICT = {"status": 409, "code": "ConditionalRequestConflict"}
+#: The end of the line about an object that isn't the image: what gets the pool past it.
+WAY_OUT = (
+    " No host can replace or delete that object: once somebody with s3:DeleteObject on it has deleted it, the next host"
+    " builds the image again."
+)
 #: How many parts a transfer has under way at once: as many as the command says, and never fewer than 4, whatever that
 #: says. With one at a time a transfer would take many times as long.
 TOGETHER = max(4, SlotImageBucket.PARALLEL_PARTS)
@@ -110,6 +115,7 @@ def test_a_download_with_another_sha256(host: Host, s3: FakeS3) -> None:
     result = host.run()
     assert result.exit_code == 1
     assert "isn't the image: its SHA-256 is" in _last_line(result.output)
+    assert _last_line(result.output).endswith(WAY_OUT)
     assert host.output.read_bytes() == OLD_IMAGE
     assert host.files == ["slot.qcow2"]
     assert not host.builds
@@ -127,9 +133,25 @@ def test_an_image_without_a_sha256(host: Host, s3: FakeS3, metadata: Dict[str, s
     result = host.run()
     assert result.exit_code == 1
     assert f"s3://{s3.bucket}/{IMAGE_KEY} has no SHA-256 in its metadata" in _last_line(result.output)
+    assert _last_line(result.output).endswith(WAY_OUT)
     assert SENTINEL not in result.output
     assert not host.files
     assert "GetObject" not in s3.operations()
+    assert not host.builds
+    assert not s3.operations("locks/")
+
+
+def test_after_a_bad_object_is_deleted(pool: Pool, s3: FakeS3) -> None:
+    """No host gets past it, the first one that asks again neither. Without it, the next host builds."""
+    first, second = pool.host(), pool.host()
+    s3.put(IMAGE_KEY, IMAGE)
+    assert [host.run().exit_code for host in (first, second, first)] == [1, 1, 1]
+    del s3.objects[IMAGE_KEY]
+    assert second.run().exit_code == 0
+    assert len(second.builds) == 1
+    assert first.run().exit_code == 0
+    assert not first.builds
+    assert first.output.read_bytes() == second.output.read_bytes() == IMAGE
 
 
 @pytest.mark.parametrize(

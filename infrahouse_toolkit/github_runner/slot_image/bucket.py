@@ -189,6 +189,11 @@ class SlotImageBucket:
     STILL_SECONDS = 30
     #: How often a transfer is begun, if S3 answers it with 409: another request for the image was in flight.
     TRANSFER_ATTEMPTS = 3
+    #: What to do about an object that isn't the image which its key names. Every host that asks for it fails.
+    WAY_OUT = (
+        "No host can replace or delete that object: once somebody with s3:DeleteObject on it has deleted it, the next"
+        " host builds the image again."
+    )
     #: How much of a file is read at once, to hash it.
     CHUNK = 4 * 1024 * 1024
     #: botocore's event before each request that it sends, also before one that it sends again.
@@ -219,7 +224,9 @@ class SlotImageBucket:
         """
         url = self.image_url(image.image_id)
         if image.sha256 is None or not self.SHA256.fullmatch(image.sha256):
-            raise IHSlotImageDownloadError(f"{url} has no SHA-256 in its metadata to compare a download with.")
+            raise IHSlotImageDownloadError(
+                f"{url} has no SHA-256 in its metadata to compare a download with. {self.WAY_OUT}"
+            )
         attempt = 1
         while True:
             try:
@@ -442,7 +449,7 @@ class SlotImageBucket:
             if sha256 != image.sha256:
                 raise IHSlotImageDownloadError(
                     f"What was downloaded from {self.image_url(image.image_id)} isn't the image: its SHA-256 is"
-                    f" {sha256}, and the one stored with the image is {image.sha256}."
+                    f" {sha256}, and the one stored with the image is {image.sha256}. {self.WAY_OUT}"
                 )
             staged.sync()
             # The last moment at which a stop leaves an older output as it is.
