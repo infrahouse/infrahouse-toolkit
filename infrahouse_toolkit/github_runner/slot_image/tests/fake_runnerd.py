@@ -23,8 +23,8 @@ import time
 import uuid
 
 
-def main():
-    """Run the command."""
+def main() -> None:
+    """Run the command that the arguments name."""
     command = sys.argv[1]
     arguments = dict(zip(sys.argv[2::2], sys.argv[3::2]))
     with open(arguments["--config"], encoding="utf-8") as config_file:
@@ -59,8 +59,15 @@ def main():
         child.wait()
 
 
-def build(config, output):
-    """slot-image."""
+def build(config: dict, output: str) -> None:
+    """
+    Do what ``slot-image`` does.
+
+    :param config: The config.
+    :type config: dict
+    :param output: The image's file.
+    :type output: str
+    """
     partial = "%s.%s.partial" % (output, uuid.uuid4().hex[:8])
     try:
         with open(partial, "w", encoding="utf-8") as image:
@@ -77,8 +84,13 @@ def build(config, output):
             os.remove(partial)
 
 
-def wait_for(path):
-    """Return once the file is there."""
+def wait_for(path: str) -> None:
+    """
+    Wait until a file is there.
+
+    :param path: The file.
+    :type path: str
+    """
     while not os.path.exists(path):
         time.sleep(0.01)
 

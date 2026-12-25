@@ -25,6 +25,7 @@ from infrahouse_toolkit.github_runner.slot_image.tests.conftest import (  # pyli
     _pool,
     _s3,
 )
+from infrahouse_toolkit.github_runner.slot_image.tests.fake_s3 import FakeS3
 
 REQUIRED = {
     "--bucket": "example-pool-runnerd",
@@ -35,12 +36,19 @@ REQUIRED = {
 
 
 def _invoke(options: dict) -> Result:
-    """Run the command with these options."""
+    """
+    Run the command.
+
+    :param options: Its options and their values.
+    :type options: dict
+    :return: The result.
+    :rtype: Result
+    """
     arguments: List[str] = [text for option in options.items() for text in option]
     return CliRunner().invoke(ih_github, ["runner-slot-image", *arguments])
 
 
-def test_defaults():
+def test_defaults() -> None:
     """Only runnerd's path and the time to wait have a default."""
     defaults = {
         param.name: param.default
@@ -50,7 +58,7 @@ def test_defaults():
     assert defaults == {"runnerd": "/root/runnerd/runnerd.py", "timeout": 1200}
 
 
-def test_no_input_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch):
+def test_no_input_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """A variable that click could take for an option isn't one."""
     assert [param.envvar for param in cmd_runner_slot_image.params] == [None] * 6
     for option in REQUIRED:
@@ -59,7 +67,7 @@ def test_no_input_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.mark.parametrize("missing", REQUIRED)
-def test_a_missing_option(missing: str):
+def test_a_missing_option(missing: str) -> None:
     """Each of the others is required."""
     result = _invoke({option: value for option, value in REQUIRED.items() if option != missing})
     assert result.exit_code == 2
@@ -83,7 +91,7 @@ def test_a_missing_option(missing: str):
         ("--timeout", "soon"),
     ],
 )
-def test_a_value_of_the_wrong_form(option: str, value: str):
+def test_a_value_of_the_wrong_form(option: str, value: str) -> None:
     """Exit 2, before anything runs."""
     with mock.patch.object(RunnerSlotImage, "get") as get:
         result = _invoke({**REQUIRED, option: value})
@@ -92,13 +100,13 @@ def test_a_value_of_the_wrong_form(option: str, value: str):
 
 
 @pytest.mark.parametrize("region", ["us-west-1", "ap-southeast-2", "us-gov-west-1"])
-def test_regions(region: str):
+def test_regions(region: str) -> None:
     """The names of regions that AWS has."""
     with mock.patch.object(RunnerSlotImage, "get"):
         assert _invoke({**REQUIRED, "--region": region}).exit_code == 0
 
 
-def test_an_error_is_one_line():
+def test_an_error_is_one_line() -> None:
     """An error is one line on stderr, and exit 1."""
     with mock.patch.object(RunnerSlotImage, "get", side_effect=IHSlotImageBucketError("S3 didn't say.")):
         result = _invoke(REQUIRED)
@@ -108,18 +116,22 @@ def test_an_error_is_one_line():
     assert not result.stdout or result.stdout == result.output
 
 
-def test_the_help_says_what_the_role_needs():
-    """The permissions, as terraform-aws-actions-runner grants them."""
-    text = CliRunner().invoke(ih_github, ["runner-slot-image", "--help"]).output
-    for permission in (
+def test_the_help_says_what_the_role_and_the_bucket_need() -> None:
+    """The permissions and the bucket's policy, as terraform-aws-actions-runner has them."""
+    text = " ".join(CliRunner().invoke(ih_github, ["runner-slot-image", "--help"]).output.split())
+    for words in (
         "s3:ListBucket on the bucket",
         "s3:GetObject, s3:PutObject and s3:AbortMultipartUpload on images/*",
         "s3:GetObject, s3:PutObject and s3:DeleteObject on locks/*",
+        "an image that is finished without If-None-Match",
+        "a lock that is written without If-None-Match or If-Match",
+        "a lock that is deleted without If-Match",
+        "It must allow CreateMultipartUpload and UploadPart on images/* without a condition",
     ):
-        assert permission in text
+        assert words in text
 
 
-def test_the_log_of_a_build(host: Host):
+def test_the_log_of_a_build(host: Host) -> None:
     """It says that the host builds and uploads, as it happens, and sums the run up in the last line."""
     result = host.run()
     lines = result.output.splitlines()
@@ -134,7 +146,7 @@ def test_the_log_of_a_build(host: Host):
     ), lines[-1]
 
 
-def test_the_log_of_a_download(host: Host, s3):
+def test_the_log_of_a_download(host: Host, s3: FakeS3) -> None:
     """It says that the host downloads, as it happens, and sums the run up in the last line."""
     s3.put_image(IMAGE_ID, IMAGE)
     lines = host.run().output.splitlines()

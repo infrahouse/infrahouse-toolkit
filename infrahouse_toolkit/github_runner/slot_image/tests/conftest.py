@@ -61,7 +61,10 @@ with shortened():
 
 
 def shortened() -> ExitStack:
-    """What takes long is short in the ``with`` block."""
+    """
+    :return: A context manager: what takes long is short in its ``with`` block.
+    :rtype: ExitStack
+    """
     stack = ExitStack()
     for target, attribute, value in SHORT:
         module, name = target.split(":")
@@ -70,7 +73,16 @@ def shortened() -> ExitStack:
 
 
 def wait_until(happened: Callable[[], Any], what: str = "it") -> Any:
-    """Return what ``happened()`` gives as soon as that is true, and fail if it doesn't come true."""
+    """
+    Wait for something, and fail if it doesn't happen in :data:`PATIENCE` seconds.
+
+    :param happened: Whether it has.
+    :type happened: Callable
+    :param what: Its name, for the failure.
+    :type what: str
+    :return: What ``happened()`` gave.
+    :rtype: Any
+    """
     until = time.monotonic() + PATIENCE
     while not (value := happened()):
         assert time.monotonic() < until, f"{what} didn't happen in {PATIENCE} seconds"
@@ -79,7 +91,14 @@ def wait_until(happened: Callable[[], Any], what: str = "it") -> Any:
 
 
 def finish(process: subprocess.Popen) -> str:
-    """Wait for a host's process to end. Returns its output."""
+    """
+    Wait for a host's process to end.
+
+    :param process: The process.
+    :type process: subprocess.Popen
+    :return: Its output.
+    :rtype: str
+    """
     return process.communicate(timeout=PATIENCE)[0]
 
 
@@ -88,8 +107,11 @@ class Host:
     One host of the pool: its directory, with runnerd's config and the output, and the command it runs.
 
     :param directory: The host's directory.
+    :type directory: Path
     :param s3: The stand-in for S3.
+    :type s3: FakeS3
     :param config: What the stand-in for runnerd does, over the defaults (see ``fake_runnerd.py``).
+    :type config: Any
     """
 
     def __init__(self, directory: Path, s3: FakeS3, **config: Any) -> None:
@@ -108,17 +130,26 @@ class Host:
 
     @property
     def builds(self) -> List[Dict[str, Any]]:
-        """The runs of ``slot-image`` so far."""
+        """
+        :return: The runs of ``slot-image`` so far.
+        :rtype: list
+        """
         return [run for run in self.runs if run["argv"][1] == "slot-image"]
 
     @property
     def files(self) -> List[str]:
-        """The names of the files beside the output, the output among them, without the test's own."""
+        """
+        :return: The names of the files beside the output, the output among them, without the test's own.
+        :rtype: list
+        """
         return sorted(path.name for path in self.directory.iterdir() if path.name.startswith("slot.qcow2"))
 
     @property
     def runs(self) -> List[Dict[str, Any]]:
-        """The runs of runnerd so far, as its stand-in recorded them."""
+        """
+        :return: The runs of runnerd so far, as its stand-in recorded them.
+        :rtype: list
+        """
         if not self._record.exists():
             return []
         return [json.loads(line) for line in self._record.read_text(encoding="utf-8").splitlines(keepends=False)]
@@ -126,7 +157,12 @@ class Host:
     # --- Public methods ---
 
     def arguments(self, **options: Any) -> List[str]:
-        """The command's arguments, with ``options`` over the defaults. An option that is None is left out."""
+        """
+        :param options: Options of the command, over the defaults. One that is None is left out.
+        :type options: Any
+        :return: The command's arguments.
+        :rtype: list
+        """
         defaults = {
             "bucket": self._s3.bucket,
             "region": "us-west-1",
@@ -138,7 +174,14 @@ class Host:
         return ["runner-slot-image", *(text for name, value in given.items() for text in (f"--{name}", str(value)))]
 
     def run(self, **options: Any) -> Result:
-        """Run the command to its end, in this process."""
+        """
+        Run the command to its end, in this process.
+
+        :param options: Options of the command, as :meth:`arguments` takes them.
+        :type options: Any
+        :return: The result.
+        :rtype: Result
+        """
         with shortened(), mock.patch.dict(os.environ, self._s3.environment):
             result = CliRunner().invoke(ih_github, self.arguments(**options))
         # An exception that isn't the command's exit is a bug, with its own traceback.
@@ -147,16 +190,26 @@ class Host:
         return result
 
     def signal_on(self, happened: Callable[[], Any], signum: int = signal.SIGTERM) -> None:
-        """Signal this process, in which the command runs, as soon as ``happened()`` is true."""
+        """
+        Signal this process, in which the command runs.
 
-        def _watch() -> None:
-            wait_until(happened)
-            os.kill(os.getpid(), signum)
+        :param happened: The signal comes as soon as this is true.
+        :type happened: Callable
+        :param signum: The signal.
+        :type signum: int
+        """
 
-        threading.Thread(target=_watch, daemon=True).start()
+        self.when(happened, lambda: os.kill(os.getpid(), signum))
 
     def start(self, **options: Any) -> subprocess.Popen:
-        """Start the command in a process of its own. Its stdin has text, which is nobody's business."""
+        """
+        Start the command in a process of its own. Its stdin has text, which is nobody's business.
+
+        :param options: Options of the command, as :meth:`arguments` takes them.
+        :type options: Any
+        :return: The process.
+        :rtype: subprocess.Popen
+        """
         with open(self.config, encoding="utf-8") as text:
             process = subprocess.Popen(  # pylint: disable=consider-using-with
                 [sys.executable, "-c", PROGRAM, *self.arguments(**options)],
@@ -169,13 +222,33 @@ class Host:
         self.processes.append(process)
         return process
 
+    @staticmethod
+    def when(happened: Callable[[], Any], then: Callable[[], Any]) -> None:
+        """
+        Do something as soon as something else happened, while the command runs in this process.
+
+        :param happened: Whether it has.
+        :type happened: Callable
+        :param then: What to do.
+        :type then: Callable
+        """
+
+        def _watch() -> None:
+            """Wait for the one, and do the other."""
+            wait_until(happened)
+            then()
+
+        threading.Thread(target=_watch, daemon=True).start()
+
 
 class Pool:
     """
     The hosts of a pool, which share a bucket.
 
     :param directory: Where the hosts' directories go.
+    :type directory: Path
     :param s3: The stand-in for S3.
+    :type s3: FakeS3
     """
 
     def __init__(self, directory: Path, s3: FakeS3) -> None:
@@ -184,18 +257,33 @@ class Pool:
         self.hosts: List[Host] = []
 
     def host(self, **config: Any) -> Host:
-        """A new host, and what the stand-in for runnerd does on it."""
+        """
+        :param config: What the stand-in for runnerd does on the host.
+        :type config: Any
+        :return: A new host.
+        :rtype: Host
+        """
         host = Host(self._directory / f"host-{len(self.hosts)}", self._s3, **config)
         self.hosts.append(host)
         return host
 
     def gated_host(self, **config: Any) -> Host:
-        """A new host whose build ends only when the test makes its ``gate``."""
+        """
+        :param config: What the stand-in for runnerd does on the host.
+        :type config: Any
+        :return: A new host whose build ends only when the test makes its ``gate``.
+        :rtype: Host
+        """
         return self.host(gate=str(self._directory / f"host-{len(self.hosts)}" / "gate"), **config)
 
 
 def alive(pid: int) -> bool:
-    """Whether a process runs. A zombie doesn't."""
+    """
+    :param pid: A process's ID.
+    :type pid: int
+    :return: Whether the process runs. A zombie doesn't.
+    :rtype: bool
+    """
     state = subprocess.run(
         ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False
     ).stdout.strip()
@@ -204,14 +292,24 @@ def alive(pid: int) -> bool:
 
 @pytest.fixture(name="s3")
 def _s3() -> Iterator[FakeS3]:
-    """The stand-in for S3, with an empty bucket."""
+    """
+    :return: The stand-in for S3, with an empty bucket.
+    :rtype: Iterator
+    """
     with FakeS3() as s3:
         yield s3
 
 
 @pytest.fixture(name="pool")
 def _pool(tmp_path: Path, s3: FakeS3) -> Iterator[Pool]:
-    """A pool without hosts. What still runs at the end of the test is killed."""
+    """
+    :param tmp_path: The test's directory.
+    :type tmp_path: Path
+    :param s3: The stand-in for S3.
+    :type s3: FakeS3
+    :return: A pool without hosts. What still runs at the end of the test is killed.
+    :rtype: Iterator
+    """
     pool = Pool(tmp_path, s3)
     yield pool
     for host in pool.hosts:
@@ -225,5 +323,10 @@ def _pool(tmp_path: Path, s3: FakeS3) -> Iterator[Pool]:
 
 @pytest.fixture(name="host")
 def _host(pool: Pool) -> Host:
-    """One host, whose runnerd works."""
+    """
+    :param pool: The pool.
+    :type pool: Pool
+    :return: One host, whose runnerd works.
+    :rtype: Host
+    """
     return pool.host()

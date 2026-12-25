@@ -19,9 +19,10 @@ from infrahouse_toolkit.github_runner.slot_image.tests.conftest import (
     finish,
     wait_until,
 )
+from infrahouse_toolkit.github_runner.slot_image.tests.fake_s3 import FakeS3
 
 
-def test_the_commands(host: Host):
+def test_the_commands(host: Host) -> None:
     """The two commands that runnerd documents, with the config as it was given."""
     assert host.run().exit_code == 0
     assert [run["argv"] for run in host.runs] == [
@@ -30,7 +31,7 @@ def test_the_commands(host: Host):
     ]
 
 
-def test_nothing_of_the_toolkits_environment_reaches_it(host: Host, monkeypatch: pytest.MonkeyPatch):
+def test_nothing_of_the_toolkits_environment_reaches_it(host: Host, monkeypatch: pytest.MonkeyPatch) -> None:
     """The host's Python runs it, without the toolkit's variables, interpreter or umask."""
     for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "LD_LIBRARY_PATH", "AWS_PROFILE", "MULTIPASS_SERVER"):
         monkeypatch.setitem(os.environ, name, "/toolkit")
@@ -57,12 +58,12 @@ def test_nothing_of_the_toolkits_environment_reaches_it(host: Host, monkeypatch:
         assert run["umask"] == 0o022
 
 
-def test_the_hosts_python_runs_it():
+def test_the_hosts_python_runs_it() -> None:
     """Not the interpreter of the toolkit, which is another one in a package."""
     assert Runnerd.PYTHON == "/usr/bin/python3"
 
 
-def test_its_output_appears_as_it_comes(pool: Pool):
+def test_its_output_appears_as_it_comes(pool: Pool) -> None:
     """What runnerd prints during the build is in the command's output before the build ends."""
     host = pool.gated_host()
     process = host.start()
@@ -77,7 +78,7 @@ def test_its_output_appears_as_it_comes(pool: Pool):
     assert process.returncode == 0
 
 
-def test_the_commands_stdin_is_not_its_own(host: Host):
+def test_the_commands_stdin_is_not_its_own(host: Host) -> None:
     """runnerd, and what it runs, can't read what the command was given to read."""
     process = host.start()
     finish(process)
@@ -85,7 +86,7 @@ def test_the_commands_stdin_is_not_its_own(host: Host):
     assert [run["stdin"] for run in host.runs] == ["", ""]
 
 
-def test_a_host_without_python(host: Host, s3):
+def test_a_host_without_python(host: Host, s3: FakeS3) -> None:
     """The interpreter isn't there: exit 1, and the line names it."""
     with mock.patch.object(Runnerd, "PYTHON", "/missing/python3"):
         result = host.run()
@@ -94,7 +95,7 @@ def test_a_host_without_python(host: Host, s3):
     assert not s3.requests
 
 
-def test_a_host_without_runnerd(host: Host, s3):
+def test_a_host_without_runnerd(host: Host, s3: FakeS3) -> None:
     """The script isn't there: exit 1, and the line says which command failed."""
     result = host.run(runnerd=host.directory / "missing.py")
     assert result.exit_code == 1
@@ -102,7 +103,7 @@ def test_a_host_without_runnerd(host: Host, s3):
     assert not s3.requests
 
 
-def test_an_id_that_does_not_come(pool: Pool, s3):
+def test_an_id_that_does_not_come(pool: Pool, s3: FakeS3) -> None:
     """slot-image-id hangs: it is ended, and the command fails."""
     host = pool.gated_host(gate_id=True)
     with mock.patch.object(Runnerd, "ID_SECONDS", 0.3):
@@ -112,7 +113,7 @@ def test_an_id_that_does_not_come(pool: Pool, s3):
     assert not s3.requests
 
 
-def test_a_build_that_is_killed(pool: Pool, s3):
+def test_a_build_that_is_killed(pool: Pool, s3: FakeS3) -> None:
     """runnerd dies of a signal: the line says which, and what runnerd started has ended too."""
     host = pool.gated_host()
     process = host.start()
@@ -125,7 +126,7 @@ def test_a_build_that_is_killed(pool: Pool, s3):
     assert not s3.keys("")
 
 
-def test_an_id_in_capitals(pool: Pool, s3):
+def test_an_id_in_capitals(pool: Pool, s3: FakeS3) -> None:
     """64 hex digits are an ID, whichever case they are in, and the keys have it as it was printed."""
     host = pool.host(id=IMAGE_ID.upper())
     result = host.run()

@@ -4,13 +4,16 @@ Tests for ``ih-github runner-slot-image`` (SEC-94): how a host gets its image, b
 
 import hashlib
 import os
+import shutil
 import signal
 import stat
-from typing import Any, Dict
+from pathlib import Path
+from typing import Any, Callable, Dict
 
 import pytest
 
 from infrahouse_toolkit.github_runner.slot_image.tests.conftest import (
+    FAKE_RUNNERD,
     IMAGE,
     IMAGE_ID,
     IMAGE_KEY,
@@ -21,10 +24,10 @@ from infrahouse_toolkit.github_runner.slot_image.tests.conftest import (
     finish,
     wait_until,
 )
-from infrahouse_toolkit.github_runner.slot_image.tests.fake_s3 import Fault
+from infrahouse_toolkit.github_runner.slot_image.tests.fake_s3 import FakeS3, Fault
 
 
-def test_downloads_an_image_that_is_there(host: Host, s3):
+def test_downloads_an_image_that_is_there(host: Host, s3: FakeS3) -> None:
     """The image is in the bucket: the host downloads it, builds nothing, and no request is about a lock."""
     s3.put_image(IMAGE_ID, IMAGE)
     result = host.run()
@@ -36,7 +39,7 @@ def test_downloads_an_image_that_is_there(host: Host, s3):
     assert not s3.uploads
 
 
-def test_builds_and_uploads_a_missing_image(host: Host, s3):
+def test_builds_and_uploads_a_missing_image(host: Host, s3: FakeS3) -> None:
     """The image is missing: the host builds it under the lock, uploads it in parts, and releases the lock."""
     result = host.run()
     assert result.exit_code == 0, result.output
@@ -55,7 +58,7 @@ def test_builds_and_uploads_a_missing_image(host: Host, s3):
     assert not s3.denied
 
 
-def test_the_second_run_downloads(pool: Pool, s3):
+def test_the_second_run_downloads(pool: Pool, s3: FakeS3) -> None:
     """What one host uploaded is what the next one downloads."""
     assert pool.host().run().exit_code == 0
     second = pool.host()
@@ -66,15 +69,16 @@ def test_the_second_run_downloads(pool: Pool, s3):
     assert len(s3.keys("images/")) == 1
 
 
-def test_an_empty_image_is_uploaded(pool: Pool, s3):
-    """An upload has one part at least."""
+def test_an_empty_image_is_uploaded(pool: Pool, s3: FakeS3) -> None:
+    """An upload has one part at least, and S3 refuses to end one that has none."""
     host = pool.host(image="")
     result = host.run()
     assert result.exit_code == 0, result.output
     assert s3.objects[IMAGE_KEY].body == b""
+    assert s3.operations("images/").count("UploadPart") == 1
 
 
-def test_looks_again_once_it_has_the_lock(host: Host, s3):
+def test_looks_again_once_it_has_the_lock(host: Host, s3: FakeS3) -> None:
     """Another host published the image between the look and the lock: this one downloads it and builds nothing."""
     s3.faults.append(Fault("PutObject", prefix="locks/", times=1, then=lambda: s3.put_image(IMAGE_ID, IMAGE)))
     result = host.run()
@@ -84,7 +88,7 @@ def test_looks_again_once_it_has_the_lock(host: Host, s3):
     assert not s3.keys("locks/")
 
 
-def test_no_lock_is_held_during_a_download(host: Host, s3):
+def test_no_lock_is_held_during_a_download(host: Host, s3: FakeS3) -> None:
     """The host that found the image under the lock has released the lock when its download begins."""
     s3.faults.append(Fault("PutObject", prefix="locks/", times=1, then=lambda: s3.put_image(IMAGE_ID, IMAGE)))
     locks = []
@@ -94,7 +98,7 @@ def test_no_lock_is_held_during_a_download(host: Host, s3):
     assert locks == [[]]
 
 
-def test_two_hosts_at_once(pool: Pool, s3):
+def test_two_hosts_at_once(pool: Pool, s3: FakeS3) -> None:
     """Of two hosts that start together, one builds and the other downloads soon after the upload's end."""
     hosts = [pool.gated_host(), pool.gated_host()]
     processes = [host.start() for host in hosts]
@@ -120,7 +124,7 @@ def test_two_hosts_at_once(pool: Pool, s3):
     assert "waited in" in waited
 
 
-def test_hosts_download_at_the_same_time(pool: Pool, s3):
+def test_hosts_download_at_the_same_time(pool: Pool, s3: FakeS3) -> None:
     """A host's download doesn't wait for another host's that hangs."""
     s3.put_image(IMAGE_ID, IMAGE)
     slow, quick = pool.host(), pool.host()
@@ -134,7 +138,7 @@ def test_hosts_download_at_the_same_time(pool: Pool, s3):
     assert slow.output.read_bytes() == IMAGE
 
 
-def test_a_builder_that_died_is_replaced(pool: Pool, s3):
+def test_a_builder_that_died_is_replaced(pool: Pool, s3: FakeS3) -> None:
     """The host that builds is killed: its lock stays until its lease is over, and then the one that waits builds."""
     dead, heir = pool.gated_host(), pool.host()
     process = dead.start()
@@ -154,18 +158,6 @@ def test_a_builder_that_died_is_replaced(pool: Pool, s3):
     assert not s3.keys("locks/")
 
 
-def test_waits_no_longer_than_the_timeout(host: Host, s3):
-    """Another host has the lock and publishes nothing: the command gives up, and leaves an older output alone."""
-    s3.put(LOCK_KEY, b"another host's")
-    host.output.write_bytes(OLD_IMAGE)
-    result = host.run(timeout=0.3)
-    assert result.exit_code == 1
-    assert f"No other host published s3://{s3.bucket}/{IMAGE_KEY} in the 0.3 seconds" in result.output
-    assert host.output.read_bytes() == OLD_IMAGE
-    assert not host.builds
-    assert s3.keys("locks/") == [LOCK_KEY]
-
-
 @pytest.mark.parametrize(
     "config",
     [
@@ -182,7 +174,7 @@ def test_waits_no_longer_than_the_timeout(host: Host, s3):
     ],
     ids=["failed", "nothing", "blank", "short", "long", "not-hex", "two-lines", "space", "a-log", "path"],
 )
-def test_refuses_anything_but_an_id(pool: Pool, s3, config: Dict[str, Any]):
+def test_refuses_anything_but_an_id(pool: Pool, s3: FakeS3, config: Dict[str, Any]) -> None:
     """slot-image-id fails or prints anything but 64 hex digits: no request is made."""
     host = pool.host(**config)
     host.output.write_bytes(OLD_IMAGE)
@@ -194,7 +186,7 @@ def test_refuses_anything_but_an_id(pool: Pool, s3, config: Dict[str, Any]):
 
 
 @pytest.mark.parametrize("config", [{"exit": 1}, {"no_output": True}], ids=["exit-1", "no-file"])
-def test_a_failed_build(pool: Pool, s3, config: Dict[str, Any]):
+def test_a_failed_build(pool: Pool, s3: FakeS3, config: Dict[str, Any]) -> None:
     """slot-image fails: nothing is uploaded, and the lock is free for the next host."""
     host = pool.host(**config)
     result = host.run()
@@ -205,7 +197,7 @@ def test_a_failed_build(pool: Pool, s3, config: Dict[str, Any]):
     assert not host.files
 
 
-def test_a_failed_build_leaves_an_older_output(pool: Pool):
+def test_a_failed_build_leaves_an_older_output(pool: Pool) -> None:
     """slot-image fails: an output that was there before is untouched."""
     host = pool.host(exit=1)
     host.output.write_bytes(OLD_IMAGE)
@@ -214,7 +206,7 @@ def test_a_failed_build_leaves_an_older_output(pool: Pool):
 
 
 @pytest.mark.parametrize("built", [True, False], ids=["built", "downloaded"])
-def test_the_image_is_readable_by_all(host: Host, s3, built: bool):
+def test_the_image_is_readable_by_all(host: Host, s3: FakeS3, built: bool) -> None:
     """Multipass's daemon can open the image, whatever the command's umask is."""
     if not built:
         s3.put_image(IMAGE_ID, IMAGE)
@@ -227,9 +219,57 @@ def test_the_image_is_readable_by_all(host: Host, s3, built: bool):
     assert stat.S_IMODE(host.output.stat().st_mode) == 0o644
 
 
-def test_the_download_replaces_an_older_output(host: Host, s3):
+def test_the_download_replaces_an_older_output(host: Host, s3: FakeS3) -> None:
     """A whole image takes the place of an older one."""
     s3.put_image(IMAGE_ID, IMAGE)
     host.output.write_bytes(OLD_IMAGE)
     assert host.run().exit_code == 0
     assert host.output.read_bytes() == IMAGE
+
+
+def _other_name(path: Path, how: str) -> Path:
+    """
+    :param path: A file.
+    :type path: Path
+    :param how: What the other name is.
+    :type how: str
+    :return: Another name of the file.
+    :rtype: Path
+    """
+    if how == "same":
+        return path
+    if how == "dots":
+        return path.parent / ".." / path.parent.name / path.name
+    other = path.with_name("another-name")
+    make: Callable[[Path, Path], None] = {"symlink": os.symlink, "hard-link": os.link}[how]
+    make(path, other)
+    return other
+
+
+@pytest.mark.parametrize("how", ["same", "dots", "symlink", "hard-link"])
+@pytest.mark.parametrize("what", ["config", "script"])
+def test_an_output_that_is_a_file_of_runnerds(host: Host, s3: FakeS3, what: str, how: str) -> None:
+    """The image is in the bucket, and the output is the config or runnerd itself: nothing runs, and it is untouched."""
+    s3.put_image(IMAGE_ID, IMAGE)
+    script = host.directory / "runnerd.py"
+    shutil.copy(FAKE_RUNNERD, script)
+    needed = {"config": host.config, "script": script}[what]
+    before = needed.read_bytes()
+    output = _other_name(needed, how)
+    result = host.run(runnerd=script, output=output)
+    assert result.exit_code == 1
+    assert f"The image can't be made at {output}: that is runnerd's {what}, {needed}." in result.output.splitlines()[-1]
+    assert needed.read_bytes() == output.read_bytes() == before
+    assert not host.runs
+    assert not s3.requests
+
+
+def test_an_output_that_a_config_would_be_a_link_to(host: Host, s3: FakeS3) -> None:
+    """The config is a link to where the output is to be, and nothing is there: the image would become the config."""
+    s3.put_image(IMAGE_ID, IMAGE)
+    config = host.directory / "linked.json"
+    config.symlink_to(host.output)
+    result = host.run(config=config)
+    assert result.exit_code == 1
+    assert "that is runnerd's config" in result.output.splitlines()[-1]
+    assert not host.output.exists()

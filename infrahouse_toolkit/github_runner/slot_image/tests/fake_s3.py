@@ -31,8 +31,11 @@ SENTINEL = "text-of-an-answer-from-s3-9b1f"
 class StoredObject:
     """An object in the bucket."""
 
+    #: Its bytes.
     body: bytes
+    #: Its metadata, by the names without their prefix.
     metadata: Dict[str, str] = field(default_factory=dict)
+    #: When it was written, by the server's clock.
     modified: float = 0.0
     #: An object's ETag, or an upload's: with a dash and the number of its parts.
     etag: str = ""
@@ -42,8 +45,11 @@ class StoredObject:
 class Upload:
     """A multipart upload that isn't finished."""
 
+    #: The key of the object that it is to be.
     key: str
+    #: The object's metadata.
     metadata: Dict[str, str]
+    #: The parts so far, by their numbers.
     parts: Dict[int, bytes] = field(default_factory=dict)
 
 
@@ -53,16 +59,29 @@ class Fault:  # pylint: disable=too-many-instance-attributes
     What goes wrong with requests of one operation.
 
     :param operation: The operation, such as ``HeadObject``.
+    :type operation: str
     :param status: The answer's HTTP status. None: the fault doesn't answer the request.
+    :type status: int
     :param code: The answer's error code.
+    :type code: str
     :param drop: Close the connection without an answer.
+    :type drop: bool
     :param cut: Send only half of an object's bytes, and close the connection.
+    :type cut: bool
     :param stall: How long to leave a request's body unread, in seconds.
+    :type stall: float
+    :param without: A header or an element that the answer to a request that succeeds doesn't have.
+    :type without: str
+    :param malformed: A header that has text of another form in that answer.
+    :type malformed: str
     :param prefix: Only requests for keys that begin with it.
+    :type prefix: str
     :param after: How many requests to let through first.
+    :type after: int
     :param times: How many requests to spoil.
-    :param lands: Do what the request asks before answering it so.
+    :type times: float
     :param then: Called before the request is handled, for a test to do something at that moment.
+    :type then: Callable
     """
 
     operation: str
@@ -71,21 +90,28 @@ class Fault:  # pylint: disable=too-many-instance-attributes
     drop: bool = False
     cut: bool = False
     stall: float = 0
+    without: str = ""
+    malformed: str = ""
     prefix: str = ""
     after: int = 0
     times: float = float("inf")
-    lands: bool = False
-    then: Optional[Callable[[], None]] = None
+    then: Optional[Callable[[], object]] = None
 
 
 @dataclass
 class Request:
     """A request that the server got."""
 
+    #: Its operation.
     operation: str
+    #: Its key.
     key: str
+    #: Its headers.
     headers: Dict[str, str]
+    #: When it arrived, by ``time.monotonic()``.
     at: float
+    #: When the server was done with it. None while it isn't.
+    done: Optional[float] = None
 
 
 class FakeS3:  # pylint: disable=too-many-instance-attributes
@@ -93,6 +119,7 @@ class FakeS3:  # pylint: disable=too-many-instance-attributes
     The bucket and its server, which runs while the ``with`` block does.
 
     :param bucket: The bucket's name. A request for any other gets ``NoSuchBucket``.
+    :type bucket: str
     """
 
     def __init__(self, bucket: str = "example-pool-runnerd") -> None:
@@ -110,6 +137,12 @@ class FakeS3:  # pylint: disable=too-many-instance-attributes
         self._server.daemon_threads = True
 
     def __enter__(self) -> "FakeS3":
+        """
+        Start the server.
+
+        :return: The object itself.
+        :rtype: FakeS3
+        """
         threading.Thread(target=self._server.serve_forever, args=(0.01,), daemon=True).start()
         return self
 
@@ -119,12 +152,27 @@ class FakeS3:  # pylint: disable=too-many-instance-attributes
         exc_value: Optional[BaseException],
         exc_traceback: Optional[TracebackType],
     ) -> None:
+        """
+        Stop the server.
+
+        :param exc_type: The class of the exception that ended the block, if one did.
+        :type exc_type: type
+        :param exc_value: The exception.
+        :type exc_value: BaseException
+        :param exc_traceback: Its traceback.
+        :type exc_traceback: TracebackType
+        """
         self._server.shutdown()
         self._server.server_close()
 
+    # --- Public properties ---
+
     @property
     def environment(self) -> Dict[str, str]:
-        """The environment that has botocore call this server, with fake credentials and no configuration."""
+        """
+        :return: The environment that has botocore call this server, with fake credentials and no configuration.
+        :rtype: dict
+        """
         return {
             "AWS_ACCESS_KEY_ID": "fake-access-key-id",
             "AWS_SECRET_ACCESS_KEY": "fake-secret-access-key",
@@ -134,36 +182,90 @@ class FakeS3:  # pylint: disable=too-many-instance-attributes
             "AWS_ENDPOINT_URL_S3": f"http://127.0.0.1:{self._server.server_port}",
         }
 
+    # --- Public methods ---
+
     def keys(self, prefix: str) -> List[str]:
-        """The keys that begin with ``prefix``."""
+        """
+        :param prefix: How the keys begin.
+        :type prefix: str
+        :return: The keys that do, sorted.
+        :rtype: list
+        """
         with self.state:
             return sorted(key for key in self.objects if key.startswith(prefix))
 
     def new_id(self) -> str:
-        """An ID that no upload had."""
+        """
+        :return: An ID that no upload had.
+        :rtype: str
+        """
         return f"upload-{next(self._ids)}"
 
     def now(self) -> float:
-        """The time by this server's clock."""
+        """
+        :return: The time by this server's clock.
+        :rtype: float
+        """
         return time.time() + self._ahead
 
     def operations(self, prefix: str = "") -> List[str]:
-        """The operations of the requests so far for keys that begin with ``prefix``, in order."""
-        with self.state:
-            return [request.operation for request in self.requests if request.key.startswith(prefix)]
+        """
+        :param prefix: How the keys begin.
+        :type prefix: str
+        :return: The operations of the requests so far for such keys, in order.
+        :rtype: list
+        """
+        return [request.operation for request in self.requests_for(prefix)]
 
     def pass_time(self, seconds: float) -> None:
-        """Move this server's clock forward. The hosts' clocks aren't moved."""
+        """
+        Move this server's clock forward. The hosts' clocks aren't moved.
+
+        :param seconds: By how much.
+        :type seconds: float
+        """
         self._ahead += seconds
 
     def put(self, key: str, body: bytes, **metadata: str) -> None:
-        """Put an object in the bucket, as nobody's request."""
+        """
+        Put an object in the bucket, as nobody's request.
+
+        :param key: Its key.
+        :type key: str
+        :param body: Its bytes.
+        :type body: bytes
+        :param metadata: Its metadata.
+        :type metadata: str
+        """
         with self.state:
             self.objects[key] = StoredObject(body, metadata, self.now(), f'"{hashlib.md5(body).hexdigest()}"')
 
     def put_image(self, image_id: str, body: bytes) -> None:
-        """Put an image in the bucket, as another host's upload leaves it."""
+        """
+        Put an image in the bucket, as another host's upload leaves it.
+
+        :param image_id: The image's ID.
+        :type image_id: str
+        :param body: Its bytes.
+        :type body: bytes
+        """
         self.put(f"images/{image_id}.qcow2", body, sha256=hashlib.sha256(body).hexdigest())
+
+    def requests_for(self, prefix: str = "", operation: str = "") -> List[Request]:
+        """
+        :param prefix: How the keys begin.
+        :type prefix: str
+        :param operation: The operation. Any if empty.
+        :type operation: str
+        :return: The requests so far for such keys, in the order in which they arrived.
+        :rtype: list
+        """
+        with self.state:
+            return [
+                request
+                for request in self.requests
+                if request.key.startswith(prefix) and operation in ("", request.operation)
+            ]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -171,39 +273,96 @@ class Handler(BaseHTTPRequestHandler):
 
     protocol_version = "HTTP/1.1"
     fake: FakeS3
+    #: What goes wrong with the request that is being handled, if anything.
+    fault: Optional[Fault] = None
+
+    # --- Public methods ---
 
     # The names are BaseHTTPRequestHandler's.
-    def do_DELETE(self) -> None:  # pylint: disable=invalid-name,missing-function-docstring
+    def do_DELETE(self) -> None:  # pylint: disable=invalid-name
+        """Handle a DELETE."""
         self._handle()
 
-    def do_GET(self) -> None:  # pylint: disable=invalid-name,missing-function-docstring
+    def do_GET(self) -> None:  # pylint: disable=invalid-name
+        """Handle a GET."""
         self._handle()
 
-    def do_HEAD(self) -> None:  # pylint: disable=invalid-name,missing-function-docstring
+    def do_HEAD(self) -> None:  # pylint: disable=invalid-name
+        """Handle a HEAD."""
         self._handle()
 
-    def do_POST(self) -> None:  # pylint: disable=invalid-name,missing-function-docstring
+    def do_POST(self) -> None:  # pylint: disable=invalid-name
+        """Handle a POST."""
         self._handle()
 
-    def do_PUT(self) -> None:  # pylint: disable=invalid-name,missing-function-docstring
+    def do_PUT(self) -> None:  # pylint: disable=invalid-name
+        """Handle a PUT."""
         self._handle()
 
     def date_time_string(self, timestamp: Optional[float] = None) -> str:
-        """The ``Date`` header: the fake's clock, in whole seconds."""
+        """
+        :param timestamp: A time by the fake's clock. None is now.
+        :type timestamp: float
+        :return: It as the ``Date`` header has it, in whole seconds.
+        :rtype: str
+        """
         return formatdate(int(self.fake.now() if timestamp is None else timestamp), usegmt=True)
 
     def log_message(self, format: str, *args: object) -> None:  # pylint: disable=redefined-builtin
-        """No access log."""
+        """
+        Keep no access log.
+
+        :param format: The message.
+        :type format: str
+        :param args: Its arguments.
+        :type args: object
+        """
+
+    def send_header(self, keyword: str, value: str) -> None:
+        """
+        Send a header, unless the fault leaves it out.
+
+        :param keyword: Its name.
+        :type keyword: str
+        :param value: Its value.
+        :type value: str
+        """
+        if self.fault is not None and keyword == self.fault.malformed:
+            value = SENTINEL
+        if self.fault is None or keyword != self.fault.without:
+            super().send_header(keyword, value)
 
     # --- Private methods ---
 
     def _abort_multipart_upload(self, _key: str, query: Dict[str, List[str]], _body: bytes) -> None:
+        """
+        Handle the operation, as all methods below that are named after one do.
+
+        :param _key: The request's key.
+        :type _key: str
+        :param query: Its query.
+        :type query: dict
+        :param _body: Its body.
+        :type _body: bytes
+        """
         if self.fake.uploads.pop(query["uploadId"][0], None) is None:
             self._error(404, "NoSuchUpload")
         else:
             self._answer(204)
 
     def _answer(self, status: int, body: bytes = b"", cut: bool = False, **headers: str) -> None:
+        """
+        Answer the request.
+
+        :param status: The HTTP status.
+        :type status: int
+        :param body: The body.
+        :type body: bytes
+        :param cut: Send half of the body, and close the connection.
+        :type cut: bool
+        :param headers: The headers, with underscores for dashes.
+        :type headers: str
+        """
         self.send_response(status)
         for name, value in headers.items():
             self.send_header(name.replace("_", "-"), value)
@@ -216,6 +375,16 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _complete_multipart_upload(self, key: str, query: Dict[str, List[str]], body: bytes) -> None:
+        """
+        Handle the operation. As S3 does, it refuses to end an upload without a part.
+
+        :param key: The request's key.
+        :type key: str
+        :param query: Its query.
+        :type query: dict
+        :param body: Its body.
+        :type body: bytes
+        """
         upload_id = query["uploadId"][0]
         upload = self.fake.uploads.get(upload_id)
         if upload is None:
@@ -224,7 +393,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("If-None-Match") == "*" and key in self.fake.objects:
             self._error(412, "PreconditionFailed")
             return
-        numbers = [int(found.text) for found in ElementTree.fromstring(body).iter() if found.tag.endswith("PartNumber")]
+        numbers = (
+            [int(found.text) for found in ElementTree.fromstring(body).findall(".//{*}PartNumber")] if body else []
+        )
+        if not numbers:
+            self._error(400, "MalformedXML")
+            return
         assert numbers == sorted(upload.parts), "the end of the upload names other parts than were sent"
         content = b"".join(upload.parts[number] for number in numbers)
         del self.fake.uploads[upload_id]
@@ -234,14 +408,34 @@ class Handler(BaseHTTPRequestHandler):
         self._answer(200, b"<CompleteMultipartUploadResult/>")
 
     def _create_multipart_upload(self, key: str, _query: Dict[str, List[str]], _body: bytes) -> None:
+        """
+        Handle the operation.
+
+        :param key: The request's key.
+        :type key: str
+        :param _query: Its query.
+        :type _query: dict
+        :param _body: Its body.
+        :type _body: bytes
+        """
         upload_id = self.fake.new_id()
         self.fake.uploads[upload_id] = Upload(key, self._metadata())
-        self._answer(
-            200,
-            f"<InitiateMultipartUploadResult><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>".encode(),
+        told = (
+            "" if self.fault is not None and self.fault.without == "UploadId" else f"<UploadId>{upload_id}</UploadId>"
         )
+        self._answer(200, f"<InitiateMultipartUploadResult>{told}</InitiateMultipartUploadResult>".encode())
 
     def _delete_object(self, key: str, _query: Dict[str, List[str]], _body: bytes) -> None:
+        """
+        Handle the operation.
+
+        :param key: The request's key.
+        :type key: str
+        :param _query: Its query.
+        :type _query: dict
+        :param _body: Its body.
+        :type _body: bytes
+        """
         stored = self.fake.objects.get(key)
         condition = self.headers.get("If-Match")
         if stored is None:
@@ -253,27 +447,33 @@ class Handler(BaseHTTPRequestHandler):
             self._answer(204)
 
     def _error(self, status: int, code: str) -> None:
-        # The code and the names in S3's own answer are as anybody could have made them.
+        """
+        Answer the request with an error. The names in S3's own answer are as anybody could have made them.
+
+        :param status: The HTTP status.
+        :type status: int
+        :param code: The error code.
+        :type code: str
+        """
         body = (
             f"<Error><Code>{code}</Code><Message>{SENTINEL}\n{SENTINEL}</Message>"
             f"<BucketName>{SENTINEL}</BucketName><Key>{SENTINEL}</Key></Error>"
         ).encode()
         self._answer(status, body)
 
-    def _fault(self, operation: str, key: str) -> Optional[Fault]:
-        """The fault that spoils this request, if one does."""
-        with self.fake.state:
-            for fault in self.fake.faults:
-                if fault.operation == operation and key.startswith(fault.prefix) and fault.times > 0:
-                    if fault.after > 0:
-                        fault.after -= 1
-                        continue
-                    fault.times -= 1
-                    return fault
-        return None
+    def _get_object(self, key: str, _query: Dict[str, List[str]], _body: bytes) -> None:
+        """
+        Handle ``GetObject`` and ``HeadObject``.
 
-    def _get_object(self, key: str, _query: Dict[str, List[str]], _body: bytes, cut: bool = False) -> None:
+        :param key: The request's key.
+        :type key: str
+        :param _query: Its query.
+        :type _query: dict
+        :param _body: Its body.
+        :type _body: bytes
+        """
         stored = self.fake.objects.get(key)
+        cut = self.fault is not None and self.fault.cut
         if stored is None:
             self._error(404, "NoSuchKey")
             return
@@ -295,12 +495,16 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._answer(200, stored.body, cut, **headers)
 
+    _head_object = _get_object
+
     def _handle(self) -> None:
+        """Note the request, and answer it, or do to it what a fault says."""
         operation, key, query = self._parse()
         fake = self.fake
+        request = Request(operation, key, dict(self.headers), time.monotonic())
         with fake.state:
-            fake.requests.append(Request(operation, key, dict(self.headers), time.monotonic()))
-        fault = self._fault(operation, key)
+            fake.requests.append(request)
+        self.fault = fault = self._next_fault(operation, key)
         if fault is not None:
             time.sleep(fault.stall)
         size = int(self.headers.get("Content-Length", 0))
@@ -312,9 +516,9 @@ class Handler(BaseHTTPRequestHandler):
         if fault is not None and fault.then is not None:
             fault.then()
         with fake.state:
+            # Before the answer: the client goes on as soon as it has it.
+            request.done = time.monotonic()
             if fault is not None and (fault.drop or fault.status):
-                if fault.lands:
-                    self._run_quietly(operation, key, query, body)
                 if fault.drop:
                     self.close_connection = True
                 else:
@@ -324,15 +528,18 @@ class Handler(BaseHTTPRequestHandler):
             elif self._is_denied(operation, key):
                 fake.denied.append(f"{operation} {key}")
                 self._error(403, "AccessDenied")
-            elif fault is not None and fault.cut:
-                self._get_object(key, query, body, cut=True)
             else:
                 self._run(operation, key, query, body)
 
-    _head_object = _get_object
-
     def _is_denied(self, operation: str, key: str) -> bool:
-        """Whether the bucket's policy denies the request, to whomever."""
+        """
+        :param operation: The request's operation.
+        :type operation: str
+        :param key: Its key.
+        :type key: str
+        :return: Whether the bucket's policy denies it, to whomever.
+        :rtype: bool
+        """
         unconditional = "If-None-Match" not in self.headers
         if key.startswith("images/"):
             return operation in ("PutObject", "CompleteMultipartUpload") and unconditional
@@ -341,6 +548,10 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _metadata(self) -> Dict[str, str]:
+        """
+        :return: The metadata in the request's headers, by the names without their prefix.
+        :rtype: dict
+        """
         prefix = "x-amz-meta-"
         return {
             name.lower()[len(prefix) :]: value
@@ -348,8 +559,30 @@ class Handler(BaseHTTPRequestHandler):
             if name.lower().startswith(prefix)
         }
 
+    def _next_fault(self, operation: str, key: str) -> Optional[Fault]:
+        """
+        :param operation: The request's operation.
+        :type operation: str
+        :param key: Its key.
+        :type key: str
+        :return: The fault that spoils it. None if none does.
+        :rtype: Fault
+        """
+        with self.fake.state:
+            for fault in self.fake.faults:
+                if fault.operation == operation and key.startswith(fault.prefix) and fault.times > 0:
+                    if fault.after > 0:
+                        fault.after -= 1
+                        continue
+                    fault.times -= 1
+                    return fault
+        return None
+
     def _parse(self) -> Tuple[str, str, Dict[str, List[str]]]:
-        """The request's operation, key and query."""
+        """
+        :return: The request's operation, key and query.
+        :rtype: tuple
+        """
         url = urlsplit(self.path)
         query = parse_qs(url.query, keep_blank_values=True)
         operation = {
@@ -365,6 +598,16 @@ class Handler(BaseHTTPRequestHandler):
         return operation, unquote(url.path.split("/", 2)[2]), query
 
     def _put_object(self, key: str, _query: Dict[str, List[str]], body: bytes) -> None:
+        """
+        Handle the operation.
+
+        :param key: The request's key.
+        :type key: str
+        :param _query: Its query.
+        :type _query: dict
+        :param body: Its body.
+        :type body: bytes
+        """
         stored = self.fake.objects.get(key)
         if self.headers.get("If-None-Match") == "*" and stored is not None:
             self._error(412, "PreconditionFailed")
@@ -377,18 +620,32 @@ class Handler(BaseHTTPRequestHandler):
             self._answer(200, ETag=self.fake.objects[key].etag)
 
     def _run(self, operation: str, key: str, query: Dict[str, List[str]], body: bytes) -> None:
+        """
+        Do what the request asks, and answer it.
+
+        :param operation: Its operation.
+        :type operation: str
+        :param key: Its key.
+        :type key: str
+        :param query: Its query.
+        :type query: dict
+        :param body: Its body.
+        :type body: bytes
+        """
         name = re.sub(r"(?<!^)(?=[A-Z])", "_", operation).lower()
         getattr(self, f"_{name}")(key, query, body)
 
-    def _run_quietly(self, operation: str, key: str, query: Dict[str, List[str]], body: bytes) -> None:
-        """Do what the request asks, and answer nothing."""
-        answer, self._answer = self._answer, lambda *_arguments, **_headers: None
-        try:
-            self._run(operation, key, query, body)
-        finally:
-            self._answer = answer
-
     def _upload_part(self, _key: str, query: Dict[str, List[str]], body: bytes) -> None:
+        """
+        Handle the operation.
+
+        :param _key: The request's key.
+        :type _key: str
+        :param query: Its query.
+        :type query: dict
+        :param body: Its body.
+        :type body: bytes
+        """
         upload = self.fake.uploads.get(query["uploadId"][0])
         if upload is None:
             self._error(404, "NoSuchUpload")

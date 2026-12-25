@@ -7,10 +7,11 @@ Each test signals the test's own process, in which the command runs, or a host's
 import os
 import signal
 import time
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, Iterator
 from unittest import mock
 
 import pytest
+from click.testing import Result
 
 from infrahouse_toolkit.github_runner.slot_image.runnerd import Runnerd
 from infrahouse_toolkit.github_runner.slot_image.stop import StopSignals
@@ -27,21 +28,37 @@ from infrahouse_toolkit.github_runner.slot_image.tests.conftest import (
     finish,
     wait_until,
 )
-from infrahouse_toolkit.github_runner.slot_image.tests.fake_s3 import Fault
+from infrahouse_toolkit.github_runner.slot_image.tests.fake_s3 import FakeS3, Fault
 
 SIGNALS = pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["sigterm", "ctrl-c"])
 
 
 @pytest.fixture(name="handlers_are_restored", autouse=True)
-def _handlers_are_restored():
-    """After the command, the signals' handlers are the ones that were there before."""
+def _handlers_are_restored() -> Iterator[None]:
+    """
+    Check that the signals' handlers are the ones that were there before, after the command.
+
+    :return: Nothing: the fixture has no value.
+    :rtype: Iterator
+    """
     before = [signal.getsignal(signum) for signum in StopSignals.SIGNALS]
     yield
     assert [signal.getsignal(signum) for signum in StopSignals.SIGNALS] == before
 
 
-def _assert_stopped(host: Host, s3, result: Any, signum: int = signal.SIGTERM) -> None:
-    """The run ended with the signal's exit code, and left nothing: no process, no file, no upload and no lock."""
+def _assert_stopped(host: Host, s3: FakeS3, result: Result, signum: int = signal.SIGTERM) -> None:
+    """
+    Check that the run ended with the signal's exit code, and left nothing: no process, no file, no upload and no lock.
+
+    :param host: The host, which has an output.
+    :type host: Host
+    :param s3: The stand-in for S3.
+    :type s3: FakeS3
+    :param result: The run's result.
+    :type result: Result
+    :param signum: The signal.
+    :type signum: int
+    """
     assert result.exit_code == 128 + signum, result.output
     assert f"Stopped by {signal.Signals(signum).name}" in result.output.splitlines()[-1]
     assert not [pid for run in host.runs for pid in run["pids"] if alive(pid)]
@@ -51,9 +68,15 @@ def _assert_stopped(host: Host, s3, result: Any, signum: int = signal.SIGTERM) -
 
 
 def _signal_during_a_request(signum: int = signal.SIGTERM) -> Callable[[], None]:
-    """What a :class:`Fault` calls to signal the process while S3 handles the request."""
+    """
+    :param signum: The signal.
+    :type signum: int
+    :return: What a :class:`Fault` calls to signal the process while S3 handles the request.
+    :rtype: Callable
+    """
 
     def _signal() -> None:
+        """Signal the process."""
         os.kill(os.getpid(), signum)
         # The handler runs in the main thread, which is to have had the time for it when the answer comes.
         time.sleep(0.2)
@@ -63,7 +86,7 @@ def _signal_during_a_request(signum: int = signal.SIGTERM) -> Callable[[], None]
 
 @SIGNALS
 @pytest.mark.parametrize("step", ["slot-image-id", "slot-image"])
-def test_while_runnerd_runs(pool: Pool, s3, signum: int, step: str):
+def test_while_runnerd_runs(pool: Pool, s3: FakeS3, signum: int, step: str) -> None:
     """runnerd ends, with what it started, and removes its own unfinished file. The lock is released."""
     host = pool.gated_host(gate_id=True) if step == "slot-image-id" else pool.gated_host()
     host.output.write_bytes(OLD_IMAGE)
@@ -72,7 +95,7 @@ def test_while_runnerd_runs(pool: Pool, s3, signum: int, step: str):
     assert host.output.read_bytes() == OLD_IMAGE
 
 
-def test_a_runnerd_that_does_not_end(pool: Pool, s3):
+def test_a_runnerd_that_does_not_end(pool: Pool, s3: FakeS3) -> None:
     """runnerd and what it started ignore Ctrl-C: they are killed."""
     host = pool.gated_host(stubborn=True)
     host.signal_on(lambda: host.builds)
@@ -84,7 +107,7 @@ def test_a_runnerd_that_does_not_end(pool: Pool, s3):
 
 
 @SIGNALS
-def test_while_it_waits(host: Host, s3, signum: int):
+def test_while_it_waits(host: Host, s3: FakeS3, signum: int) -> None:
     """A host that waits ends at once, and leaves the other host's lock alone."""
     s3.put(LOCK_KEY, b"another host's")
     host.signal_on(lambda: s3.operations("locks/").count("PutObject") > 2, signum)
@@ -96,14 +119,14 @@ def test_while_it_waits(host: Host, s3, signum: int):
 
 @SIGNALS
 @pytest.mark.parametrize("operation", ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"])
-def test_while_it_uploads(host: Host, s3, operation: str, signum: int):
+def test_while_it_uploads(host: Host, s3: FakeS3, operation: str, signum: int) -> None:
     """The upload is aborted, whatever part of it the signal comes in, unless S3 ended it already."""
     s3.faults.append(Fault(operation, times=1, then=_signal_during_a_request(signum)))
     _assert_stopped(host, s3, host.run(), signum)
     assert s3.keys("images/") == ([IMAGE_KEY] if operation == "CompleteMultipartUpload" else [])
 
 
-def test_while_a_part_is_sent(host: Host, s3):
+def test_while_a_part_is_sent(host: Host, s3: FakeS3) -> None:
     """The parts that are under way end with the signal: botocore doesn't send them again."""
     s3.faults.append(Fault("UploadPart", status=500, times=1, then=_signal_during_a_request()))
     _assert_stopped(host, s3, host.run())
@@ -111,7 +134,7 @@ def test_while_a_part_is_sent(host: Host, s3):
     assert s3.operations("images/").count("UploadPart") <= 4
 
 
-def test_after_the_last_part(host: Host, s3):
+def test_after_the_last_part(host: Host, s3: FakeS3) -> None:
     """All parts are sent when the signal comes: the upload is aborted, not finished."""
     s3.faults.append(Fault("UploadPart", after=3, times=1, then=_signal_during_a_request()))
     _assert_stopped(host, s3, host.run())
@@ -119,7 +142,7 @@ def test_after_the_last_part(host: Host, s3):
     assert "CompleteMultipartUpload" not in s3.operations("images/")
 
 
-def test_a_download_ends_with_the_signal(host: Host, s3):
+def test_a_download_ends_with_the_signal(host: Host, s3: FakeS3) -> None:
     """The parts that aren't under way yet are never asked for."""
     parts = 200
     s3.put_image(IMAGE_ID, os.urandom(parts * PART_SIZE))
@@ -132,7 +155,7 @@ def test_a_download_ends_with_the_signal(host: Host, s3):
 
 
 @SIGNALS
-def test_while_it_downloads(host: Host, s3, signum: int):
+def test_while_it_downloads(host: Host, s3: FakeS3, signum: int) -> None:
     """The command's own file is removed, and the output is as it was."""
     s3.put_image(IMAGE_ID, IMAGE)
     host.output.write_bytes(OLD_IMAGE)
@@ -141,8 +164,65 @@ def test_while_it_downloads(host: Host, s3, signum: int):
     assert host.output.read_bytes() == OLD_IMAGE
 
 
+@pytest.mark.parametrize("published", [True, False], ids=["there", "missing"])
+@pytest.mark.parametrize(
+    "fault", [{}, {"status": 403, "code": "AccessDenied"}, {"status": 409}], ids=["", "403", "409"]
+)
+def test_while_it_looks(host: Host, s3: FakeS3, published: bool, fault: Dict[str, Any]) -> None:
+    """The host does nothing with S3's answer to the look, whatever it is: that look is its only request."""
+    host.output.write_bytes(OLD_IMAGE)
+    if published:
+        s3.put_image(IMAGE_ID, IMAGE)
+    s3.faults.append(Fault("HeadObject", times=1, then=_signal_during_a_request(), **fault))
+    _assert_stopped(host, s3, host.run())
+    assert s3.operations() == ["HeadObject"]
+    assert host.output.read_bytes() == OLD_IMAGE
+
+
+@pytest.mark.parametrize("published", [True, False], ids=["there", "missing"])
+def test_while_it_looks_under_the_lock(host: Host, s3: FakeS3, published: bool) -> None:
+    """The lock is released, and the image is neither downloaded nor built."""
+    host.output.write_bytes(OLD_IMAGE)
+    signal_now = _signal_during_a_request()
+
+    def _publish_and_signal() -> None:
+        """Another host publishes the image just before the signal, or nobody does."""
+        if published:
+            s3.put_image(IMAGE_ID, IMAGE)
+        signal_now()
+
+    s3.faults.append(Fault("HeadObject", after=1, times=1, then=_publish_and_signal))
+    _assert_stopped(host, s3, host.run())
+    assert s3.operations("images/") == ["HeadObject", "HeadObject"]
+    assert not host.builds
+    assert host.output.read_bytes() == OLD_IMAGE
+
+
+def test_while_a_download_begins(host: Host, s3: FakeS3) -> None:
+    """s3transfer looks for the image before it asks for its bytes: after a signal it doesn't ask for them."""
+    s3.put_image(IMAGE_ID, IMAGE)
+    host.output.write_bytes(OLD_IMAGE)
+    s3.faults.append(Fault("HeadObject", after=1, times=1, then=_signal_during_a_request()))
+    _assert_stopped(host, s3, host.run())
+    assert s3.operations() == ["HeadObject", "HeadObject"]
+    assert host.output.read_bytes() == OLD_IMAGE
+
+
+def test_while_a_download_goes_to_the_disk(host: Host, s3: FakeS3) -> None:
+    """The image is whole and verified when the signal comes: it doesn't take the place of an older one any more."""
+    s3.put_image(IMAGE_ID, IMAGE)
+    host.output.write_bytes(OLD_IMAGE)
+    with mock.patch(
+        "infrahouse_toolkit.github_runner.slot_image.staged_file.os.fsync",
+        side_effect=lambda _descriptor: os.kill(os.getpid(), signal.SIGTERM),
+    ):
+        result = host.run()
+    _assert_stopped(host, s3, result)
+    assert host.output.read_bytes() == OLD_IMAGE
+
+
 @pytest.mark.parametrize("operation", ["PutObject", "DeleteObject"], ids=["taken", "released"])
-def test_while_the_lock_is_taken_or_released(host: Host, s3, operation: str):
+def test_while_the_lock_is_taken_or_released(host: Host, s3: FakeS3, operation: str) -> None:
     """No lock is left behind by a signal that comes while S3 handles the request for it, or its release."""
     host.output.write_bytes(OLD_IMAGE)
     s3.faults.append(Fault(operation, prefix="locks/", times=1, then=_signal_during_a_request()))
@@ -150,7 +230,7 @@ def test_while_the_lock_is_taken_or_released(host: Host, s3, operation: str):
     assert len(host.builds) == (0 if operation == "PutObject" else 1)
 
 
-def test_the_next_host_goes_on_at_once(pool: Pool, s3):
+def test_the_next_host_goes_on_at_once(pool: Pool, s3: FakeS3) -> None:
     """A builder is stopped while another host waits: that one builds, and no lease has passed."""
     first, second = pool.gated_host(), pool.host()
     builder = first.start()
@@ -168,7 +248,7 @@ def test_the_next_host_goes_on_at_once(pool: Pool, s3):
     assert s3.objects[IMAGE_KEY].body == IMAGE
 
 
-def test_the_first_signal_counts():
+def test_the_first_signal_counts() -> None:
     """A second signal changes neither the exit code nor the clean-up that is under way."""
     with StopSignals() as stop:
         stop.check()
@@ -181,7 +261,7 @@ def test_the_first_signal_counts():
     assert (first.value.code, second.value.code, stop.name) == (143, 143, "SIGTERM")
 
 
-def test_a_handler_that_python_did_not_install():
+def test_a_handler_that_python_did_not_install() -> None:
     """The default takes the place of a handler that Python can't give back."""
     with mock.patch("infrahouse_toolkit.github_runner.slot_image.stop.signal.signal", return_value=None) as install:
         with StopSignals():
