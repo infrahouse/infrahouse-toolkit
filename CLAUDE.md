@@ -82,7 +82,7 @@ Entry points are registered in `setup.py` `console_scripts`.
 | `ih-certbot` | Bundled certbot wrapper |
 | `ih-ec2` | EC2 instance management; Session Manager shells and tunnels, SSM Run Command |
 | `ih-elastic` | Elasticsearch cluster operations |
-| `ih-github` | GitHub: runners, CI/CD; `config-drift-pr`: the drift pull request; `runner-app-token`: runnerd's token |
+| `ih-github` | GitHub: runners, CI/CD; the drift pull request; a runnerd host's token and its slot image |
 | `ih-mysql` | MySQL/Percona cluster bootstrap |
 | `ih-openvpn` | OpenVPN certificate management |
 | `ih-plan` | Terraform plan helpers; `has-changes` says whether a saved plan has changes |
@@ -203,7 +203,7 @@ Entry points are registered in `setup.py` `console_scripts`.
 - `infrahouse_toolkit/aws/remote_command.py` — `RemoteCommand`, behind `ih-ec2 exec`: core's
   `EC2Instance.execute_command()` (`AWS-RunShellScript`) with `send_timeout` 600 and `--timeout` as `execution_timeout`,
   1 to 3600: core sends no `executionTimeout`, so the document's 3600 seconds stop the command on the instance. Core's
-  waits are deadlines on `time.monotonic()` since core 1.11, which the toolkit requires: the `SIGALRM` alarm of earlier
+  waits are deadlines on `time.monotonic()` since core 1.11: the `SIGALRM` alarm of earlier
   versions was lost when it fired during an AWS call (infrahouse-core#189). Core's `TimeoutError` becomes
   `IHRemoteCommandTimeout`, which says the command isn't stopped and ends with core's message (which wait ran out; the
   command ID once SSM accepted it); core's plain `RuntimeError` (a terminated or shutting-down instance; its subclasses
@@ -241,6 +241,25 @@ Entry points are registered in `setup.py` `console_scripts`.
   one, and none on a machine without `systemctl`: in a container `pgrep` doesn't see the host's job. `Syslog` writes
   one line per run, tagged `gha-check-health`, before the action, and a second one if the action fails. A healthy run
   prints nothing, since cron mails what it prints: a reading that failed is then only in syslog
+- `infrahouse_toolkit/github_runner/slot_image/` — `RunnerSlotImage`, behind `ih-github runner-slot-image` (SEC-94):
+  gets a runnerd host the image it makes its VMs from. A pool's hosts share it through the bucket of
+  terraform-aws-actions-runner's `runnerd_bucket.tf`: `images/<ID>.qcow2`, and core's S3 lock at `locks/<ID>`
+  (`S3Bucket.lock()`, core 1.16), which picks the host that builds. Each try looks for the image (`HeadObject`),
+  downloads it without the lock, or asks for the lock once (`timeout=0`), looks again and builds; a host without the
+  lock tries again every 2 seconds until `--timeout`. What counts is this host's image: once it is built, a refused
+  (412) or failed upload, a lost lock and a failed release are log lines and exit 0. S3's error never makes a host
+  build: a refusal ends the run, a failure of S3's own or a missing answer (`IHSlotImageBucketUnanswered`) does after
+  3 tries in a row, a 409 never does. `SlotImageBucket.lock()` turns core's errors into these: before the block they
+  are raised, after it they are warnings. The upload sends its own parts, since boto3's `upload_file` takes no
+  `IfNoneMatch`: the condition is on `CompleteMultipartUpload` and the SHA-256 in the metadata. Of S3's answers a
+  message has the HTTP status and a one-word error code, never text. `StopSignals`: SIGTERM and SIGINT only set an
+  attribute, and the work calls `check()` between its steps, so an upload's ID and a taken lock are never lost to an
+  exception from a handler; `check()` raises `SystemExit`, which botocore doesn't retry as it does an `Exception` from
+  a part's body. s3transfer is the opposite: its callback raises an `Exception`. `Runnerd` runs `/usr/bin/python3` in
+  its own session with an environment made from scratch, and ends it with SIGINT (runnerd then removes its unfinished
+  file; SIGTERM kills it at once), then SIGKILL. Tests (`slot_image/tests/`): `fake_s3.py`, an HTTP server on
+  localhost with the bucket's policy, faults and a clock the test moves, so that several processes share one bucket;
+  `fake_runnerd.py`; `Host.run()` in the test's process, `Host.start()` in its own
 - `infrahouse_toolkit/config_drift/` — `ConfigDriftPullRequest`, behind `ih-github config-drift-pr` (IH-215): opens
   an environment's drift pull request, or pushes an empty commit to the open one, as the GitHub App
   `infrahouse-config-drift`, so that CI plans it (GitHub starts no workflow for what a job's `GITHUB_TOKEN` pushes).
