@@ -20,12 +20,20 @@ class IHSlotImageError(IHException):
     """
 
 
+class IHSlotImageAnswerError(IHSlotImageError):
+    """An answer of S3's says that a request succeeded, and lacks what such an answer has."""
+
+
 class IHSlotImageBucketError(IHSlotImageError):
     """S3 didn't say whether the image is there, or refused the request for the image's lock."""
 
 
+class IHSlotImageBucketConflict(IHSlotImageBucketError):
+    """It didn't because another request for the same key was in flight: its answer was 409. Another try gets one."""
+
+
 class IHSlotImageBucketUnanswered(IHSlotImageBucketError):
-    """It didn't because it failed itself, or gave no answer. Another try may get one."""
+    """It didn't because it failed itself, gave no answer, or one that isn't whole. Another try may get one."""
 
 
 class IHSlotImageDownloadError(IHSlotImageError):

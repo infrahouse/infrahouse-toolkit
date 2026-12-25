@@ -12,15 +12,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property
 from logging import getLogger
-from typing import Dict, Iterator, List, Optional, Union
+from typing import Dict, Iterator, List, Optional
 
 from boto3 import Session
 from boto3.s3.transfer import TransferConfig
 from botocore.client import BaseClient
 from botocore.config import Config
-from botocore.exceptions import BotoCoreError, ClientError
-from botocore.exceptions import ConnectionError as BotoConnectionError
-from botocore.exceptions import HTTPClientError
+from botocore.exceptions import ClientError
 from infrahouse_core.aws.exceptions import IHS3LockLost, IHS3LockTimeout
 from infrahouse_core.aws.s3_bucket import S3Bucket
 from s3transfer.exceptions import (
@@ -30,23 +28,36 @@ from s3transfer.exceptions import (
 )
 
 from infrahouse_toolkit.github_runner.exceptions import (
+    IHSlotImageAnswerError,
+    IHSlotImageBucketConflict,
     IHSlotImageBucketError,
     IHSlotImageBucketUnanswered,
     IHSlotImageDownloadError,
     IHSlotImageLockBusy,
     IHSlotImageUploadError,
 )
+from infrahouse_toolkit.github_runner.slot_image.failure import (
+    ANSWER_ERRORS,
+    S3_ERRORS,
+    S3Failure,
+)
+from infrahouse_toolkit.github_runner.slot_image.lock_log import LockLog
 from infrahouse_toolkit.github_runner.slot_image.staged_file import StagedFile
 from infrahouse_toolkit.github_runner.slot_image.stop import StopSignals
 
 LOG = getLogger(__name__)
 
-#: What a call to S3 fails with. botocore raises a plain ``RuntimeError`` when the credentials that it was given in
-#: place of expired ones have expired too.
-S3Error = Union[BotoCoreError, ClientError, RuntimeError]
-S3_ERRORS = (BotoCoreError, ClientError, RuntimeError)
 #: What a download fails with: a call to S3, s3transfer, which runs the calls, and the disk.
-DOWNLOAD_ERRORS = (*S3_ERRORS, OSError, RetriesExceededError, S3DownloadFailedError, S3ValidationError)
+DOWNLOAD_ERRORS = (
+    *S3_ERRORS,
+    IHSlotImageAnswerError,
+    OSError,
+    RetriesExceededError,
+    S3DownloadFailedError,
+    S3ValidationError,
+)
+#: What an upload fails with.
+UPLOAD_ERRORS = (*S3_ERRORS, IHSlotImageAnswerError, OSError)
 
 
 @dataclass(frozen=True)
@@ -101,8 +112,9 @@ class SlotImageBucket:
     lock that isn't there; ``s3:GetObject``, ``s3:PutObject`` and ``s3:AbortMultipartUpload`` on ``images/*``; and
     ``s3:GetObject``, ``s3:PutObject`` and ``s3:DeleteObject`` on ``locks/*``.
 
-    No error and no log record of this class has text of S3's answers, but the HTTP status and an error code: a
-    bucket's and a key's names are the ones this class was given or made.
+    No error and no log record of this class, or of core's lock while it is used here (:class:`LockLog`), has text of
+    S3's answers, but the HTTP status and an error code (:class:`S3Failure`): a bucket's and a key's names are the ones
+    this class was given or made.
 
     :param bucket: The bucket's name.
     :type bucket: str
@@ -123,12 +135,10 @@ class SlotImageBucket:
     #: How long an answer may take, and how long a transfer may stand still, in seconds. A stop waits for that too: a
     #: write that is under way isn't interrupted.
     STILL_SECONDS = 30
-    #: How often an upload is begun, if S3 answers its end with 409.
-    UPLOAD_ATTEMPTS = 3
+    #: How often a transfer is begun, if S3 answers it with 409: another request for the image was in flight.
+    TRANSFER_ATTEMPTS = 3
     #: How much of a file is read at once, to hash it.
     CHUNK = 4 * 1024 * 1024
-    #: An error code that can be in a message: one word. Any other is text of S3's answer.
-    ERROR_CODE = re.compile(r"[A-Za-z]{1,64}")
     #: A SHA-256, as an upload stores it.
     SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -144,6 +154,8 @@ class SlotImageBucket:
         Download an image, in parallel parts, into a new file beside the output. Once its SHA-256 is the one stored with
         the image, the file gets the output's name, readable by all. Otherwise it is removed.
 
+        After S3's answer 409 the download is begun again, :attr:`TRANSFER_ATTEMPTS` times at most.
+
         :param image: The image, as :meth:`find` gave it.
         :type image: StoredImage
         :param output: The file.
@@ -154,31 +166,19 @@ class SlotImageBucket:
         url = self.image_url(image.image_id)
         if image.sha256 is None or not self.SHA256.fullmatch(image.sha256):
             raise IHSlotImageDownloadError(f"{url} has no SHA-256 in its metadata to compare a download with.")
-        try:
-            with StagedFile(output) as staged:
-                self._transfers.download_fileobj(
-                    self._bucket,
-                    self._image_key(image.image_id),
-                    staged.file,
-                    Callback=self._stop_transfer,
-                    Config=TransferConfig(
-                        multipart_threshold=self.PART_SIZE,
-                        multipart_chunksize=self.PART_SIZE,
-                        max_concurrency=self.PARALLEL_PARTS,
-                    ),
-                )
-                staged.file.flush()
-                sha256 = self._sha256(staged.file)
-                if sha256 != image.sha256:
-                    raise IHSlotImageDownloadError(
-                        f"What was downloaded from {url} isn't the image: its SHA-256 is {sha256}, and the one stored"
-                        f" with the image is {image.sha256}."
-                    )
-                staged.publish()
-        except DOWNLOAD_ERRORS as err:
-            # A transfer that a signal ended fails too: then the signal is what ended it.
-            self._stop.check()
-            raise IHSlotImageDownloadError(f"Couldn't download {url} to {output}: {self._describe(err)}.") from err
+        attempt = 1
+        while True:
+            try:
+                self._download_once(image, output)
+                return
+            except DOWNLOAD_ERRORS as err:
+                # A transfer that a signal ended fails too: then the signal is what ended it.
+                self._stop.check()
+                failure = S3Failure(err)
+                if failure.status != 409 or attempt == self.TRANSFER_ATTEMPTS:
+                    raise IHSlotImageDownloadError(f"Couldn't download {url} to {output}: {failure}.") from err
+            attempt += 1
+            LOG.info("Another request for %s was in flight (HTTP 409): downloading again.", url)
 
     def find(self, image_id: str) -> Optional[StoredImage]:
         """
@@ -188,13 +188,17 @@ class SlotImageBucket:
         :type image_id: str
         :return: The image, or None if S3 says that there is none.
         :rtype: StoredImage
+        :raises IHSlotImageBucketConflict: If S3 answered 409.
         :raises IHSlotImageBucketUnanswered: If S3 failed or gave no answer.
         :raises IHSlotImageBucketError: If S3 refused.
         """
         try:
             answer = self._client.head_object(Bucket=self._bucket, Key=self._image_key(image_id))
-        except S3_ERRORS as err:
-            if self._status(err) == 404:
+            return StoredImage(
+                image_id, self._required(answer, "ContentLength", "HeadObject"), answer["Metadata"].get("sha256")
+            )
+        except (*S3_ERRORS, IHSlotImageAnswerError) as err:
+            if S3Failure(err).status == 404:
                 return None
             raise self._bucket_error(
                 f"Couldn't look for {self.image_url(image_id)}",
@@ -202,7 +206,6 @@ class SlotImageBucket:
                 "s3:ListBucket on the bucket, without which S3 answers 403 for an image that isn't there, and"
                 " s3:GetObject on images/*",
             ) from err
-        return StoredImage(image_id, answer["ContentLength"], answer["Metadata"].get("sha256"))
 
     def image_url(self, image_id: str) -> str:
         """
@@ -225,8 +228,8 @@ class SlotImageBucket:
         :type image_id: str
         :return: Nothing: the ``with`` statement has no value.
         :rtype: Iterator
-        :raises IHSlotImageLockBusy: Before the block, if the lock is another host's, or S3 answers 409: another
-            request for the lock was in flight.
+        :raises IHSlotImageLockBusy: Before the block, if the lock is another host's.
+        :raises IHSlotImageBucketConflict: Before the block, if S3 answered 409.
         :raises IHSlotImageBucketUnanswered: Before the block, if S3 failed or gave no answer.
         :raises IHSlotImageBucketError: Before the block, if S3 refused.
         """
@@ -235,17 +238,17 @@ class SlotImageBucket:
         began = ended = False
         try:
             bucket = S3Bucket(self._bucket, region=self._region, session=self._session)
-            with bucket.lock(key, timeout=0, lease=self.LEASE):
+            with LockLog(), bucket.lock(key, timeout=0, lease=self.LEASE):
                 began = True
                 yield
                 ended = True
-        except (IHS3LockLost, IHS3LockTimeout, *S3_ERRORS) as err:
+        except (IHS3LockLost, IHS3LockTimeout, *S3_ERRORS, *ANSWER_ERRORS) as err:
             if ended:
                 self._warn_of_lock(url, err)
             elif began:
                 # The block's own, which has nothing to do with the lock.
                 raise
-            elif isinstance(err, (IHS3LockLost, IHS3LockTimeout)) or self._status(err) == 409:
+            elif isinstance(err, (IHS3LockLost, IHS3LockTimeout)):
                 raise IHSlotImageLockBusy(f"The lock {url} is another host's.") from err
             else:
                 raise self._bucket_error(
@@ -259,7 +262,7 @@ class SlotImageBucket:
         Upload an image, in parallel parts, unless the bucket has it by the end of the upload.
 
         S3's answer 409 to the end says that another request for the same key was in flight. The upload is then begun
-        again, as S3's documentation asks, :attr:`UPLOAD_ATTEMPTS` times at most.
+        again, as S3's documentation asks, :attr:`TRANSFER_ATTEMPTS` times at most.
 
         :param image_id: The image's ID.
         :type image_id: str
@@ -273,9 +276,9 @@ class SlotImageBucket:
         try:
             with open(path, "rb") as image:
                 return self._publish(image, image_id)
-        except (*S3_ERRORS, OSError) as err:
+        except UPLOAD_ERRORS as err:
             raise IHSlotImageUploadError(
-                f"Couldn't upload {path} to {self.image_url(image_id)}: {self._describe(err)}."
+                f"Couldn't upload {path} to {self.image_url(image_id)}: {S3Failure(err)}."
             ) from err
 
     # --- Private properties ---
@@ -326,46 +329,64 @@ class SlotImageBucket:
         try:
             self._client.abort_multipart_upload(Bucket=self._bucket, Key=key, UploadId=upload_id)
         except S3_ERRORS as err:
-            LOG.warning(
-                "Couldn't abort the unfinished upload of s3://%s/%s: %s.", self._bucket, key, self._describe(err)
-            )
+            LOG.warning("Couldn't abort the unfinished upload of s3://%s/%s: %s.", self._bucket, key, S3Failure(err))
 
-    def _bucket_error(self, what: str, err: S3Error, permissions: str) -> IHSlotImageBucketError:
+    def _bucket_error(self, what: str, err: Exception, permissions: str) -> IHSlotImageBucketError:
         """
         :param what: What couldn't be done, and with what.
         :type what: str
         :param err: What the call to S3 failed with.
-        :type err: S3Error
+        :type err: Exception
         :param permissions: The permissions that the role needs for it, for an answer 403.
         :type permissions: str
-        :return: The error that says so. S3's own failures and missing answers have a class of their own.
+        :return: The error that says so. S3's 409, and its own failures and missing answers, have classes of their own.
         :rtype: IHSlotImageBucketError
         """
-        message = f"{what}: {self._describe(err)}."
-        status = self._status(err)
-        if isinstance(err, (BotoConnectionError, HTTPClientError)) or (status is not None and status >= 500):
+        failure = S3Failure(err)
+        message = f"{what}: {failure}."
+        if failure.unanswered:
             return IHSlotImageBucketUnanswered(message)
-        if status == 403:
+        if failure.status == 409:
+            return IHSlotImageBucketConflict(message)
+        if failure.status == 403:
             message += f" The role needs {permissions}."
         return IHSlotImageBucketError(message)
 
-    def _describe(self, err: Exception) -> str:
+    def _download_once(self, image: StoredImage, output: str) -> None:
         """
-        :param err: What a call to S3 or a transfer failed with.
-        :type err: Exception
-        :return: What happened, for a message of one line, without any text of S3's answer.
-        :rtype: str
+        Download the image from its beginning to its end.
+
+        :param image: The image. It has a SHA-256.
+        :type image: StoredImage
+        :param output: The file.
+        :type output: str
+        :raises IHSlotImageDownloadError: If what came isn't the image.
+        :raises OSError: If the disk fails. Whatever else :data:`DOWNLOAD_ERRORS` has is raised as it is too.
+        :raises SystemExit: If a signal asked for a stop.
         """
-        if isinstance(err, ClientError):
-            code = err.response.get("Error", {}).get("Code")
-            known = isinstance(code, str) and self.ERROR_CODE.fullmatch(code)
-            return f"AWS answered {err.operation_name} with HTTP {self._status(err)}{f' {code}' if known else ''}"
-        if isinstance(err, OSError):
-            return err.strerror or type(err).__name__
-        if isinstance(err, RuntimeError):
-            # botocore's own words, or Python's.
-            return str(err).rstrip(".")
-        return type(err).__name__
+        with StagedFile(output) as staged:
+            try:
+                self._transfers.download_fileobj(
+                    self._bucket,
+                    self._image_key(image.image_id),
+                    staged.file,
+                    Callback=self._stop_transfer,
+                    Config=TransferConfig(
+                        multipart_threshold=self.PART_SIZE,
+                        multipart_chunksize=self.PART_SIZE,
+                        max_concurrency=self.PARALLEL_PARTS,
+                    ),
+                )
+            except KeyError as err:
+                raise IHSlotImageAnswerError(f"S3's answer has no {err.args[0]}") from err
+            staged.file.flush()
+            sha256 = self._sha256(staged.file)
+            if sha256 != image.sha256:
+                raise IHSlotImageDownloadError(
+                    f"What was downloaded from {self.image_url(image.image_id)} isn't the image: its SHA-256 is"
+                    f" {sha256}, and the one stored with the image is {image.sha256}."
+                )
+            staged.publish()
 
     @staticmethod
     def _image_key(image_id: str) -> str:
@@ -414,12 +435,31 @@ class SlotImageBucket:
                 self._upload_once(image, self._image_key(image_id), sha256)
                 return True
             except ClientError as err:
-                if self._status(err) == 412:
+                status = S3Failure(err).status
+                if status == 412:
                     return False
-                if self._status(err) != 409 or attempt == self.UPLOAD_ATTEMPTS:
+                if status != 409 or attempt == self.TRANSFER_ATTEMPTS:
                     raise
             attempt += 1
             LOG.info("Another request for %s was in flight (HTTP 409): uploading again.", self.image_url(image_id))
+
+    @staticmethod
+    def _required(answer: Dict[str, object], name: str, operation: str) -> object:
+        """
+        :param answer: S3's answer, as botocore gives it.
+        :type answer: dict
+        :param name: The name of a field that every such answer has.
+        :type name: str
+        :param operation: The operation that S3 answered.
+        :type operation: str
+        :return: The field.
+        :rtype: object
+        :raises IHSlotImageAnswerError: If the answer doesn't have it, or it is empty.
+        """
+        value = answer.get(name)
+        if value in (None, ""):
+            raise IHSlotImageAnswerError(f"S3's answer to {operation} has no {name}")
+        return value
 
     def _send_part(self, image: io.BufferedReader, key: str, upload_id: str, number: int) -> Dict[str, object]:
         """
@@ -435,6 +475,7 @@ class SlotImageBucket:
         :type number: int
         :return: The part, as the end of the upload names it.
         :rtype: dict
+        :raises IHSlotImageAnswerError: If S3 took the part and didn't say its ETag.
         :raises SystemExit: If a signal asked for a stop.
         """
         self._stop.check()
@@ -446,7 +487,7 @@ class SlotImageBucket:
             PartNumber=number,
             Body=StoppableBody(content, self._stop),
         )
-        return {"PartNumber": number, "ETag": answer["ETag"]}
+        return {"PartNumber": number, "ETag": self._required(answer, "ETag", "UploadPart")}
 
     def _send_parts(self, image: io.BufferedReader, key: str, upload_id: str) -> List[Dict[str, object]]:
         """
@@ -491,18 +532,6 @@ class SlotImageBucket:
             digest.update(chunk)
         return digest.hexdigest()
 
-    @staticmethod
-    def _status(err: Exception) -> Optional[int]:
-        """
-        :param err: What a call to S3 failed with.
-        :type err: Exception
-        :return: The HTTP status of S3's answer. None if the error isn't one of S3's answers.
-        :rtype: int
-        """
-        if isinstance(err, ClientError):
-            return err.response["ResponseMetadata"]["HTTPStatusCode"]
-        return None
-
     def _stop_transfer(self, _size: int) -> None:
         """
         Fail the download once a signal asked for a stop. s3transfer calls it, in its own threads, as bytes come. It
@@ -526,12 +555,13 @@ class SlotImageBucket:
         :param sha256: The SHA-256 of its bytes.
         :type sha256: str
         :raises ClientError: If S3 refuses, with the HTTP status 412 if there is an image already.
+        :raises IHSlotImageAnswerError: If an answer of S3's isn't whole. An upload whose ID it didn't say can't be
+            aborted: the bucket's lifecycle ends it.
         :raises SystemExit: If a signal asked for a stop.
         """
         self._stop.check()
-        upload_id = self._client.create_multipart_upload(Bucket=self._bucket, Key=key, Metadata={"sha256": sha256})[
-            "UploadId"
-        ]
+        answer = self._client.create_multipart_upload(Bucket=self._bucket, Key=key, Metadata={"sha256": sha256})
+        upload_id = self._required(answer, "UploadId", "CreateMultipartUpload")
         finished = False
         try:
             parts = self._send_parts(image, key, upload_id)
@@ -560,4 +590,4 @@ class SlotImageBucket:
                 "The lock %s was lost before its work was done: another host may have built the image too.", url
             )
         else:
-            LOG.warning("Couldn't release the lock %s: %s. Its lease ends it.", url, self._describe(err))
+            LOG.warning("Couldn't release the lock %s: %s. Its lease ends it.", url, S3Failure(err))

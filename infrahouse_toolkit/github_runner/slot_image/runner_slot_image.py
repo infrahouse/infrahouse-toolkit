@@ -9,6 +9,7 @@ from logging import getLogger
 from typing import Dict, Iterator, Optional
 
 from infrahouse_toolkit.github_runner.exceptions import (
+    IHSlotImageBucketConflict,
     IHSlotImageBucketUnanswered,
     IHSlotImageLockBusy,
     IHSlotImageUploadError,
@@ -45,7 +46,8 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
     An error of S3's never makes a host build: a permission that is missing would then cost every host a build, and
     nobody would notice. S3's own failures, and requests that got no answer, are tried again before they are an error,
     :attr:`TRIES` times in a row at most: a host that waits asks hundreds of times, and a moment without the network
-    isn't to end it.
+    isn't to end it. S3's 409, another request that was in flight, is no error: the host tries again, until its time is
+    over.
 
     :param bucket: The pool's bucket.
     :type bucket: SlotImageBucket
@@ -224,7 +226,7 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
             with self._bucket.lock(image_id):
                 # Another host may have published it since. Then the next try downloads it, without the lock.
                 return self._build(image_id) if self._look(image_id) is None else None
-        except IHSlotImageLockBusy:
+        except (IHSlotImageBucketConflict, IHSlotImageLockBusy):
             self._unanswered = 0
             self._wait(image_id)
         except IHSlotImageBucketUnanswered as err:
