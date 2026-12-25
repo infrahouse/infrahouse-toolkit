@@ -10,16 +10,16 @@ asn1crypto==1.5.1 \
     --hash=sha256:13ae38502be632115abf8a24cbe5f4da52e3b5231990aff31123c805306ccb9c \
     --hash=sha256:db4e40728b728508912cbb3d44f19ce188f218e9eba635821bb4b68564f8fd67
     # via infrahouse-core
-boto3==1.44.10 \
-    --hash=sha256:2ec7370e9f387bf5ba3ae93024d18b3a9fd07eb697062d81165e3672f16a9335 \
-    --hash=sha256:4d5761c368ea199c2488401b86cfd966c132cbdb3c43b0390b25db69041f7989
+boto3==1.45.8 \
+    --hash=sha256:0e86307c47e7306b8625554d3c611e5a13024864c7bca670dd25211f20977b22 \
+    --hash=sha256:a431015e3ceb770c82c8742c43ab0371045576f36931ed9701698602d20dd974
     # via
     #   -r requirements.txt
     #   certbot-dns-route53
     #   infrahouse-core
-botocore==1.44.10 \
-    --hash=sha256:6fc109eefd1b02899196499d798141be6df70ca257b399741adc9975569d41b6 \
-    --hash=sha256:d9c8602d24df40e366bbe80157c6f94155c91c367eaaabeceb26d47532f6baba
+botocore==1.45.8 \
+    --hash=sha256:5f17347946d1d13293c2ffba1b8c3ea614adf7a1e55f15190db1325527f05464 \
+    --hash=sha256:af24fc2f48b7219ebf327d277c0f1be9bced28151f8a3635e98a5c3c8f4f48b6
     # via
     #   -r requirements.txt
     #   boto3
@@ -469,9 +469,9 @@ idna==3.20 \
     # via
     #   -r requirements.txt
     #   requests
-infrahouse-core==1.11.0 \
-    --hash=sha256:6756631ff6b1fd72e1063c17bdcdfdaef8eb936e23459a9d5a5bf8d39b96a6bf \
-    --hash=sha256:8be01b652fbed6cd768e0dd15e073ce7f3737c85f155cf0f3f26c8015268410c
+infrahouse-core==1.16.0 \
+    --hash=sha256:155f30cd81d9c15020acbd33fa61af7432d690ce784256ab8713029e9cf5ac55 \
+    --hash=sha256:5c55c68c8065d442a51b0b94595a8599c06b5652cdb99e591d4106da5fecb663
     # via -r requirements.txt
 jmespath==1.1.0 \
     --hash=sha256:472c87d80f36026ae83c6ddd0f1d05d4e510134ed462851fd5f754c8c3cbb88d \
@@ -623,7 +623,9 @@ requests==2.34.2 \
 s3transfer==0.19.3 \
     --hash=sha256:24eb7535804306355e31c952a90022bf5b2f9d760f9a11062c7493a217c08553 \
     --hash=sha256:8326acc3d056d7f7b8a37110c7d2aea41f67e83f6ae79cd3b5fbcca34c726406
-    # via boto3
+    # via
+    #   -r requirements.txt
+    #   boto3
 six==1.17.0 \
     --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274 \
     --hash=sha256:ff70335d468e7eb6ec65b95b99d3a2836546063f63acc5171de367e834932a81
