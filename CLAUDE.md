@@ -246,12 +246,12 @@ Entry points are registered in `setup.py` `console_scripts`.
   terraform-aws-actions-runner's `runnerd_bucket.tf`: `images/<ID>.qcow2`, and core's S3 lock at `locks/<ID>`
   (`S3Bucket.lock()`, core 1.16), which picks the host that builds. Each try looks for the image (`HeadObject`),
   downloads it without the lock, or asks for the lock once (`timeout=0`), looks again and builds; a host without the
-  lock tries again every 2 seconds, and begins no look and no request for the lock once `--timeout` is over. What counts
-  is this host's image: once it is built, a refused (412) or failed upload, a lost lock and a failed release are log
-  lines and exit 0. S3's error never makes a host build: a refusal ends the run; a failure of S3's own, a missing answer
-  or one that isn't whole (`IHSlotImageBucketUnanswered`) does after 3 tries in a row; a 409
-  (`IHSlotImageBucketConflict`) is tried again until `--timeout`, and 3 times for a transfer. `SlotImageBucket.lock()`
-  turns core's errors into these: before the block they are raised, after it they are warnings
+  lock tries again every 2 seconds, and begins no look, no request for the lock and no build once `--timeout` is over; a
+  lock that came too late is released. What counts is this host's image: once it is built, a refused (412) or failed
+  upload, a lost lock and a failed release are log lines and exit 0. S3's error never makes a host build: a refusal ends
+  the run; a failure of S3's own, a missing answer or one that can't be read (`IHSlotImageBucketUnanswered`) does after 3
+  tries in a row; a 409 (`IHSlotImageBucketConflict`) is tried again until `--timeout`, and 3 times for a transfer.
+  `SlotImageBucket.lock()` turns core's errors into these: before the block they are raised, after it they are warnings
   - The role needs `s3:ListBucket` on the bucket (without it S3 answers 403 for what isn't there);
     `s3:GetObject`, `s3:PutObject` and `s3:AbortMultipartUpload` on `images/*`; `s3:GetObject`, `s3:PutObject` and
     `s3:DeleteObject` on `locks/*`. The bucket's policy denies everybody an image that is finished without
@@ -265,11 +265,18 @@ Entry points are registered in `setup.py` `console_scripts`.
     a boto3 session isn't thread-safe
   - Of S3's answers a message has the HTTP status and a one-word error code, never text (`S3Failure`). `LockLog` filters
     core's lock logger while the lock is held: core logs the `repr()` of S3's errors and quotes the lock's content, and
-    logs a loss as an error. It goes by core's format strings, and a test fails if core changes them
+    logs a loss as an error. It goes by core's format strings, and a test fails if core changes them. `LibraryLog` turns
+    boto3's, botocore's, s3transfer's and urllib3's loggers off during the run: they quote S3 in tracebacks at DEBUG and
+    in warnings, so `--debug` adds nothing of theirs
+  - An answer that botocore can't parse comes out of a call as a `ValueError`, `KeyError`, `TypeError` or
+    `ResponseParserError` with S3's text (`ANSWER_ERRORS`). Every call to S3 is in a `_reading()` block, which turns them
+    into `IHSlotImageAnswerError`: a new call needs one too
   - `StopSignals`: SIGTERM and SIGINT only set an attribute, and the work calls `check()` between its steps, so an
     upload's ID and a taken lock are never lost to an exception from a handler; `check()` raises `SystemExit`, which
     botocore doesn't retry as it does an `Exception` from a part's body. s3transfer is the opposite: its callback, and
-    the `before-call` hook on its requests, raise an `Exception`
+    the hook on its requests, raise an `Exception`. The hooks are on botocore's `request-created`, which comes before
+    each HTTP request, a retry too; `before-call` comes once per call. The abort has none, and neither has core's lock:
+    when the answer to its write is lost, core must look whether the lock is its own, or nobody releases it
   - `StagedFile` publishes and removes its file only while the path is still that file's, as runnerd's `StagedImage`
     does. `Runnerd` runs `/usr/bin/python3` in its own session with an environment made from scratch, and ends it with
     SIGINT (runnerd then removes its unfinished file; SIGTERM kills it at once), then SIGKILL

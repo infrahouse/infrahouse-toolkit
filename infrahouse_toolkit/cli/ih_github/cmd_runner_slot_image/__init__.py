@@ -33,7 +33,8 @@
        uploads it.
     3. Another host has the lock: this one looks for the image, and tries for the lock, every 2 seconds. The lock of a
        host that died is free again after its lease, 60 seconds, and one of the hosts that wait builds. Once
-       ``--timeout`` is over, the host doesn't look again and doesn't ask for the lock again.
+       ``--timeout`` is over, the host doesn't look again, doesn't ask for the lock again and doesn't begin a build. If
+       S3 gave it the lock too late, it releases it.
 
     The host's Python, ``/usr/bin/python3``, runs runnerd, with an environment of its own that has nothing of the
     command's. What runnerd logs appears as it comes.
@@ -84,8 +85,8 @@
     **The log.** INFO goes to stdout, warnings and errors to stderr. It says as it happens that the host waits, builds,
     uploads or downloads, and at the end one line has the image's ID, how the host got it, its size and how long each
     step took. It quotes none of S3's text: of an answer it has the HTTP status and the error code. That holds for what
-    infrahouse-core's lock logs too, in which the content of another host's lock is left out. ``ih-github --debug`` adds
-    what the AWS libraries log, and that can quote S3.
+    infrahouse-core's lock logs too, in which the content of another host's lock is left out. What the AWS libraries log
+    can quote S3, so none of it is there, also not with ``ih-github --debug``.
 """
 
 import sys
