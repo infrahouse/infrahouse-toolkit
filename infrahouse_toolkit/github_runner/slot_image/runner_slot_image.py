@@ -20,6 +20,7 @@ from infrahouse_toolkit.github_runner.slot_image.bucket import (
     SlotImageBucket,
     StoredImage,
 )
+from infrahouse_toolkit.github_runner.slot_image.library_log import LibraryLog
 from infrahouse_toolkit.github_runner.slot_image.runnerd import Runnerd
 from infrahouse_toolkit.github_runner.slot_image.stop import StopSignals
 
@@ -91,7 +92,7 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
         :raises SystemExit: If SIGTERM or Ctrl-C asked for a stop. By then runnerd has ended, an upload is aborted,
             this run's own file is removed, and the lock is released.
         """
-        with self._stop:
+        with self._stop, LibraryLog():
             try:
                 try:
                     self._get()
