@@ -272,14 +272,21 @@ Entry points are registered in `setup.py` `console_scripts`.
     `ResponseParserError` with S3's text (`ANSWER_ERRORS`). Every call to S3 is in a `_reading()` block, which turns them
     into `IHSlotImageAnswerError`: a new call needs one too
   - `StopSignals`: SIGTERM and SIGINT only set an attribute, and the work calls `check()` between its steps, so an
-    upload's ID and a taken lock are never lost to an exception from a handler; `check()` raises `SystemExit`, which
-    botocore doesn't retry as it does an `Exception` from a part's body. s3transfer is the opposite: its callback, and
-    the hook on its requests, raise an `Exception`. The hooks are on botocore's `request-created`, which comes before
-    each HTTP request, a retry too; `before-call` comes once per call. The abort has none, and neither has core's lock:
-    when the answer to its write is lost, core must look whether the lock is its own, or nobody releases it
+    upload's ID and a taken lock are never lost to an exception from a handler. Python runs the handler in the main
+    thread only, and a signal that another thread got, or that came just before a wait began, doesn't end that wait. So
+    the main thread never waits without an end: `run()` does the work in another thread and wakes up every `TICK`. Both
+    transfers go through it, since s3transfer and a pool of threads wait without one. `check()` raises `SystemExit`,
+    which botocore doesn't retry as it does an `Exception` from a part's body. s3transfer is the opposite: its callback,
+    and the hook on its requests, raise an `Exception`. The hooks are on botocore's `request-created`, which comes
+    before each HTTP request, a retry too; `before-call` comes once per call. The abort has none, and neither has core's
+    lock: when the answer to its write is lost, core must look whether the lock is its own, or nobody releases it
   - `StagedFile` publishes and removes its file only while the path is still that file's, as runnerd's `StagedImage`
     does. `Runnerd` runs `/usr/bin/python3` in its own session with an environment made from scratch, and ends it with
     SIGINT (runnerd then removes its unfinished file; SIGTERM kills it at once), then SIGKILL
+  - A run that is killed leaves its `.download` file, runnerd, which goes on, and its lock until the lease is over. No
+    later run cleans up, since another one may still write the file: the command's page says what to do. An object
+    without a SHA-256, or with a wrong one, fails every host until somebody deletes it: no host can
+    (`SlotImageBucket.WAY_OUT`, the end of both messages)
   - Tests (`slot_image/tests/`): `fake_s3.py`, an HTTP server on localhost with the bucket's policy, faults and a clock
     the test moves, so that several processes share one bucket; `fake_runnerd.py`; `Host.run()` in the test's process,
     `Host.start()` in its own; `test_wait.py` puts a clock of its own in the place of the command's

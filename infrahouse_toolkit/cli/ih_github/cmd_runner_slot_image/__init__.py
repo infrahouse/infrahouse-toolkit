@@ -82,6 +82,24 @@
     an older output is still there unless the image had its name already. The VM that runnerd was building in is
     Multipass's: it stays until the next ``slot-image`` on the host, which deletes it.
 
+    **A bad object.** If the object in the bucket has no SHA-256 in its metadata, or another one than its bytes have,
+    every host that asks for this image exits 1, and new hosts don't help. No host can get past it: the policy refuses
+    to replace an image, and the role can't delete one. Somebody with ``s3:DeleteObject`` on ``images/*`` has to delete
+    the object. The next host then builds the image again. Otherwise the object stays until the bucket's lifecycle
+    expires it. When only one host says that the SHA-256 is another one, look at that host first: at its disk, for
+    example.
+
+    **A run that is killed,** with SIGKILL for example, can't clean up. The next run on the host works all the same, but
+    it doesn't clean up either, since another run may still be at work. What can be left:
+
+    - its unfinished download, ``<output>.<8 hex digits>.download``, which can be as large as the image. Nothing reads
+      it: remove it when no run of this command is left on the host;
+    - runnerd, if the run was building. It goes on until its image has the output's name, and nobody uploads that one.
+      Until then another ``slot-image`` on the host exits 1 at once, and so does this command if it has to build. Wait
+      for its end, or end it with ``kill -INT -- -<its PID>``, on which it removes its unfinished file,
+      ``<output>.<8 hex digits>.partial``. If runnerd was killed too, that file stays: remove it;
+    - the lock, until its lease is over, and an unfinished upload, until the bucket's lifecycle aborts it.
+
     **The log.** INFO goes to stdout, warnings and errors to stderr. It says as it happens that the host waits, builds,
     uploads or downloads, and at the end one line has the image's ID, how the host got it, its size and how long each
     step took. It quotes none of S3's text: of an answer it has the HTTP status and the error code. That holds for what

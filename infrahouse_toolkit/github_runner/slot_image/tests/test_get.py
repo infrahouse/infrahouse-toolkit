@@ -4,6 +4,7 @@ Tests for ``ih-github runner-slot-image`` (SEC-94): how a host gets its image, b
 
 import hashlib
 import os
+import re
 import shutil
 import signal
 import stat
@@ -21,6 +22,7 @@ from infrahouse_toolkit.github_runner.slot_image.tests.conftest import (
     OLD_IMAGE,
     Host,
     Pool,
+    alive,
     finish,
     wait_until,
 )
@@ -156,6 +158,39 @@ def test_a_builder_that_died_is_replaced(pool: Pool, s3: FakeS3) -> None:
     assert len(heir.builds) == 1
     assert s3.objects[IMAGE_KEY].body == IMAGE
     assert not s3.keys("locks/")
+
+
+def test_what_a_killed_download_leaves(host: Host, s3: FakeS3) -> None:
+    """Its own file stays, and the next run gets the image and leaves that file alone: another run may write it."""
+    s3.put_image(IMAGE_ID, IMAGE)
+    s3.faults.append(Fault("GetObject", times=1, then=lambda: wait_until(host.gate.exists)))
+    process = host.start()
+    wait_until(lambda: "GetObject" in s3.operations(), "the download")
+    process.kill()
+    process.wait()
+    host.gate.touch()
+    [left] = host.files
+    assert re.fullmatch(r"slot\.qcow2\.[0-9a-f]{8}\.download", left)
+    assert host.run().exit_code == 0
+    assert host.output.read_bytes() == IMAGE
+    assert host.files == ["slot.qcow2", left]
+
+
+def test_what_a_killed_builder_leaves(pool: Pool, s3: FakeS3) -> None:
+    """Its lock, and runnerd, which goes on: its image gets the output's name in the end, and nobody uploads it."""
+    host = pool.gated_host()
+    process = host.start()
+    wait_until(lambda: any(name.endswith(".partial") for name in host.files), "the build")
+    process.kill()
+    process.wait()
+    assert s3.keys("locks/") == [LOCK_KEY]
+    [build] = host.builds
+    assert alive(build["pids"][0])
+    host.gate.touch()
+    wait_until(lambda: not alive(build["pids"][0]), "the build's end")
+    assert host.files == ["slot.qcow2"]
+    assert host.output.read_bytes() == IMAGE
+    assert not s3.keys("images/")
 
 
 @pytest.mark.parametrize(

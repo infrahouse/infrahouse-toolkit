@@ -1067,6 +1067,17 @@ lost doesn't change that, and is in the log. It exits 1, with one line that says
 image, and then an output that was there before is untouched. It never builds because S3 gave an error. SIGTERM and
 Ctrl-C end runnerd, abort the upload and release the lock.
 
+Two things need a person:
+
+* An object at the image's key that has no SHA-256 in its metadata, or another one than its bytes have, fails every host
+  that asks for the image, until the bucket's lifecycle expires it. No host can replace or delete it. Delete it, with
+  ``s3:DeleteObject`` on it, and the next host builds the image again.
+* A run that was killed, with SIGKILL for example, leaves files that no later run removes. Its unfinished download,
+  ``<output>.<8 hex digits>.download``, can be as large as the image: remove it when no run of the command is left on the
+  host. If it was building, runnerd goes on, and until that has ended another build on the host fails at once: wait for
+  it, or end it with ``kill -INT -- -<its PID>``. If runnerd was killed too, remove its
+  ``<output>.<8 hex digits>.partial``. The lock needs nothing: it is free again after its lease.
+
 See ``ih-github runner-slot-image --help``.
 
 
