@@ -8,6 +8,7 @@ from typing import Optional, Union
 from botocore.exceptions import BotoCoreError, ClientError
 from botocore.exceptions import ConnectionError as BotoConnectionError
 from botocore.exceptions import HTTPClientError
+from botocore.parsers import ResponseParserError
 
 from infrahouse_toolkit.github_runner.exceptions import IHSlotImageAnswerError
 
@@ -15,8 +16,9 @@ from infrahouse_toolkit.github_runner.exceptions import IHSlotImageAnswerError
 #: place of expired ones have expired too.
 S3Error = Union[BotoCoreError, ClientError, RuntimeError]
 S3_ERRORS = (BotoCoreError, ClientError, RuntimeError)
-#: What core's lock fails with when an answer of S3's lacks a field that it reads, or has one of another form.
-ANSWER_ERRORS = (KeyError, TypeError, ValueError)
+#: What a call to S3 fails with, and core's lock, when an answer lacks what such an answer has, or has it in another
+#: form. The text of these errors can be S3's.
+ANSWER_ERRORS = (KeyError, ResponseParserError, TypeError, ValueError)
 
 
 class S3Failure:
@@ -30,6 +32,9 @@ class S3Failure:
 
     #: An error code that can be shown: one word. Any other is text of S3's answer.
     ERROR_CODE = re.compile(r"[A-Za-z]{1,64}")
+    #: What botocore says in a ``RuntimeError`` about credentials. Another ``RuntimeError`` of its own quotes a time in
+    #: S3's answer.
+    EXPIRED = "Credentials were refreshed, but the refreshed credentials are still expired."
 
     def __init__(self, err: BaseException) -> None:
         self._err = err
@@ -53,11 +58,11 @@ class S3Failure:
             return f"AWS answered {err.operation_name} with HTTP {self.status}{f' {code}' if known else ''}"
         if isinstance(err, OSError):
             return err.strerror or type(err).__name__
-        if isinstance(err, (IHSlotImageAnswerError, RuntimeError)):
-            # The toolkit's own words, botocore's or Python's.
+        if isinstance(err, IHSlotImageAnswerError) or str(err) == self.EXPIRED:
+            # The toolkit's own words, or botocore's.
             return str(err).rstrip(".")
         if isinstance(err, ANSWER_ERRORS):
-            return f"an answer of S3's isn't whole ({type(err).__name__})"
+            return f"an answer of S3's can't be read ({type(err).__name__})"
         return type(err).__name__
 
     # --- Public properties ---

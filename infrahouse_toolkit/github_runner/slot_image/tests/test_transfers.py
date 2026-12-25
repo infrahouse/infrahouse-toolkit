@@ -7,13 +7,16 @@ import hashlib
 import os
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List, Optional
 from unittest import mock
 
 import pytest
 from boto3 import Session
 from botocore.client import BaseClient
+from botocore.parsers import ResponseParser, ResponseParserError
+from click.testing import Result
 
 from infrahouse_toolkit.github_runner.slot_image.bucket import SlotImageBucket
 from infrahouse_toolkit.github_runner.slot_image.stop import StopSignals
@@ -37,6 +40,29 @@ from infrahouse_toolkit.github_runner.slot_image.tests.fake_s3 import (
 CONFLICT = {"status": 409, "code": "ConditionalRequestConflict"}
 
 
+def _assert_upload_failed(host: Host, s3: FakeS3, result: Result) -> str:
+    """
+    Check that the host has its image after an upload that failed, and that nothing of S3's text is in the output.
+
+    :param host: The host.
+    :type host: Host
+    :param s3: The stand-in for S3.
+    :type s3: FakeS3
+    :param result: The run's result.
+    :type result: Result
+    :return: The line about the upload.
+    :rtype: str
+    """
+    assert result.exit_code == 0, result.output
+    assert host.output.read_bytes() == IMAGE
+    assert not s3.keys("locks/")
+    assert SENTINEL not in result.output
+    assert "Traceback" not in result.output
+    [error] = [line for line in result.output.splitlines() if "ERROR" in line]
+    assert f"Couldn't upload {host.output} to s3://{s3.bucket}/{IMAGE_KEY}: " in error
+    return error
+
+
 def _last_line(output: str) -> str:
     """
     :param output: The command's log.
@@ -45,6 +71,30 @@ def _last_line(output: str) -> str:
     :rtype: str
     """
     return output.splitlines()[-1]
+
+
+@contextmanager
+def _unreadable(operation: str, error: type) -> Iterator[None]:
+    """
+    Have botocore fail on S3's answers to an operation, with S3's text in the error.
+
+    :param operation: The operation.
+    :type operation: str
+    :param error: The error's class.
+    :type error: type
+    :return: Nothing: the ``with`` statement has no value.
+    :rtype: Iterator
+    """
+    parse = ResponseParser.parse
+
+    def _parse(parser: ResponseParser, response: Dict[str, Any], shape: Any) -> Dict[str, Any]:
+        """In the place of botocore's method."""
+        if shape is not None and shape.name == f"{operation}Output":
+            raise error(SENTINEL)
+        return parse(parser, response, shape)
+
+    with mock.patch.object(ResponseParser, "parse", _parse):
+        yield
 
 
 # --- Downloads ---
@@ -144,13 +194,43 @@ def test_a_409_to_every_download(host: Host, s3: FakeS3) -> None:
     assert not host.builds
 
 
+@pytest.mark.parametrize(
+    "operation, after, header",
+    [
+        ("HeadObject", 1, "Content-Length"),
+        ("HeadObject", 1, "Last-Modified"),
+        ("GetObject", 0, "Content-Length"),
+        ("GetObject", 0, "Content-Range"),
+        ("GetObject", 0, "Last-Modified"),
+        ("GetObject", 2, "Last-Modified"),
+    ],
+)
+def test_a_download_whose_answer_can_not_be_read(
+    host: Host, s3: FakeS3, operation: str, after: int, header: str
+) -> None:
+    """A header of S3's isn't what it should be: a failed download, in one line, without what the header says."""
+    s3.put_image(IMAGE_ID, IMAGE)
+    host.output.write_bytes(OLD_IMAGE)
+    s3.faults.append(Fault(operation, after=after, malformed=header))
+    result = host.run()
+    assert result.exit_code == 1
+    assert f"Couldn't download s3://{s3.bucket}/{IMAGE_KEY} to {host.output}: " in _last_line(result.output)
+    assert SENTINEL not in result.output
+    assert "Traceback" not in result.output
+    assert host.output.read_bytes() == OLD_IMAGE
+    assert host.files == ["slot.qcow2"]
+    assert not host.builds
+
+
 def test_a_download_whose_look_is_not_whole(host: Host, s3: FakeS3) -> None:
     """s3transfer looks for the image itself first. Its answer doesn't say the size: a failed download."""
     s3.put_image(IMAGE_ID, IMAGE)
     s3.faults.append(Fault("HeadObject", after=1, without="Content-Length"))
     result = host.run()
     assert result.exit_code == 1
-    assert _last_line(result.output).endswith(f"to {host.output}: S3's answer has no ContentLength.")
+    assert _last_line(result.output).endswith(
+        f"to {host.output}: S3's answer to HeadObject or GetObject can't be read (KeyError)."
+    )
     assert not host.files
 
 
@@ -427,6 +507,46 @@ def test_an_upload_whose_answer_is_not_whole(host: Host, s3: FakeS3, operation: 
     assert len(s3.uploads) == left
     [error] = [line for line in result.output.splitlines() if "ERROR" in line]
     assert f": S3's answer to {operation} has no {without}." in error
+
+
+@pytest.mark.parametrize(
+    "status, told",
+    [
+        (None, "AWS answered {} with HTTP "),
+        (202, "S3's answer to {} can't be read (ResponseParserError)."),
+        (403, "AWS answered {} with HTTP 403."),
+    ],
+    ids=["200", "202", "403"],
+)
+@pytest.mark.parametrize("operation", ["CreateMultipartUpload", "CompleteMultipartUpload"])
+def test_an_upload_whose_answer_is_garbled(
+    host: Host, s3: FakeS3, operation: str, status: Optional[int], told: str
+) -> None:
+    """S3 answers in a body that isn't XML: a failed upload, in one line, without what the body says."""
+    s3.faults.append(Fault(operation, status=status, garbled=True))
+    result = host.run()
+    assert f": {told.format(operation)}" in _assert_upload_failed(host, s3, result)
+
+
+@pytest.mark.parametrize("error", [KeyError, ResponseParserError, RuntimeError, TypeError, ValueError])
+@pytest.mark.parametrize("operation", ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"])
+def test_an_upload_whose_answer_can_not_be_read(host: Host, s3: FakeS3, operation: str, error: type) -> None:
+    """Whatever botocore can't make sense of in an answer, the host has its image: a failed upload, and exit 0."""
+    with _unreadable(operation, error):
+        result = host.run()
+    line = _assert_upload_failed(host, s3, result)
+    assert error.__name__ in line
+    assert s3.operations().count("AbortMultipartUpload") == (0 if operation == "CreateMultipartUpload" else 1)
+
+
+def test_an_abort_whose_answer_can_not_be_read(host: Host, s3: FakeS3) -> None:
+    """The upload's own error is told as the error, and the abort's as a warning."""
+    s3.faults.append(Fault("UploadPart", status=403, code="AccessDenied"))
+    with _unreadable("AbortMultipartUpload", ValueError):
+        result = host.run()
+    assert "AWS answered UploadPart with HTTP 403 AccessDenied." in _assert_upload_failed(host, s3, result)
+    [warning] = [line for line in result.output.splitlines() if "WARNING" in line]
+    assert warning.endswith(f"{IMAGE_KEY}: S3's answer to AbortMultipartUpload can't be read (ValueError).")
 
 
 @pytest.mark.parametrize("operation", ["CreateMultipartUpload", "UploadPart", "CompleteMultipartUpload"])

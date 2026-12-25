@@ -13,13 +13,14 @@ which denies an image without ``If-None-Match`` and a lock without a condition. 
 import hashlib
 import itertools
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from email.utils import formatdate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import TracebackType
-from typing import Callable, Dict, List, Optional, Tuple, Type
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 from urllib.parse import parse_qs, unquote, urlsplit
 from xml.etree import ElementTree
 
@@ -66,6 +67,8 @@ class Fault:  # pylint: disable=too-many-instance-attributes
     :type code: str
     :param drop: Close the connection without an answer.
     :type drop: bool
+    :param lost: Do what the request asks for, and close the connection without an answer.
+    :type lost: bool
     :param cut: Send only half of an object's bytes, and close the connection.
     :type cut: bool
     :param stall: How long to leave a request's body unread, in seconds.
@@ -74,6 +77,12 @@ class Fault:  # pylint: disable=too-many-instance-attributes
     :type without: str
     :param malformed: A header that has text of another form in that answer.
     :type malformed: str
+    :param value: That text.
+    :type value: str
+    :param extra: A line that the answer has after its headers, whatever the answer is.
+    :type extra: str
+    :param garbled: Answer with a body that is no XML, whatever the answer is.
+    :type garbled: bool
     :param prefix: Only requests for keys that begin with it.
     :type prefix: str
     :param after: How many requests to let through first.
@@ -88,10 +97,14 @@ class Fault:  # pylint: disable=too-many-instance-attributes
     status: Optional[int] = None
     code: str = "InternalError"
     drop: bool = False
+    lost: bool = False
     cut: bool = False
     stall: float = 0
     without: str = ""
     malformed: str = ""
+    value: str = SENTINEL
+    extra: str = ""
+    garbled: bool = False
     prefix: str = ""
     after: int = 0
     times: float = float("inf")
@@ -114,6 +127,26 @@ class Request:
     done: Optional[float] = None
 
 
+class Server(ThreadingHTTPServer):
+    """
+    The server. A client that closes its connection before it has the whole answer is nothing to tell of.
+    """
+
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        """
+        Print the traceback of a mistake in the fake, on stderr.
+
+        :param request: The connection.
+        :type request: Any
+        :param client_address: Its other end.
+        :type client_address: Any
+        """
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            super().handle_error(request, client_address)
+
+
 class FakeS3:  # pylint: disable=too-many-instance-attributes
     """
     The bucket and its server, which runs while the ``with`` block does.
@@ -133,8 +166,7 @@ class FakeS3:  # pylint: disable=too-many-instance-attributes
         self.state = threading.RLock()
         self._ahead = 0.0
         self._ids = itertools.count(1)
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), type("Handler", (Handler,), {"fake": self}))
-        self._server.daemon_threads = True
+        self._server = Server(("127.0.0.1", 0), type("Handler", (Handler,), {"fake": self}))
 
     def __enter__(self) -> "FakeS3":
         """
@@ -328,7 +360,7 @@ class Handler(BaseHTTPRequestHandler):
         :type value: str
         """
         if self.fault is not None and keyword == self.fault.malformed:
-            value = SENTINEL
+            value = self.fault.value
         if self.fault is None or keyword != self.fault.without:
             super().send_header(keyword, value)
 
@@ -363,11 +395,19 @@ class Handler(BaseHTTPRequestHandler):
         :param headers: The headers, with underscores for dashes.
         :type headers: str
         """
+        if self.fault is not None and self.fault.lost:
+            self.close_connection = True
+            return
+        if self.fault is not None and self.fault.garbled:
+            body = f"<{SENTINEL}\n{SENTINEL}".encode()
         self.send_response(status)
         for name, value in headers.items():
             self.send_header(name.replace("_", "-"), value)
         if "Content_Length" not in headers:
             self.send_header("Content-Length", str(len(body)))
+        if self.fault is not None and self.fault.extra:
+            # The last one: what comes after a line that is no header isn't read as headers.
+            self._headers_buffer.append(f"{self.fault.extra}\r\n".encode())
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body[: len(body) // 2] if cut else body)

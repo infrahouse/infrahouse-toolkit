@@ -173,17 +173,19 @@ class Host:
         given = {name: value for name, value in {**defaults, **options}.items() if value is not None}
         return ["runner-slot-image", *(text for name, value in given.items() for text in (f"--{name}", str(value)))]
 
-    def run(self, **options: Any) -> Result:
+    def run(self, debug: bool = False, **options: Any) -> Result:
         """
         Run the command to its end, in this process.
 
+        :param debug: Give ``ih-github`` its ``--debug``.
+        :type debug: bool
         :param options: Options of the command, as :meth:`arguments` takes them.
         :type options: Any
         :return: The result.
         :rtype: Result
         """
         with shortened(), mock.patch.dict(os.environ, self._s3.environment):
-            result = CliRunner().invoke(ih_github, self.arguments(**options))
+            result = CliRunner().invoke(ih_github, [*(["--debug"] if debug else []), *self.arguments(**options)])
         # An exception that isn't the command's exit is a bug, with its own traceback.
         if result.exception is not None and not isinstance(result.exception, SystemExit):
             raise result.exception

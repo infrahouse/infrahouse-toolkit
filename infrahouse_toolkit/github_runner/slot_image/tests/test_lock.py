@@ -209,7 +209,7 @@ def test_a_release_that_s3_does_not_answer_wholly(host: Host, s3: FakeS3, answer
     assert host.output.read_bytes() == IMAGE
     assert s3.objects[IMAGE_KEY].body == IMAGE
     [warning] = [line for line in result.output.splitlines() if "WARNING" in line]
-    assert f"Couldn't release the lock s3://{s3.bucket}/{LOCK_KEY}: an answer of S3's isn't whole (" in warning
+    assert f"Couldn't release the lock s3://{s3.bucket}/{LOCK_KEY}: an answer of S3's can't be read (" in warning
     assert "ERROR" not in result.output
     assert SENTINEL not in result.output
 
@@ -226,6 +226,55 @@ def test_a_look_whose_answer_is_not_whole(host: Host, s3: FakeS3) -> None:
     assert not s3.operations("locks/")
 
 
+@pytest.mark.parametrize("header", ["Content-Length", "Last-Modified"])
+def test_a_look_whose_answer_can_not_be_read(host: Host, s3: FakeS3, header: str) -> None:
+    """A header of S3's isn't what it should be: the same, in one line, without what the header says."""
+    s3.put_image(IMAGE_ID, IMAGE)
+    host.output.write_bytes(OLD_IMAGE)
+    s3.faults.append(Fault("HeadObject", malformed=header))
+    result = host.run()
+    line = _assert_failed(host, result.output, result.exit_code)
+    assert line.endswith(
+        f"Couldn't look for s3://{s3.bucket}/{IMAGE_KEY}: S3's answer to HeadObject can't be read (ValueError)."
+    )
+    assert "Traceback" not in result.output
+    assert result.output.count("Trying again.") == RunnerSlotImage.TRIES - 1
+
+
+def test_a_look_whose_answer_can_not_be_read_once(host: Host, s3: FakeS3) -> None:
+    """The next look gets an answer, and the host downloads the image."""
+    s3.put_image(IMAGE_ID, IMAGE)
+    s3.faults.append(Fault("HeadObject", malformed="Last-Modified", times=1))
+    result = host.run()
+    assert result.exit_code == 0, result.output
+    assert host.output.read_bytes() == IMAGE
+    assert SENTINEL not in result.output
+
+
+def test_a_time_that_botocore_can_not_convert(host: Host, s3: FakeS3) -> None:
+    """For such a time botocore raises a RuntimeError, as it does for credentials, and quotes S3's answer in it."""
+    s3.put_image(IMAGE_ID, IMAGE)
+    host.output.write_bytes(OLD_IMAGE)
+    time_of_day = "9" * 30
+    s3.faults.append(Fault("HeadObject", malformed="Last-Modified", value=time_of_day))
+    result = host.run()
+    line = _assert_failed(host, result.output, result.exit_code)
+    assert line.endswith(f"Couldn't look for s3://{s3.bucket}/{IMAGE_KEY}: RuntimeError.")
+    assert time_of_day not in result.output
+
+
+@pytest.mark.parametrize("operation", ["PutObject", "GetObject"])
+def test_a_lock_whose_answer_is_garbled(host: Host, s3: FakeS3, operation: str) -> None:
+    """S3 refuses a request for the lock in a body that isn't XML: no answer, and never a build."""
+    s3.put(LOCK_KEY, b"another host's")
+    host.output.write_bytes(OLD_IMAGE)
+    s3.faults.append(Fault(operation, prefix="locks/", status=403, garbled=True))
+    result = host.run()
+    line = _assert_failed(host, result.output, result.exit_code)
+    assert f"Couldn't ask for the lock s3://{s3.bucket}/{LOCK_KEY}: " in line
+    assert "Traceback" not in result.output
+
+
 def test_a_lock_whose_answer_is_not_whole(host: Host, s3: FakeS3) -> None:
     """S3 takes the lock and doesn't say its ETag: nobody has it then, and the host builds once its lease is over."""
     s3.faults.append(Fault("PutObject", prefix="locks/", times=1, without="ETag"))
@@ -233,7 +282,7 @@ def test_a_lock_whose_answer_is_not_whole(host: Host, s3: FakeS3) -> None:
     result = host.run()
     assert result.exit_code == 0, result.output
     assert (
-        f"Couldn't ask for the lock s3://{s3.bucket}/{LOCK_KEY}: an answer of S3's isn't whole (KeyError). Trying"
+        f"Couldn't ask for the lock s3://{s3.bucket}/{LOCK_KEY}: an answer of S3's can't be read (KeyError). Trying"
         in (result.output)
     )
     assert len(host.builds) == 1
