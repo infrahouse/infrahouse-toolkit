@@ -81,6 +81,18 @@ def test_waits_as_long_as_the_timeout(host: Host, s3: FakeS3, clock: Clock) -> N
     assert s3.keys("locks/") == [LOCK_KEY]
 
 
+@pytest.mark.usefixtures("clock")
+def test_failures_are_counted_in_a_row(host: Host, s3: FakeS3) -> None:
+    """A try that S3 answered ends the count: a host that waits for long meets more failures than it may in a row."""
+    s3.put(LOCK_KEY, b"another host's")
+    for after in range(0, 2 * RunnerSlotImage.TRIES, 2):
+        s3.faults.append(Fault("PutObject", prefix="locks/", status=500, times=1, after=after))
+    result = host.run(timeout=1)
+    assert result.exit_code == 1
+    assert result.output.count("Trying again.") == RunnerSlotImage.TRIES
+    assert "No other host published" in result.output
+
+
 @pytest.mark.parametrize("fault", [{"status": 500}, {"status": 409, "code": "ConditionalRequestConflict"}, {}])
 def test_a_slow_request_for_the_lock(host: Host, s3: FakeS3, clock: Clock, fault: dict) -> None:
     """The time runs out while S3 answers, whatever the answer: no new try begins, though the lock is free by then."""
