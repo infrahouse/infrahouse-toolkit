@@ -7,10 +7,8 @@
 """
 
 import logging
-import math
 import sys
 from subprocess import CalledProcessError
-from typing import Any, Optional
 
 import click
 from botocore.exceptions import BotoCoreError, ClientError
@@ -24,6 +22,7 @@ from infrahouse_core.registration_token_delivery import (
 from infrahouse_core.registration_token_delivery.receiver import DEFAULT_WAIT_SECONDS
 from requests import RequestException
 
+from infrahouse_toolkit.cli.ih_github.params import FiniteSeconds
 from infrahouse_toolkit.github_runner.exceptions import IHRunnerRegistrationError
 from infrahouse_toolkit.github_runner.registration import RunnerRegistration
 
@@ -36,32 +35,6 @@ DELIVERY_SSM = "ssm"
 DELIVERY_SECRET = "secret"
 #: A registration token the GitHub API issues for the runner group's ``--github-token``.
 DELIVERY_GITHUB = "github"
-
-
-class FiniteSeconds(click.FloatRange):
-    """
-    A number of seconds, zero or more and finite: :class:`click.FloatRange` lets ``nan`` and ``inf`` through.
-    """
-
-    name = "seconds"
-
-    def convert(self, value: Any, param: Optional[click.Parameter], ctx: Optional[click.Context]) -> float:
-        """
-        Convert the value to a float, and fail on ``nan``, ``inf`` and negative numbers.
-
-        :param value: The value.
-        :type value: Any
-        :param param: The parameter.
-        :type param: click.Parameter
-        :param ctx: The context.
-        :type ctx: click.Context
-        :return: The number of seconds.
-        :rtype: float
-        """
-        seconds = super().convert(value, param, ctx)
-        if not math.isfinite(seconds):
-            self.fail(f"{value!r} is not a finite number of seconds.", param, ctx)
-        return seconds
 
 
 @click.command(

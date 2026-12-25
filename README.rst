@@ -896,12 +896,13 @@ As the name suggests, the ``ih-github`` command works with GitHub.
       --help     Show this message and exit.
 
     Commands:
-      backup            infrahouse-github-backup implementation.
-      config-drift-pr   Open or update the drift pull request as the GitHub App.
-      run               Run a command and publish its output to as a comment...
-      runner            Manage self-hosted runners.
-      runner-app-token  Print an installation token of the runner GitHub App.
-      scan              Scan the current directory for dependency...
+      backup             infrahouse-github-backup implementation.
+      config-drift-pr    Open or update the drift pull request as the GitHub App.
+      run                Run a command and publish its output to as a comment...
+      runner             Manage self-hosted runners.
+      runner-app-token   Print an installation token of the runner GitHub App.
+      runner-slot-image  Get a runnerd host its slot image.
+      scan               Scan the current directory for dependency...
 
 
 The ``ih-github run`` command can run a command and publish its output as a command in a pull request.
@@ -1033,6 +1034,51 @@ answers, and exit 1.
     <the installation token>
 
 See ``ih-github runner-app-token --help``.
+
+The ``ih-github runner-slot-image`` command gets a runnerd host its slot image, the disk of a built VM that the host
+makes its VMs from. Every host of a pool needs the same image. Building it takes about 4 minutes and downloading it 17
+seconds, so the hosts share it through the pool's S3 bucket: if the image is there, the host downloads it. If it isn't,
+the one host that gets the image's lock, an object in the bucket too, builds it with runnerd's ``slot-image`` and
+uploads it. The others wait, and start their downloads within seconds of the upload's end. If the host that builds
+dies, one of the others takes the lock over after its lease, 60 seconds, and builds.
+
+.. code-block:: bash
+
+    $ ih-github runner-slot-image --bucket example-pool-runnerd --region us-west-1 \
+        --config /root/runnerd/image.json \
+        --output /var/snap/multipass/common/slot-cache/slot.qcow2
+
+It runs as root, because ``slot-image`` needs that, with ``/usr/bin/python3`` for runnerd. The image is
+``images/<ID>.qcow2`` in the bucket, and its lock ``locks/<ID>``, with the ID that runnerd's ``slot-image-id`` prints for
+the config. The host's role needs, and nothing more:
+
+* ``s3:ListBucket`` on the bucket: without it S3 answers 403, not 404, for an image that isn't there, and the command
+  fails;
+* ``s3:GetObject``, ``s3:PutObject`` and ``s3:AbortMultipartUpload`` on ``images/*``;
+* ``s3:GetObject``, ``s3:PutObject`` and ``s3:DeleteObject`` on ``locks/*``.
+
+The bucket's policy should refuse, to everybody, an image that is finished without ``If-None-Match``, a lock that is
+written without ``If-None-Match`` or ``If-Match``, and a lock that is deleted without ``If-Match``. It must let
+``CreateMultipartUpload`` and ``UploadPart`` on ``images/*`` through without a condition: of a multipart upload only the
+end, ``CompleteMultipartUpload``, has one.
+
+It exits 0 when the output is the image. That another host published first, that the upload failed, or that the lock was
+lost doesn't change that, and is in the log. It exits 1, with one line that says what failed, when the host has no
+image, and then an output that was there before is untouched. It never builds because S3 gave an error. SIGTERM and
+Ctrl-C end runnerd, abort the upload and release the lock.
+
+Two things need a person:
+
+* An object at the image's key that has no SHA-256 in its metadata, or another one than its bytes have, fails every host
+  that asks for the image, until the bucket's lifecycle expires it. No host can replace or delete it. Delete it, with
+  ``s3:DeleteObject`` on it, and the next host builds the image again.
+* A run that was killed, with SIGKILL for example, leaves files that no later run removes. Its unfinished download,
+  ``<output>.<8 hex digits>.download``, can be as large as the image: remove it when no run of the command is left on the
+  host. If it was building, runnerd goes on, and until that has ended another build on the host fails at once: wait for
+  it, or end it with ``kill -INT -- -<its PID>``. If runnerd was killed too, remove its
+  ``<output>.<8 hex digits>.partial``. The lock needs nothing: it is free again after its lease.
+
+See ``ih-github runner-slot-image --help``.
 
 
 ``ih-plan``: summarize and publish Terraform plan to pull request

@@ -1107,8 +1107,9 @@ def test_help_says_what_stdout_is() -> None:
     """ih-github lists the command, and its --help names the inputs and says what stdout, the logs and a failure are."""
     runner = CliRunner()
 
-    assert "runner-app-token  Print an installation token of the runner GitHub App." in (
-        runner.invoke(ih_github, ["--help"]).output
+    # The width of the names' column depends on the other commands.
+    assert "runner-app-token Print an installation token of the runner GitHub App." in " ".join(
+        runner.invoke(ih_github, ["--help"]).output.split()
     )
     result = runner.invoke(ih_github, ["runner-app-token", "--help"])
 
