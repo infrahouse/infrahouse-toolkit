@@ -44,6 +44,10 @@ class IHSlotImageLockBusy(IHSlotImageError):
     """The lock of the image is another host's."""
 
 
+class IHSlotImageOutputError(IHSlotImageError):
+    """The image's file would take the place of a file that runnerd needs."""
+
+
 class IHSlotImageRunnerdError(IHSlotImageError):
     """runnerd didn't name the image or didn't build it."""
 

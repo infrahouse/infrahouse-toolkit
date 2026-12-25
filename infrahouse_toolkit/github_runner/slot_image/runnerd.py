@@ -12,7 +12,10 @@ from contextlib import suppress
 from logging import getLogger
 from typing import Dict, List, Optional
 
-from infrahouse_toolkit.github_runner.exceptions import IHSlotImageRunnerdError
+from infrahouse_toolkit.github_runner.exceptions import (
+    IHSlotImageOutputError,
+    IHSlotImageRunnerdError,
+)
 from infrahouse_toolkit.github_runner.slot_image.stop import StopSignals
 
 LOG = getLogger(__name__)
@@ -81,6 +84,21 @@ class Runnerd:
         if not os.path.isfile(output):
             raise IHSlotImageRunnerdError(f"runnerd's slot-image exited 0, but there is no file {output}.")
 
+    def check_apart(self, output: str) -> None:
+        """
+        Check that the image needn't take the place of a file that runnerd needs: its config or its script. runnerd's
+        ``slot-image`` refuses such an output too, but a host that downloads its image never runs it.
+
+        :param output: The image's file.
+        :type output: str
+        :raises IHSlotImageOutputError: If the output is one of them, under the same name or another one.
+        """
+        for what, path in (("config", self._config), ("script", self._script)):
+            if self._is_same_file(path, output):
+                raise IHSlotImageOutputError(
+                    f"The image can't be made at {output}: that is runnerd's {what}, {path}. It needs its own file."
+                )
+
     def image_id(self) -> str:
         """
         Ask for the ID of the image that the config asks for.
@@ -118,6 +136,22 @@ class Runnerd:
             process.wait(timeout=self.END_SECONDS)
         self._signal(process, signal.SIGKILL)
         process.wait()
+
+    @staticmethod
+    def _is_same_file(path: str, other: str) -> bool:
+        """
+        :param path: A path.
+        :type path: str
+        :param other: Another one.
+        :type other: str
+        :return: Whether both name one file, there or not: the same path, a link, or another way to write it.
+        :rtype: bool
+        """
+        try:
+            return os.path.samefile(path, other)
+        except OSError:
+            # One of them isn't there. The paths can still lead to the same place.
+            return os.path.realpath(path) == os.path.realpath(other)
 
     def _run(self, command: str, *arguments: str, stdout: Optional[int] = None, seconds: float = float("inf")) -> bytes:
         """

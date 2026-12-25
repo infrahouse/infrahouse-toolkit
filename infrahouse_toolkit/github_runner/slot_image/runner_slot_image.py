@@ -153,6 +153,7 @@ class RunnerSlotImage:  # pylint: disable=too-few-public-methods,too-many-instan
         :raises IHSlotImageError: If the host has no image.
         :raises SystemExit: If a signal asked for a stop.
         """
+        self._runnerd.check_apart(self._output)
         with self._step("asked for the ID"):
             image_id = self._runnerd.image_id()
         LOG.info("Looking for the slot image %s.", self._bucket.image_url(image_id))
