@@ -5,11 +5,14 @@ Tests for ``ih-github runner-slot-image`` (SEC-94): downloads and uploads that g
 import errno
 import hashlib
 import os
+from pathlib import Path
 from typing import Any, Dict
 from unittest import mock
 
 import pytest
 
+from infrahouse_toolkit.github_runner.slot_image.bucket import SlotImageBucket
+from infrahouse_toolkit.github_runner.slot_image.stop import StopSignals
 from infrahouse_toolkit.github_runner.slot_image.tests.conftest import (
     IMAGE,
     IMAGE_ID,
@@ -197,6 +200,21 @@ def test_an_upload_that_fails_once(host: Host, s3, operation: str):
     result = host.run()
     assert result.exit_code == 0, result.output
     assert s3.objects[IMAGE_KEY].body == IMAGE
+
+
+def test_a_part_that_stands_still(s3, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The time to wait for a connection isn't the limit of a part that stands still: it goes on, and is sent once."""
+    for name, value in s3.environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(SlotImageBucket, "CONNECT_SECONDS", 0.2)
+    # More than the buffers between the two ends hold, so the client can't write on while nobody reads.
+    image = os.urandom(SlotImageBucket.PART_SIZE)
+    path = tmp_path / "slot.qcow2"
+    path.write_bytes(image)
+    s3.faults.append(Fault("UploadPart", stall=1.5, times=1))
+    assert SlotImageBucket(s3.bucket, "us-west-1", StopSignals()).upload(IMAGE_ID, str(path)) is True
+    assert s3.operations("images/").count("UploadPart") == 1
+    assert s3.objects[IMAGE_KEY].body == image
 
 
 def test_a_409_at_the_end_of_an_upload(host: Host, s3):

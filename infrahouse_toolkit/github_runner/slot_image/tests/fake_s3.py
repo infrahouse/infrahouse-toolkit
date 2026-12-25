@@ -57,6 +57,7 @@ class Fault:  # pylint: disable=too-many-instance-attributes
     :param code: The answer's error code.
     :param drop: Close the connection without an answer.
     :param cut: Send only half of an object's bytes, and close the connection.
+    :param stall: How long to leave a request's body unread, in seconds.
     :param prefix: Only requests for keys that begin with it.
     :param after: How many requests to let through first.
     :param times: How many requests to spoil.
@@ -69,6 +70,7 @@ class Fault:  # pylint: disable=too-many-instance-attributes
     code: str = "InternalError"
     drop: bool = False
     cut: bool = False
+    stall: float = 0
     prefix: str = ""
     after: int = 0
     times: float = float("inf")
@@ -294,12 +296,19 @@ class Handler(BaseHTTPRequestHandler):
             self._answer(200, stored.body, cut, **headers)
 
     def _handle(self) -> None:
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         operation, key, query = self._parse()
         fake = self.fake
         with fake.state:
             fake.requests.append(Request(operation, key, dict(self.headers), time.monotonic()))
         fault = self._fault(operation, key)
+        if fault is not None:
+            time.sleep(fault.stall)
+        size = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(size)
+        if len(body) < size:
+            # The client gave up in the middle of the body.
+            self.close_connection = True
+            return
         if fault is not None and fault.then is not None:
             fault.then()
         with fake.state:

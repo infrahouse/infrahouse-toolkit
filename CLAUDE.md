@@ -251,15 +251,17 @@ Entry points are registered in `setup.py` `console_scripts`.
   build: a refusal ends the run, a failure of S3's own or a missing answer (`IHSlotImageBucketUnanswered`) does after
   3 tries in a row, a 409 never does. `SlotImageBucket.lock()` turns core's errors into these: before the block they
   are raised, after it they are warnings. The upload sends its own parts, since boto3's `upload_file` takes no
-  `IfNoneMatch`: the condition is on `CompleteMultipartUpload` and the SHA-256 in the metadata. Of S3's answers a
-  message has the HTTP status and a one-word error code, never text. `StopSignals`: SIGTERM and SIGINT only set an
-  attribute, and the work calls `check()` between its steps, so an upload's ID and a taken lock are never lost to an
-  exception from a handler; `check()` raises `SystemExit`, which botocore doesn't retry as it does an `Exception` from
-  a part's body. s3transfer is the opposite: its callback raises an `Exception`. `Runnerd` runs `/usr/bin/python3` in
-  its own session with an environment made from scratch, and ends it with SIGINT (runnerd then removes its unfinished
-  file; SIGTERM kills it at once), then SIGKILL. Tests (`slot_image/tests/`): `fake_s3.py`, an HTTP server on
-  localhost with the bucket's policy, faults and a clock the test moves, so that several processes share one bucket;
-  `fake_runnerd.py`; `Host.run()` in the test's process, `Host.start()` in its own
+  `IfNoneMatch`: the condition is on `CompleteMultipartUpload` and the SHA-256 in the metadata. Parts, up and down, go
+  through a client of their own (`_transfers`): urllib3 takes `connect_timeout` as the limit of each write of a
+  request's body too, so with a short one a part that stands still for a moment on a slow uplink fails. Of S3's
+  answers a message has the HTTP status and a one-word error code, never text. `StopSignals`: SIGTERM and SIGINT only
+  set an attribute, and the work calls `check()` between its steps, so an upload's ID and a taken lock are never lost
+  to an exception from a handler; `check()` raises `SystemExit`, which botocore doesn't retry as it does an
+  `Exception` from a part's body. s3transfer is the opposite: its callback raises an `Exception`. `Runnerd` runs
+  `/usr/bin/python3` in its own session with an environment made from scratch, and ends it with SIGINT (runnerd then
+  removes its unfinished file; SIGTERM kills it at once), then SIGKILL. Tests (`slot_image/tests/`): `fake_s3.py`, an
+  HTTP server on localhost with the bucket's policy, faults and a clock the test moves, so that several processes
+  share one bucket; `fake_runnerd.py`; `Host.run()` in the test's process, `Host.start()` in its own
 - `infrahouse_toolkit/config_drift/` — `ConfigDriftPullRequest`, behind `ih-github config-drift-pr` (IH-215): opens
   an environment's drift pull request, or pushes an empty commit to the open one, as the GitHub App
   `infrahouse-config-drift`, so that CI plans it (GitHub starts no workflow for what a job's `GITHUB_TOKEN` pushes).

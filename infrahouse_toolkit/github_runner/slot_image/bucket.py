@@ -117,6 +117,11 @@ class SlotImageBucket:
     PART_SIZE = 16 * 1024 * 1024
     #: How many parts are under way at once.
     PARALLEL_PARTS = 16
+    #: How long to wait for a connection, in seconds, with a request that isn't a transfer.
+    CONNECT_SECONDS = 5
+    #: How long an answer may take, and how long a transfer may stand still, in seconds. A stop waits for that too: a
+    #: write that is under way isn't interrupted.
+    STILL_SECONDS = 30
     #: How often an upload is begun, if S3 answers its end with 409.
     UPLOAD_ATTEMPTS = 3
     #: How much of a file is read at once, to hash it.
@@ -150,7 +155,7 @@ class SlotImageBucket:
             raise IHSlotImageDownloadError(f"{url} has no SHA-256 in its metadata to compare a download with.")
         try:
             with StagedFile(output) as staged:
-                self._client.download_fileobj(
+                self._transfers.download_fileobj(
                     self._bucket,
                     self._image_key(image.image_id),
                     staged.file,
@@ -277,19 +282,11 @@ class SlotImageBucket:
     @cached_property
     def _client(self) -> BaseClient:
         """
-        :return: The S3 client of the looks and the transfers.
+        :return: The S3 client of every request but the transfers.
         :rtype: BaseClient
         :raises BotoCoreError: If botocore can't use its configuration, such as an AWS profile that doesn't exist.
         """
-        return self._session.client(
-            "s3",
-            config=Config(
-                connect_timeout=5,
-                read_timeout=30,
-                retries={"mode": "standard", "total_max_attempts": 4},
-                max_pool_connections=self.PARALLEL_PARTS,
-            ),
-        )
+        return self._new_client(self.CONNECT_SECONDS)
 
     @cached_property
     def _session(self) -> Session:
@@ -299,6 +296,19 @@ class SlotImageBucket:
         :raises BotoCoreError: If botocore can't use its configuration.
         """
         return Session(region_name=self._region)
+
+    @cached_property
+    def _transfers(self) -> BaseClient:
+        """
+        urllib3 takes the time to wait for a connection as the limit of each write of a request's body too. With a short
+        one, a part that stands still for a moment, as parts that share a slow uplink do, would be sent from its
+        beginning again, and fail for good after a few times.
+
+        :return: The S3 client that parts go through, up and down.
+        :rtype: BaseClient
+        :raises BotoCoreError: If botocore can't use its configuration.
+        """
+        return self._new_client(self.STILL_SECONDS)
 
     # --- Private methods ---
 
@@ -366,6 +376,24 @@ class SlotImageBucket:
         """
         return f"images/{image_id}.qcow2"
 
+    def _new_client(self, connect_seconds: float) -> BaseClient:
+        """
+        :param connect_seconds: How long to wait for a connection, and for each write of a request's body.
+        :type connect_seconds: float
+        :return: A new S3 client.
+        :rtype: BaseClient
+        :raises BotoCoreError: If botocore can't use its configuration.
+        """
+        return self._session.client(
+            "s3",
+            config=Config(
+                connect_timeout=connect_seconds,
+                read_timeout=self.STILL_SECONDS,
+                retries={"mode": "standard", "total_max_attempts": 4},
+                max_pool_connections=self.PARALLEL_PARTS,
+            ),
+        )
+
     def _publish(self, image: io.BufferedReader, image_id: str) -> bool:
         """
         Upload the image, and again if S3 answers the end of the upload with 409.
@@ -410,7 +438,7 @@ class SlotImageBucket:
         """
         self._stop.check()
         content = os.pread(image.fileno(), self.PART_SIZE, (number - 1) * self.PART_SIZE)
-        answer = self._client.upload_part(
+        answer = self._transfers.upload_part(
             Bucket=self._bucket,
             Key=key,
             UploadId=upload_id,
