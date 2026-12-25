@@ -407,7 +407,7 @@ class SlotImageBucket:
         :type image: StoredImage
         :param output: The file.
         :type output: str
-        :raises IHSlotImageDownloadError: If what came isn't the image.
+        :raises IHSlotImageDownloadError: If what came isn't the image, or isn't where it was downloaded to any more.
         :raises OSError: If the disk fails. Whatever else :data:`DOWNLOAD_ERRORS` has is raised as it is too.
         :raises SystemExit: If a signal asked for a stop.
         """
@@ -433,6 +433,9 @@ class SlotImageBucket:
                     f"What was downloaded from {self.image_url(image.image_id)} isn't the image: its SHA-256 is"
                     f" {sha256}, and the one stored with the image is {image.sha256}."
                 )
+            staged.sync()
+            # The last moment at which a stop leaves an older output as it is.
+            self._stop.check()
             staged.publish()
 
     @staticmethod
