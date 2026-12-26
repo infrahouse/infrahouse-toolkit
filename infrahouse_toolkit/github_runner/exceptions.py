@@ -3,6 +3,7 @@ GitHub Actions runner exceptions.
 """
 
 from infrahouse_toolkit.exceptions import IHException
+from infrahouse_toolkit.github_runner.runnerd_host.text import TerminalText
 
 
 class IHRunnerHealthCheckError(IHException):
@@ -11,6 +12,50 @@ class IHRunnerHealthCheckError(IHException):
 
 class IHRunnerRegistrationError(IHException):
     """The runner couldn't be registered. The message never holds the registration token."""
+
+
+class IHRunnerdHostError(IHException):
+    """
+    A runnerd host couldn't be set up. The message is one line of ASCII, whatever it quotes.
+
+    :param message: What went wrong.
+    :type message: str
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(TerminalText.one_line(message))
+
+
+class IHRunnerdHostBusy(IHRunnerdHostError):
+    """Another run is at work on the host, or a command that a run which was killed has left."""
+
+
+class IHRunnerdHostCommandError(IHRunnerdHostError):
+    """A command couldn't be run, failed, or printed what nobody expects of it."""
+
+
+class IHRunnerdHostCommandTimeout(IHRunnerdHostCommandError):
+    """A command took longer than it may, and was ended."""
+
+
+class IHRunnerdHostNotStarted(IHRunnerdHostError):
+    """runnerd isn't started: it is stopping, or the host lacks a slot."""
+
+
+class IHRunnerdHostRefused(IHRunnerdHostError):
+    """The host's image has runnerd, and not every slot that the settings ask for."""
+
+
+class IHRunnerdHostSettingsError(IHRunnerdHostError):
+    """The settings file can't be read, or lacks a key, or has a wrong value."""
+
+
+class IHRunnerdHostStepError(IHRunnerdHostError):
+    """A step failed. The message says which one, after how long, and why."""
+
+
+class IHRunnerdHostUnknown(IHRunnerdHostError):
+    """A look at the host failed, so the host's state isn't known."""
 
 
 class IHSlotImageError(IHException):
