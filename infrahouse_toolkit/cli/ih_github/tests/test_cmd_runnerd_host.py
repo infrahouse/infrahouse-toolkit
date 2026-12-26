@@ -3,6 +3,7 @@ Tests for ``ih-github runnerd-host`` (SEC-94): its options, its exit codes and i
 ``infrahouse_toolkit/github_runner/runnerd_host/tests``, and on Ubuntu with systemd in ``tests/runnerd_host``.
 """
 
+import inspect
 import json
 import os
 import re
@@ -46,8 +47,10 @@ def _invoke(*arguments: Any) -> Result:
     :param arguments: Its arguments.
     :return: The result.
     """
+    # Click 8.1 mixes stderr into stdout unless mix_stderr=False; click 8.2 removed the argument and keeps them apart.
+    split = {"mix_stderr": False} if "mix_stderr" in inspect.signature(CliRunner.__init__).parameters else {}
     words: List[str] = [str(argument) for argument in arguments]
-    return CliRunner().invoke(ih_github, ["runnerd-host", *words])
+    return CliRunner(**split).invoke(ih_github, ["runnerd-host", *words])
 
 
 def test_defaults() -> None:
