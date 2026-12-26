@@ -156,14 +156,15 @@ def test_text_that_a_shell_would_read(tmp_path: Path) -> None:
         (b"\xef\xbb\xbf{}", "isn't JSON"),
         (b'{"slots": NaN}', "isn't JSON"),
         (b'{"slots": -Infinity}', "isn't JSON"),
-        (b'{"slots": ' + b"9" * 5000 + b"}", "isn't JSON"),
+        # Those that are long have a name: a test's name is a line of the log, and CI takes minutes for one of 1 MB.
+        pytest.param(b'{"slots": ' + b"9" * 5000 + b"}", "isn't JSON", id="a number of 5000 digits"),
         (b"null", "must have one JSON object, not None"),
         (b"[]", "must have one JSON object, not \\[\\]"),
         (b'"text"', "must have one JSON object"),
-        (b"[" * 100_000 + b"]" * 100_000, "is nested too deep"),
-        (b'{"a": ' + b"[" * 100_000 + b"]" * 100_000 + b"}", "is nested too deep"),
-        (b'{"a": ' + b"[" * 50 + b"]" * 50 + b"}", "is nested too deep"),
-        (b'{"a": "' + b"x" * 1024 * 1024 + b'"}', "is larger than 1048576 bytes"),
+        pytest.param(b"[" * 100_000 + b"]" * 100_000, "is nested too deep", id="100000 levels"),
+        pytest.param(b'{"a": ' + b"[" * 100_000 + b"]" * 100_000 + b"}", "is nested too deep", id="100001 levels"),
+        pytest.param(b'{"a": ' + b"[" * 50 + b"]" * 50 + b"}", "is nested too deep", id="51 levels"),
+        pytest.param(b'{"a": "' + b"x" * 1024 * 1024 + b'"}', "is larger than 1048576 bytes", id="over 1 MB"),
     ],
 )
 def test_a_file_that_isnt_settings(content: bytes, why: str, tmp_path: Path) -> None:

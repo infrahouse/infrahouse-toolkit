@@ -88,7 +88,7 @@ def test_a_unit_that_isnt_installed(host: FakeHost) -> None:
         SHOWN.replace("1234567890", ""),
         SHOWN.replace("1234567890", "n/a"),
         SHOWN.replace("1234567890", "\u0661"),
-        SHOWN.replace("1234567890", "9" * 5000),
+        pytest.param(SHOWN.replace("1234567890", "9" * 5000), id="a time of 5000 digits"),
         SHOWN.replace("NeedDaemonReload=no", "NeedDaemonReload=perhaps"),
         SHOWN.replace("LoadState=loaded", "LoadState="),
         SHOWN.replace("UnitFileState=enabled\n", ""),

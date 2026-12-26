@@ -21,10 +21,11 @@ SPINNER = rb" \b/\b-\b\\\b|\b ".replace(rb"\b", b"\x08").replace(rb"\\", b"\\")
         (b"\x1b[31mred\x1b[0m and \x1b[1;32mgreen\x1b[m\n", ["red and green"]),
         (b"\x1b]0;a title\x07text\x1b[?25h\n", ["text"]),
         ("caf\u00e9 \u2713\tend\x00\x1b\n".encode(), ["caf?? ???\tend??"]),
-        (
+        pytest.param(
             ERASE + b"Creating a-1 in zone1 " + SPINNER * 500 + ERASE + b"\rRetrieving image: 0%\rRetrieving image: 99%"
             + ERASE + b"launch failed: no\nat all\r\n",
             ["launch failed: no", "at all"],
+            id="what Multipass prints of a launch that fails",
         ),
     ],
 )  # fmt: skip
