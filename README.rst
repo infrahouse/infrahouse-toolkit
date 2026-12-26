@@ -902,6 +902,7 @@ As the name suggests, the ``ih-github`` command works with GitHub.
       runner             Manage self-hosted runners.
       runner-app-token   Print an installation token of the runner GitHub App.
       runner-slot-image  Get a runnerd host its slot image.
+      runnerd-host       Set a runnerd host up: its slots, then runnerd.
       scan               Scan the current directory for dependency...
 
 
@@ -1079,6 +1080,25 @@ Two things need a person:
   ``<output>.<8 hex digits>.partial``. The lock needs nothing: it is free again after its lease.
 
 See ``ih-github runner-slot-image --help``.
+
+The ``ih-github runnerd-host`` command makes an Ubuntu 24.04 host one that runs runnerd. It installs Multipass and
+runnerd, loads the slots' firewall rules, gets the pool's slot image, makes the slots, and starts runnerd. A host whose
+image came with its slots gets only runnerd's config before the start.
+
+.. code-block:: bash
+
+    $ ih-github runnerd-host --settings /etc/runnerd/host.json
+
+Puppet runs it as root, and a person can. It goes by what the host has: a run with nothing to do changes nothing, and
+one after a run that failed goes on from the step that failed. ``--no-start`` leaves runnerd's start out. The settings
+are one JSON object, mostly the keys of the host's ``runnerd`` fact; the command's page in the documentation has each
+of them.
+
+It starts runnerd only if every slot is there with its snapshot. It never restarts or stops runnerd, and once runnerd
+has started on a host, it never makes the slots again. It exits 1, with a last line that says why, when a step fails,
+when a slot is gone since runnerd has started, when runnerd is stopping, and when systemd or Multipass doesn't answer.
+
+See ``ih-github runnerd-host --help``.
 
 
 ``ih-plan``: summarize and publish Terraform plan to pull request

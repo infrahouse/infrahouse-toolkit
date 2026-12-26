@@ -35,6 +35,7 @@ pytest -xvvs infrahouse_toolkit/cli/ih_ec2/cmd_list/ -k "test_my_func"    # Sing
 make dist                       # Build wheel + sdist
 make package-standalone         # Build the standalone .deb, the released package, into dist/
 make package-smoke-test         # Install dist/*.deb on a clean ubuntu:noble and smoke-test it
+make test-runnerd-host          # Set runnerd hosts up in privileged containers, with dist/*.deb (needs Docker)
 make package-macos              # Build the macOS arm64 tarball for Homebrew into dist/ (arm64 Mac, pinned uv)
 make package-macos-smoke-test   # Unpack dist/*-macos-arm64.tar.gz as Homebrew would and smoke-test it
 make homebrew-test              # Run publish-homebrew's scripts against a local tap, gh and the token stubbed
@@ -82,7 +83,7 @@ Entry points are registered in `setup.py` `console_scripts`.
 | `ih-certbot` | Bundled certbot wrapper |
 | `ih-ec2` | EC2 instance management; Session Manager shells and tunnels, SSM Run Command |
 | `ih-elastic` | Elasticsearch cluster operations |
-| `ih-github` | GitHub: runners, CI/CD; the drift pull request; a runnerd host's token and its slot image |
+| `ih-github` | GitHub: runners, CI/CD; the drift pull request; a runnerd host's setup, its token and its slot image |
 | `ih-mysql` | MySQL/Percona cluster bootstrap |
 | `ih-openvpn` | OpenVPN certificate management |
 | `ih-plan` | Terraform plan helpers; `has-changes` says whether a saved plan has changes |
@@ -290,6 +291,29 @@ Entry points are registered in `setup.py` `console_scripts`.
   - Tests (`slot_image/tests/`): `fake_s3.py`, an HTTP server on localhost with the bucket's policy, faults and a clock
     the test moves, so that several processes share one bucket; `fake_runnerd.py`; `Host.run()` in the test's process,
     `Host.start()` in its own; `test_wait.py` puts a clock of its own in the place of the command's
+- `infrahouse_toolkit/github_runner/runnerd_host/` — `RunnerdHost`, behind `ih-github runnerd-host` (SEC-94): makes a
+  runnerd host's slots, unless its image came with them, and starts runnerd. The command's page has what it finds and
+  does, the settings (puppet-code writes them) and the files. `_look()` decides, `_plan()` lists the steps,
+  `HostSteps` has them
+  - Three rules hold everywhere. A look that fails is an `IHRunnerdHostError`, never "not there": `UnitLook` and
+    `Multipass.lacking()` take only the output that they expect. Nothing restarts, reloads or stops runnerd's unit, the
+    rules' unit or multipassd. runnerd is started in one place, `HostSteps._start()`, which looks for the slots itself
+    and starts with `--job-mode=fail`: a start that waits for a stop's end would skip the look
+  - A `Step` goes by what it makes: `is_made` is asked before it and after it. One that leaves nothing to see (the
+    names' check) writes a record of what it holds for. Never go by a marker alone. `/var/lib/runnerd-host` says that
+    the clone is the host's own: without it, a clone and a missing slot are an image that was built wrong, and refused
+  - Once the unit is enabled, runnerd has started here, and nothing makes the slots again. The start and the enabling
+    are one `uninterrupted()` block
+  - A new step needs a limit, and the page's longest run, which a test adds up, changes with it. The launch hook ends a
+    host after 1800 seconds
+  - `HostCommands` runs everything: full path, no shell, an environment of its own, pipes (the Multipass snap reads
+    nothing from a file, and what it writes to one is lost), a session that is ended with SIGTERM, then SIGKILL. The
+    commands inherit the lock's descriptor, so what a killed run leaves keeps other runs out. `TerminalText` is what a
+    command printed as a terminal would end up showing it, in ASCII, in bounded memory
+  - The slot image's step runs `ih-github runner-slot-image` as a command, so there is one implementation of it
+  - Tests: `runnerd_host/tests/` with `FakeHost`, the decision as a table that has to have every combination; and
+    `tests/runnerd_host/`, containers with systemd and the package from `dist/` (`make test-runnerd-host`,
+    packaging/README.md, "Container tests")
 - `infrahouse_toolkit/config_drift/` — `ConfigDriftPullRequest`, behind `ih-github config-drift-pr` (IH-215): opens
   an environment's drift pull request, or pushes an empty commit to the open one, as the GitHub App
   `infrahouse-config-drift`, so that CI plans it (GitHub starts no workflow for what a job's `GITHUB_TOKEN` pushes).
