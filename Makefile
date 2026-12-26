@@ -205,6 +205,13 @@ test-integration: $(INTEGRATION_VENV)/.installed ## run the integration test in 
 		$(if $(TOOLKIT_VERSION),--toolkit-version=$(TOOLKIT_VERSION)) \
 		tests/integration
 
+# The container tests of `ih-github runnerd-host`; see "Container tests" in packaging/README.md. They install the
+# package from dist/ (make package-standalone), and need Docker, whose containers may be privileged: systemd runs in
+# them.
+.PHONY: test-runnerd-host
+test-runnerd-host: ## Set runnerd hosts up in privileged containers, with the package from dist/ (needs Docker)
+	python -m pytest -vv tests/runnerd_host
+
 .PHONY: tox
 tox: ## run tests across Python 3.11 - 3.14 with tox
 	tox

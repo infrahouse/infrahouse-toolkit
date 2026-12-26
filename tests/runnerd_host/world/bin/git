@@ -1,0 +1,31 @@
+#!/bin/bash
+# Stand-in for git, with one repository: runnerd's. A clone has the commits in /world/commits, and is at the last one.
+set -euo pipefail
+. /world/bin/lib.sh
+
+# As git does: it keeps its settings there.
+[ "${HOME:-}" = /root ] || { echo 'fatal: $HOME not set' >&2; exit 128; }
+
+case "$*" in
+  "clone --quiet https://github.com/infrahouse/runnerd.git "*)
+    action "git $*"
+    clone=${*: -1}
+    cp -r /world/runnerd "$clone"
+    mkdir "$clone/.git"
+    cp /world/commits "$clone/.git/commits"
+    tail -1 /world/commits > "$clone/.git/HEAD"
+    ;;
+  "-C "*" checkout --quiet --detach "*)
+    action "git $*"
+    grep -qx "${*: -1}" "$2/.git/commits" || { echo "fatal: unable to read tree (${*: -1})" >&2; exit 128; }
+    [ -e /world/checkout-does-nothing ] || echo "${*: -1}" > "$2/.git/HEAD"
+    ;;
+  "-C "*" rev-parse HEAD")
+    question "git $*"
+    cat "$2/.git/HEAD"
+    ;;
+  *)
+    echo "stand-in: git $*: unknown" >&2
+    exit 2
+    ;;
+esac

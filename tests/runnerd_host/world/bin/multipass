@@ -1,0 +1,34 @@
+#!/bin/bash
+# Stand-in for Multipass's client, for what the toolkit asks it itself. runnerd's stand-in keeps the VMs by itself.
+set -euo pipefail
+. /world/bin/lib.sh
+question "multipass $*"
+[ -e /run/multipassd.socket ] || { echo 'list failed: cannot connect to the multipass socket' >&2; exit 2; }
+# As the snap's client does.
+[ -n "${HOME:-}" ] || { echo 'cannot determine a home directory' >&2; exit 1; }
+[ "$(locale charmap 2> /dev/null)" = UTF-8 ] || echo 'cannot change locale' >&2
+# A file for the snap's input or output arrives empty in the snap, with no error.
+if [ ! -p /dev/stdin ] || [ ! -p /dev/stdout ]; then exit 0; fi
+
+case "$*" in
+  "list")
+    ls /world/vms
+    ;;
+  "list --snapshots --format csv")
+    echo 'Instance,Snapshot,Parent,Comment'
+    for vm in /world/vms/*; do
+      [ ! -e "$vm/clean" ] || echo "${vm##*/},clean,,\"\""
+    done
+    looks=$(($(cat /world/looks) + 1))
+    echo "$looks" > /world/looks
+    # What a test has happen once Multipass has looked, and before the toolkit knows.
+    if [ -e "/world/after-look-$looks" ]; then
+      mv "/world/after-look-$looks" /world/ran
+      bash /world/ran >&2
+    fi
+    ;;
+  *)
+    echo "stand-in: multipass $*: unknown" >&2
+    exit 2
+    ;;
+esac

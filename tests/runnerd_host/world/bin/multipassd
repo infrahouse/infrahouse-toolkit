@@ -1,0 +1,9 @@
+#!/bin/bash
+# Stand-in for Multipass's daemon: it answers once its socket is there, a second after each start.
+rm -f /run/multipassd.socket
+echo "multipassd started" >> /world/daemon
+sleep 1
+touch /run/multipassd.socket
+trap 'rm -f /run/multipassd.socket; exit 0' TERM
+sleep infinity &
+wait

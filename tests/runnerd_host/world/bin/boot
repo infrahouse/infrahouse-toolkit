@@ -1,0 +1,5 @@
+#!/bin/bash
+# The container's first process: systemd, once the container's lifetime is set.
+set -euo pipefail
+sed -i "s/LIFETIME/${LIFETIME:?}/" /etc/systemd/system/lifetime.timer
+exec /usr/lib/systemd/systemd

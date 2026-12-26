@@ -1,0 +1,8 @@
+[Unit]
+Description=Stand-in for S3
+[Service]
+Type=notify
+NotifyAccess=all
+ExecStart=/usr/bin/python3 /world/bin/s3.py
+[Install]
+WantedBy=multi-user.target

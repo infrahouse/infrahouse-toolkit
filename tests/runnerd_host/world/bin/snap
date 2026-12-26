@@ -1,0 +1,51 @@
+#!/bin/bash
+# Stand-in for snapd's client, with Multipass's snap: its files under /snap, and its daemon's unit.
+set -euo pipefail
+. /world/bin/lib.sh
+unit=snap.multipass.multipassd.service
+
+case "$*" in
+  "wait system seed.loaded")
+    action "snap $*"
+    touch /world/seeded
+    ;;
+  "list")
+    question "snap $*"
+    printf '%s\n' 'Name       Version   Rev    Tracking       Publisher    Notes' \
+      'core22     20260101  1748   latest/stable  canonical**  base'
+    [ ! -e /snap/multipass/current ] || {
+      notes=-
+      [ ! -e /world/held ] || notes=held
+      echo "multipass  1.16.1    14535  latest/stable  canonical**  $notes"
+    }
+    ;;
+  "install multipass")
+    [ -e /world/seeded ] || { echo 'error: too early for operation, device not yet seeded' >&2; exit 1; }
+    action "snap $*"
+    mkdir -p /snap/bin /snap/multipass/14535 /var/snap/multipass/common /world/vms
+    ln -sfn 14535 /snap/multipass/current
+    ln -sf /world/bin/multipass /snap/bin/multipass
+    cat > "/etc/systemd/system/$unit" << 'UNIT'
+[Unit]
+Description=Service for snap application multipass.multipassd
+[Service]
+ExecStart=/world/bin/multipassd
+UNIT
+    systemctl daemon-reload
+    systemctl start "$unit"
+    # The real one restarts once by itself, seconds after it has first answered. A timer may be a minute late otherwise.
+    systemd-run --quiet --on-active=8 --timer-property=AccuracySec=100ms systemctl restart "$unit"
+    # Into a pipe, the real one draws its progress too. The check mark is a byte that isn't ASCII.
+    printf 'Download snap "multipass"  10%%\r\033[KDownload snap "multipass"  99%%\r\033[K'
+    echo 'multipass 1.16.1 from Canonical✓ installed'
+    ;;
+  "refresh --hold multipass")
+    action "snap $*"
+    touch /world/held
+    echo 'General refreshes of "multipass" held indefinitely'
+    ;;
+  *)
+    echo "stand-in: snap $*: unknown" >&2
+    exit 2
+    ;;
+esac

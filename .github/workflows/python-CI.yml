@@ -98,6 +98,39 @@ jobs:
         name: "Standalone package"
         uses: ./.github/workflows/standalone-package.yml
 
+    # ih-github runnerd-host on hosts: containers of Ubuntu 24.04 with systemd, on which the package that the job above
+    # built is installed. systemd needs a privileged container. The tests need pytest, and nothing of the toolkit's.
+    runnerd-host:
+        name: "runnerd host in containers"
+        needs: package
+        runs-on: ubuntu-24.04
+        timeout-minutes: 20
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Set up Python
+              uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+              with:
+                  python-version: "3.13"
+
+            - name: Install pytest
+              run: |
+                  python -m pip install --disable-pip-version-check "$(grep -E '^pytest *~=' requirements_dev.txt)"
+
+            - name: Download the standalone package
+              uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+              with:
+                  name: infrahouse-toolkit-noble-amd64
+                  path: dist
+
+            - name: Set the hosts up
+              run: |
+                  make test-runnerd-host
+
     # The macOS arm64 tarball for the Homebrew formula. Its check is "macOS package / macOS arm64".
     macos:
         name: "macOS package"

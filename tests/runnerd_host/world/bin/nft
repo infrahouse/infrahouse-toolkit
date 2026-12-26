@@ -1,0 +1,5 @@
+#!/bin/bash
+# Stand-in for nft: it loads nothing.
+. /world/bin/lib.sh
+action "nft $*"
+cat "${@: -1}" > /dev/null

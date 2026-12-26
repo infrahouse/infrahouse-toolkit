@@ -1,0 +1,13 @@
+# Stand-in for runnerd's unit, with the relations that the real one has.
+[Unit]
+Description=Firewall rules for runnerd's slots
+Before=snap.multipass.multipassd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/runnerd-slot-rules
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=snap.multipass.multipassd.service

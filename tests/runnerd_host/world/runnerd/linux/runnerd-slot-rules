@@ -1,0 +1,5 @@
+#!/bin/bash
+# Stand-in for runnerd's loader of the slots' firewall rules.
+set -euo pipefail
+/usr/sbin/nft -f /etc/runnerd/slots.nft
+/usr/sbin/nft -f /etc/runnerd/slots-bridge-name.nft
