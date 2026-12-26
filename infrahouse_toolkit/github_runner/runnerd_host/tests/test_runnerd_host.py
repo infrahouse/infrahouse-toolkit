@@ -10,6 +10,7 @@ import signal
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
+from unittest import mock
 
 import pytest
 
@@ -19,6 +20,7 @@ from infrahouse_toolkit.github_runner.exceptions import (
     IHRunnerdHostError,
     IHRunnerdHostStepError,
 )
+from infrahouse_toolkit.github_runner.runnerd_host.commands import HostCommands
 from infrahouse_toolkit.github_runner.runnerd_host.runnerd_host import (
     HostState,
     RunnerdHost,
@@ -692,6 +694,14 @@ def test_two_runs_at_once(host: FakeHost, caplog: pytest.LogCaptureFixture) -> N
             host.run()
     assert (host.asked, host.done) == ([], [])
     assert not caplog.messages
+
+
+def test_the_commands_hold_the_lock(host: FakeHost) -> None:
+    """What a killed run leaves at work keeps other runs out: see ``test_the_lock_is_the_commands_too``."""
+    shared: List[int] = []
+    with mock.patch.object(HostCommands, "share", lambda _, descriptor: shared.append(os.fstat(descriptor).st_ino)):
+        host.run()
+    assert shared == [os.stat(host.paths.lock).st_ino]
 
 
 def test_a_user_who_cant_take_the_lock(host: FakeHost) -> None:
