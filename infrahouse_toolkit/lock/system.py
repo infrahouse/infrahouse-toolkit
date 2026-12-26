@@ -39,3 +39,11 @@ class SystemLock(BaseLock):
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         flock(self._f_desc, LOCK_UN)
+
+    def fileno(self) -> int:
+        """
+        :return: The file descriptor that holds the lock, inside the ``with`` block. A child process that inherits it
+            holds the lock too: if this process is killed, the lock lasts until the child has ended.
+        :rtype: int
+        """
+        return self._f_desc.fileno()
