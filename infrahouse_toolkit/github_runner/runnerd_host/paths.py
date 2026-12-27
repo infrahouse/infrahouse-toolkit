@@ -15,6 +15,8 @@ class HostPaths:  # pylint: disable=too-many-instance-attributes
 
     #: runnerd's clone. Its units and its scripts name this directory.
     clone: str = "/root/runnerd"
+    #: dpkg's journal. It has entries, whose names are numbers, while a dpkg works, and after one that was cut off.
+    dpkg_journal: str = "/var/lib/dpkg/updates"
     #: runnerd's configs and the firewall rules of its slots.
     etc: str = "/etc/runnerd"
     #: The slot image. Multipass reads an image only from the snap's own directories.

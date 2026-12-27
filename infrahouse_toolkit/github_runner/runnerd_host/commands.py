@@ -35,6 +35,18 @@ class Answer:
     stdout: str
 
 
+@dataclass(frozen=True)
+class Ending:
+    """
+    What a command gets before SIGTERM, when its time is over or a signal ends the run. Most get nothing.
+    """
+
+    #: How long it has to end by itself, in seconds: what it does mustn't be cut off.
+    grace: float = 0
+    #: What it gets at the beginning of that, alone, without what it has started. None: it isn't told.
+    hint: Optional[signal.Signals] = None
+
+
 class HostCommands:
     """
     Runs the commands, each by its full path, never through a shell, and with an environment made here.
@@ -105,7 +117,7 @@ class HostCommands:
 
         is_answered = False
         try:
-            code = self._run(argv, deadline, {}, _take, stderr.add)
+            code = self._run(argv, deadline, {}, _take, stderr.add, Ending())
             is_answered = code in answers and size <= self.ANSWER_BYTES
         except IHRunnerdHostCommandTimeout as err:
             raise IHRunnerdHostCommandTimeout(f"{err}: {self._end_of(stdout, stderr)}") from err
@@ -120,7 +132,13 @@ class HostCommands:
             raise IHRunnerdHostCommandError(f"{' '.join(argv)} printed {size} bytes, which is no answer")
         return Answer(code, b"".join(answer).decode("utf-8", errors="replace"))
 
-    def do(self, *argv: str, deadline: Deadline, environment: Optional[Mapping[str, str]] = None) -> None:
+    def do(
+        self,
+        *argv: str,
+        deadline: Deadline,
+        environment: Optional[Mapping[str, str]] = None,
+        ending: Ending = Ending(),
+    ) -> None:
         """
         Do something to the host. What the command printed is in the log once it has ended, however it ended.
 
@@ -130,12 +148,14 @@ class HostCommands:
         :type deadline: Deadline
         :param environment: Variables that this command needs besides :attr:`ENVIRONMENT`.
         :type environment: Mapping
+        :param ending: How it is ended before its time.
+        :type ending: Ending
         :raises IHRunnerdHostCommandError: If it can't be run, fails, or takes too long.
         :raises SystemExit: If a signal asked for a stop. The command has ended by then.
         """
         output = TerminalText()
         try:
-            code = self._run(argv, deadline, environment or {}, output.add, None)
+            code = self._run(argv, deadline, environment or {}, output.add, None, ending)
         except IHRunnerdHostCommandTimeout as err:
             raise IHRunnerdHostCommandTimeout(f"{err}: {self._end_of(output)}") from err
         finally:
@@ -153,7 +173,7 @@ class HostCommands:
 
     # --- Private methods ---
 
-    def _end(self, process: subprocess.Popen, selector: selectors.BaseSelector) -> None:
+    def _end(self, process: subprocess.Popen, selector: selectors.BaseSelector, ending: Ending) -> None:
         """
         End a command, and what it started and is still in its session.
 
@@ -161,7 +181,15 @@ class HostCommands:
         :type process: subprocess.Popen
         :param selector: Its output.
         :type selector: selectors.BaseSelector
+        :param ending: What it gets before SIGTERM.
+        :type ending: Ending
         """
+        if ending.grace:
+            LOG.info("Waiting up to %g s for %s to end by itself", ending.grace, process.args[0])
+            if ending.hint is not None:
+                process.send_signal(ending.hint)
+            with suppress(TimeoutError):
+                self._follow(process, selector, Deadline(ending.grace), heedful=False)
         self._signal(process, signal.SIGTERM)
         with suppress(TimeoutError):
             self._follow(process, selector, Deadline(self.END_SECONDS), heedful=False)
@@ -253,6 +281,7 @@ class HostCommands:
         environment: Mapping[str, str],
         stdout: Callable[[bytes], None],
         stderr: Optional[Callable[[bytes], None]],
+        ending: Ending,
     ) -> int:
         """
         Run a command to its end.
@@ -267,6 +296,8 @@ class HostCommands:
         :type stdout: Callable
         :param stderr: Takes what it prints to its stderr. None: ``stdout`` gets that too, in the order it is printed.
         :type stderr: Callable
+        :param ending: How it is ended before its time.
+        :type ending: Ending
         :return: Its exit code, negative for the number of the signal that it died of.
         :rtype: int
         :raises IHRunnerdHostCommandError: If it can't be run, or takes too long. It isn't run at all once the time is
@@ -303,7 +334,7 @@ class HostCommands:
                 raise IHRunnerdHostCommandTimeout(f"{' '.join(argv)} took too long, and was ended") from err
             finally:
                 if process.returncode is None:
-                    self._end(process, selector)
+                    self._end(process, selector, ending)
                 elif process.returncode != 0:
                     # A command that was killed leaves what it started.
                     self._signal(process, signal.SIGKILL)

@@ -24,7 +24,7 @@ from infrahouse_toolkit.github_runner.runnerd_host import (
     multipass,
     runnerd_host,
 )
-from infrahouse_toolkit.github_runner.runnerd_host.commands import HostCommands
+from infrahouse_toolkit.github_runner.runnerd_host.commands import Ending, HostCommands
 from infrahouse_toolkit.github_runner.runnerd_host.configs import RunnerdConfigs
 from infrahouse_toolkit.github_runner.runnerd_host.paths import HostPaths
 from infrahouse_toolkit.github_runner.runnerd_host.runnerd_host import RunnerdHost
@@ -127,6 +127,7 @@ class FakeCommands(HostCommands):
         environment: Mapping[str, str],
         stdout: Callable[[bytes], None],
         stderr: Optional[Callable[[bytes], None]],
+        ending: Ending,
     ) -> int:
         """
         Have the host run a command: see :meth:`HostCommands._run`.
@@ -141,6 +142,8 @@ class FakeCommands(HostCommands):
         :type stdout: Callable
         :param stderr: Takes what it prints when it fails. None if ``stdout`` does.
         :type stderr: Callable
+        :param ending: How it would be ended.
+        :type ending: Ending
         :return: Its exit code.
         :rtype: int
         """
@@ -148,6 +151,7 @@ class FakeCommands(HostCommands):
         deadline.check()
         host = self._host
         host.environments[tuple(argv)] = dict(environment)
+        host.endings[host.short(argv)] = ending
         (host.done if stderr is None else host.asked).append(host.short(argv))
         seconds = next((time for words, time in host.seconds.items() if words in host.short(argv)), 0)
         if seconds >= deadline.left:
@@ -187,6 +191,8 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
         self.asked: List[str] = []
         self.done: List[str] = []
         self.environments: Dict[Tuple[str, ...], Dict[str, str]] = {}
+        #: How each command would be ended before its time, by its words.
+        self.endings: Dict[str, Ending] = {}
         #: What a command that has these words does instead: it exits with that code, and prints that.
         self.faults: Dict[str, Said] = {}
         #: What happens just before a command that has these words. Once.
@@ -195,6 +201,8 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
         self.seconds: Dict[str, float] = {}
         self.snaps: Dict[str, str] = {"core22": "base"}
         self.packages: Set[str] = {"git"}
+        #: Whether somebody else's dpkg is at work: an apt-get then waits until it has ended.
+        self.is_dpkg_at_work = False
         #: The VMs, and whether they have their snapshot.
         self.vms: Dict[str, bool] = {}
         #: The units' ActiveState and UnitFileState. A unit without a file isn't there.
@@ -206,6 +214,7 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
             os.makedirs(os.path.dirname(path), exist_ok=True)
         os.makedirs(os.path.dirname(self.paths.start_record), exist_ok=True)
         os.makedirs(self.paths.units, exist_ok=True)
+        os.makedirs(self.paths.dpkg_journal)
 
     # --- Public properties ---
 
@@ -278,6 +287,11 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
         (clone / ".git/HEAD").write_text(commit)
         for name, content in CLONED.items():
             (clone / name).write_text(content)
+
+    def begin_dpkg(self) -> None:
+        """Have a dpkg begin its work. Unless ``is_dpkg_at_work``, it is cut off right away, and leaves its journal."""
+        for name in ("0000", "0001", "tmp.i"):
+            Path(self.paths.dpkg_journal, name).touch()
 
     def configure(self) -> None:
         """Write runnerd's config for the settings as they are now, as a run does before runnerd's first start."""
@@ -436,15 +450,36 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
 
     def _apt_get(self, arguments: List[str]) -> Said:
         """
-        Install packages.
+        Install packages, or check that some can be. Neither goes past a dpkg that was cut off.
 
         :param arguments: Its arguments.
         :type arguments: list
         :return: Its exit code, and what it prints.
         :rtype: tuple
         """
+        if "update" in arguments:
+            return 0, ""
+        if self.is_dpkg_at_work:
+            self.is_dpkg_at_work = False
+            self._dpkg(["--configure", "-a"])
+        if (Path(self.paths.dpkg_journal) / "0000").exists():
+            return 100, "E: dpkg was interrupted, you must manually run 'dpkg --configure -a' to correct the problem."
         if "install" in arguments:
             self.packages.update(arguments[arguments.index("install") + 1 :])
+        return 0, ""
+
+    def _dpkg(self, arguments: List[str]) -> Said:
+        """
+        Finish what a dpkg has left that was cut off.
+
+        :param arguments: Its arguments.
+        :type arguments: list
+        :return: Its exit code, and what it prints.
+        :rtype: tuple
+        """
+        assert arguments == ["--configure", "-a"]
+        for entry in Path(self.paths.dpkg_journal).iterdir():
+            entry.unlink()
         return 0, ""
 
     def _dpkg_query(self, arguments: List[str]) -> Said:

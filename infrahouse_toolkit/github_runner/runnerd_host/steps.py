@@ -3,7 +3,10 @@ The steps of a runnerd host's setup.
 """
 
 import os
+import signal
 from dataclasses import dataclass
+from functools import partial
+from logging import getLogger
 from typing import Callable, List, Optional
 
 from infrahouse_toolkit.github_runner.exceptions import (
@@ -13,7 +16,7 @@ from infrahouse_toolkit.github_runner.exceptions import (
     IHRunnerdHostNotStarted,
 )
 from infrahouse_toolkit.github_runner.runnerd_host.clone import RunnerdClone
-from infrahouse_toolkit.github_runner.runnerd_host.commands import HostCommands
+from infrahouse_toolkit.github_runner.runnerd_host.commands import Ending, HostCommands
 from infrahouse_toolkit.github_runner.runnerd_host.configs import RunnerdConfigs
 from infrahouse_toolkit.github_runner.runnerd_host.deadline import Deadline
 from infrahouse_toolkit.github_runner.runnerd_host.drain import Drain
@@ -27,7 +30,12 @@ from infrahouse_toolkit.github_runner.runnerd_host.start_record import (
 )
 from infrahouse_toolkit.github_runner.runnerd_host.unit import SYSTEMCTL, SystemdUnit
 
+LOG = getLogger(__name__)
+
 APT_GET = "/usr/bin/apt-get"
+#: A host that has just booted may be upgrading its packages. With these, apt-get waits until that has ended.
+APT_WAITS = ("-o", "DPkg::Lock::Timeout=300")
+DPKG = "/usr/bin/dpkg"
 DPKG_QUERY = "/usr/bin/dpkg-query"
 PYTHON = "/usr/bin/python3"
 
@@ -70,6 +78,8 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
     """
 
     PACKAGES = ("git", "nftables", "qemu-utils")
+    #: How long dpkg may go on when its command is ended, in seconds. The packages take it about four on a new host.
+    DPKG_SECONDS = 60
     #: What the slot image's step may take after its wait, in seconds: the image's ID (60), runnerd's build, which ends
     #: by itself within 3540, and the upload or the download (900).
     IMAGE_SECONDS = 4500
@@ -304,6 +314,23 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
 
         return Step(name, 30, _write, lambda deadline: self._files.has(path, content, 0o644, deadline))
 
+    def _finish_dpkg(self, do: Callable[..., None]) -> None:
+        """
+        Finish what a dpkg has left that was cut off. If none was, this does nothing.
+
+        :param do: Runs a command in the step's time, with the variables that the packages' scripts need.
+        :type do: Callable
+        """
+        try:
+            # No SIGINT: dpkg would die of it.
+            do(DPKG, "--configure", "-a", ending=Ending(self.DPKG_SECONDS))
+        except IHRunnerdHostCommandTimeout:
+            raise
+        except IHRunnerdHostCommandError as err:
+            # It can't finish a package of which it has a half only. It has done the rest then, and the install gets
+            # that package anew.
+            LOG.warning("%s", err)
+
     def _from_clone(self) -> List[tuple]:
         """
         :return: The files that the host has from runnerd's clone: each with its content and its permissions.
@@ -362,15 +389,21 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
         """
         :param deadline: The time it has.
         :type deadline: Deadline
-        :return: Whether the packages are installed.
+        :return: Whether the packages are installed, and no dpkg was cut off. It does more once they are: one that was
+            cut off then has every apt-get on the host refuse to work, and leaves the packages installed.
         :rtype: bool
         """
         # 1 is dpkg-query's code for a package that it doesn't know. Its failures are 2.
         query = (DPKG_QUERY, "--show", "--showformat=${db:Status-Status}")
-        return all(
-            self._commands.ask(*query, package, deadline=deadline, answers=(0, 1)).stdout == "installed"
+        if any(
+            self._commands.ask(*query, package, deadline=deadline, answers=(0, 1)).stdout != "installed"
             for package in self.PACKAGES
-        )
+        ):
+            return False
+        if not any(name.isdigit() for name in os.listdir(self._paths.dpkg_journal)):
+            return True
+        # A dpkg may be at work right now. apt-get waits until it has ended. It exits 100 if one was cut off.
+        return self._commands.ask(APT_GET, *APT_WAITS, "check", deadline=deadline, answers=(0, 100)).code == 0
 
     def _has_rules(self, deadline: Deadline) -> bool:
         """
@@ -421,16 +454,20 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
             # too.
             "NEEDRESTART_SUSPEND": "1",
         }
-        # A host that has just booted may be upgrading its packages.
-        install = (APT_GET, "--yes", "-o", "DPkg::Lock::Timeout=300", "install", *self.PACKAGES)
+        do = partial(self._commands.do, deadline=deadline, environment=environment)
+        # On SIGINT, apt-get lets its dpkg finish what it is at. If none is at work, it ends at once.
+        ending = Ending(self.DPKG_SECONDS, signal.SIGINT)
+        install = partial(do, APT_GET, "--yes", *APT_WAITS, "install", *self.PACKAGES, ending=ending)
         try:
-            self._commands.do(*install, deadline=deadline, environment=environment)
+            install()
         except IHRunnerdHostCommandTimeout:
             raise
         except IHRunnerdHostCommandError:
+            # If a dpkg was cut off, an earlier run's or anybody's, apt-get refuses to work until that is finished.
+            self._finish_dpkg(do)
             # An image comes with lists of packages that are old, or with none.
-            self._commands.do(APT_GET, "update", deadline=deadline, environment=environment)
-            self._commands.do(*install, deadline=deadline, environment=environment)
+            do(APT_GET, "update")
+            install()
 
     def _load_rules(self, deadline: Deadline) -> None:
         """

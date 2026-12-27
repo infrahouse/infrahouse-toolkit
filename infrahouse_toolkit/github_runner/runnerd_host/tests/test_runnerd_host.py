@@ -22,7 +22,7 @@ from infrahouse_toolkit.github_runner.exceptions import (
     IHRunnerdHostError,
     IHRunnerdHostStepError,
 )
-from infrahouse_toolkit.github_runner.runnerd_host.commands import HostCommands
+from infrahouse_toolkit.github_runner.runnerd_host.commands import Ending, HostCommands
 from infrahouse_toolkit.github_runner.runnerd_host.runnerd_host import (
     HostState,
     RunnerdHost,
@@ -48,12 +48,15 @@ FILE_STATES = [
 FILES = ("disabled", "enabled", "masked")
 #: What the start's record can have, by the word that these tests have for it.
 RECORDS = {"none": None, "asked": StartRecord.ASKED, "done": StartRecord.DONE, "seen": StartRecord.SEEN}
+INSTALL = "apt-get --yes -o DPkg::Lock::Timeout=300 install git nftables qemu-utils"
+#: What the packages' step does once that has failed.
+MENDING = ["dpkg --configure -a", "apt-get update", INSTALL]
 #: What a new host does, in this order. The order is runnerd's README's.
 MAKING = [
     "snap wait system seed.loaded",
     "snap install multipass",
     "snap refresh --hold multipass",
-    "apt-get --yes -o DPkg::Lock::Timeout=300 install git nftables qemu-utils",
+    INSTALL,
     "git clone --quiet https://github.com/infrahouse/runnerd.git /root/runnerd.unfinished",
     f"git -C /root/runnerd.unfinished checkout --quiet --detach {COMMIT}",
     "systemctl daemon-reload",
@@ -449,7 +452,8 @@ def test_a_step_that_fails(step: str, host: FakeHost, caplog: pytest.LogCaptureF
     ), said
     began = [message[: -len(": begins")] for message in caplog.messages if message.endswith(": begins")]
     assert began == list(STEPS)[: list(STEPS).index(step) + 1]
-    first = [done for done in host.done if FAILING[step] not in done]
+    # A failed install is followed by a look whether a dpkg was cut off.
+    first = [done for done in host.done if FAILING[step] not in done and done != MENDING[0]]
     assert first == [done for done in [*MAKING, *STARTING] if done in first]
     assert host.units[RUNNERD] == ["inactive", "disabled"]
 
@@ -1313,15 +1317,105 @@ def test_old_lists_of_packages(host: FakeHost) -> None:
 
     host.before["install git"] = _fail_once
     host.run()
-    apt = [done for done in host.done if done.startswith("apt-get")]
-    assert [done.split()[-1] for done in apt] == ["qemu-utils", "update", "qemu-utils"]
+    assert host.done[3:7] == [INSTALL, *MENDING]
+
+
+@pytest.mark.parametrize("packages", [{"git"}, {"git", "nftables", "qemu-utils"}])
+def test_a_dpkg_that_was_cut_off(packages: Set[str], host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """
+    Every apt-get on the host refuses to work after it, Puppet's too. The packages' step finishes it, also when each of
+    its own packages is installed: dpkg does more once they are.
+    """
+    host.packages = packages
+    host.begin_dpkg()
+    assert host.try_to_run(caplog) == (False, "runnerd is started.")
+    assert host.done[3:7] == [INSTALL, *MENDING]
+    assert not os.listdir(host.paths.dpkg_journal)
+    assert host.packages >= {"git", "nftables", "qemu-utils"}
+
+
+def test_a_dpkg_that_cant_be_finished(host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """It refuses a package of which it has a half only, and does the rest. The install then gets that package."""
+    host.begin_dpkg()
+
+    def _half() -> None:
+        """dpkg fails at one package, and has done the rest."""
+        for entry in Path(host.paths.dpkg_journal).iterdir():
+            entry.unlink()
+
+    host.before["dpkg --configure"] = _half
+    host.faults["dpkg --configure"] = 1, "dpkg: error processing package nftables (--configure)"
+    assert host.try_to_run(caplog) == (False, "runnerd is started.")
+    assert host.done[3:7] == [INSTALL, *MENDING]
+    assert "dpkg --configure -a exited 1: dpkg: error processing package nftables (--configure)" in caplog.text
+
+
+def test_a_dpkg_that_takes_too_long(host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """The step's time is over then, and nothing else runs."""
+    host.begin_dpkg()
+    host.seconds["dpkg --configure"] = 100_000
+    failed, said = host.try_to_run(caplog)
+    assert failed and said.startswith("install the packages: failed after 600 s")
+    assert host.done[3:] == [INSTALL, MENDING[0]]
+
+
+@pytest.mark.parametrize("is_before", [True, False])
+def test_somebody_elses_dpkg(is_before: bool, host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """While one is at work, its journal has entries too. The look waits for its end, and then finds nothing left."""
+
+    def _begin() -> None:
+        """Have it begin."""
+        host.is_dpkg_at_work = True
+        host.begin_dpkg()
+
+    if is_before:
+        host.packages = {"git", "nftables", "qemu-utils"}
+        _begin()
+    else:
+        # Just before the first question after the install.
+        host.before["apt-get --yes"] = lambda: host.before.update({"dpkg-query": _begin})
+    assert host.try_to_run(caplog) == (False, "runnerd is started.")
+    assert [done for done in host.done if "apt-get" in done or "dpkg" in done] == ([] if is_before else [INSTALL])
+    assert host.asked.count("apt-get -o DPkg::Lock::Timeout=300 check") == 1
+
+
+def test_apt_isnt_asked_without_need(host: FakeHost) -> None:
+    """If dpkg has left nothing, no look waits for apt's lock."""
+    host.run()
+    assert not [asked for asked in host.asked if "apt-get" in asked]
+
+
+@pytest.mark.parametrize("answer", [(1, "no"), (127, "not found")])
+def test_apt_doesnt_say(answer: Tuple[int, str], host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """100 is apt-get's code for a refusal. Any other isn't an answer, and the step fails."""
+    host.packages = {"git", "nftables", "qemu-utils"}
+    host.begin_dpkg()
+    host.faults["check"] = answer
+    failed, said = host.try_to_run(caplog)
+    assert failed and re.match(rf"install the packages: failed .*check exited {answer[0]}: {answer[1]}", said), said
+    assert not [done for done in host.done if "apt-get" in done or "dpkg" in done]
+
+
+def test_dpkg_isnt_cut_off(host: FakeHost) -> None:
+    """
+    When the run is ended, apt-get gets SIGINT, on which it lets its dpkg finish. dpkg itself would die of that, so it
+    gets a while only. Every other command is ended at once.
+    """
+    host.begin_dpkg()
+    host.run()
+    assert host.endings.pop(INSTALL) == Ending(60, signal.SIGINT)
+    assert host.endings.pop(MENDING[0]) == Ending(60)
+    assert set(host.endings.values()) == {Ending()}
 
 
 def test_needrestart_is_suspended(host: FakeHost) -> None:
     """Otherwise it would restart multipassd after an install."""
+    host.begin_dpkg()
     host.run()
-    environments = [given for argv, given in host.environments.items() if argv[0].endswith("apt-get")]
-    assert environments == [{"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_SUSPEND": "1"}]
+    environments = [
+        given for argv, given in host.environments.items() if "apt-get" in argv[0] or "dpkg" == argv[0][-4:]
+    ]
+    assert environments == [{"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_SUSPEND": "1"}] * 3
 
 
 # --- A host that is terminating ---

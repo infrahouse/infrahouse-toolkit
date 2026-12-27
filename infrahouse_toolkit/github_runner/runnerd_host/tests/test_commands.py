@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Iterator, List
+from typing import Iterator, List, Optional
 from unittest import mock
 
 import pytest
@@ -18,7 +18,7 @@ from infrahouse_toolkit.github_runner.exceptions import (
     IHRunnerdHostCommandError,
     IHRunnerdHostCommandTimeout,
 )
-from infrahouse_toolkit.github_runner.runnerd_host.commands import HostCommands
+from infrahouse_toolkit.github_runner.runnerd_host.commands import Ending, HostCommands
 from infrahouse_toolkit.github_runner.runnerd_host.deadline import Deadline
 from infrahouse_toolkit.github_runner.slot_image.stop import StopSignals
 from infrahouse_toolkit.lock.exceptions import LockAcquireError
@@ -275,6 +275,87 @@ def test_a_signal(signum: signal.Signals, commands: HostCommands, tmp_path: Path
         process.wait_for_end()
     with pytest.raises(SystemExit):
         commands.do("/bin/echo", deadline=Deadline(PATIENCE))
+
+
+class Patient:
+    """
+    A command as apt-get: it has started another one, in a session of its own, which mustn't be cut off. It takes a
+    signal, and ends once the other one has.
+
+    :param directory: Where it writes what became of both.
+    :type directory: Path
+    :param signum: The signal that it takes. Of any other it dies.
+    :type signum: signal.Signals
+    :param seconds: How long the other one goes on.
+    :type seconds: float
+    """
+
+    def __init__(self, directory: Path, signum: signal.Signals, seconds: float = 0.5) -> None:
+        self.log = directory / "log"
+        self.pids = directory / "pids"
+        other = f"import time; time.sleep({seconds}); open({str(self.log)!r}, 'a').write('the other has finished ')"
+        self.argv = (
+            sys.executable,
+            "-c",
+            "import os, signal, subprocess, sys\n"
+            f"def take(signum, _): open({str(self.log)!r}, 'a').write(f'got {{signum}} ')\n"
+            f"signal.signal({int(signum)}, take)\n"
+            f"other = subprocess.Popen([sys.executable, '-c', {other!r}])\n"
+            f"open({str(self.pids)!r}, 'w').write(f'{{os.getpid()}} {{other.pid}}\\n')\n"
+            "other.wait()\n",
+        )
+
+    # --- Public methods ---
+
+    def signal_the_run(self) -> None:
+        """Send this process SIGTERM once the command runs."""
+
+        def _signal() -> None:
+            """Wait for the command, and send it."""
+            Process.all_in(self.pids)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        threading.Thread(target=_signal, daemon=True).start()
+
+
+@pytest.mark.parametrize("hint", [signal.SIGINT, None])
+@pytest.mark.parametrize("is_signalled", [True, False])
+def test_a_command_that_mustnt_be_cut_off(
+    is_signalled: bool, hint: Optional[signal.Signals], commands: HostCommands, tmp_path: Path
+) -> None:
+    """
+    It has a while to end by itself, whether its time is over or a signal ends the run. Only the command itself gets the
+    hint, and nothing that it has started.
+    """
+    patient = Patient(tmp_path, signal.SIGINT, 2)
+    if is_signalled:
+        patient.signal_the_run()
+    with pytest.raises(SystemExit if is_signalled else IHRunnerdHostCommandTimeout):
+        commands.do(*patient.argv, deadline=Deadline(PATIENCE if is_signalled else 1), ending=Ending(PATIENCE, hint))
+    assert patient.log.read_text() == ("got 2 " if hint else "") + "the other has finished "
+
+
+def test_a_command_that_has_had_its_while(commands: HostCommands, tmp_path: Path) -> None:
+    """It is ended as any other, and what it started too."""
+    patient = Patient(tmp_path, signal.SIGINT, 1000)
+    patient.signal_the_run()
+    began = time.monotonic()
+    with pytest.raises(SystemExit):
+        commands.do(*patient.argv, deadline=Deadline(PATIENCE), ending=Ending(0.5, signal.SIGINT))
+    assert 0.5 < time.monotonic() - began < PATIENCE
+    assert patient.log.read_text() == "got 2 "
+    for process in Process.all_in(patient.pids):
+        process.wait_for_end()
+
+
+def test_a_while_is_in_the_log(commands: HostCommands, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Whoever has ended the run sees what it still waits for."""
+    caplog.set_level("INFO")
+    patient = Patient(tmp_path, signal.SIGINT)
+    patient.signal_the_run()
+    with pytest.raises(SystemExit):
+        commands.do(*patient.argv, deadline=Deadline(PATIENCE), ending=Ending(20, signal.SIGINT))
+    assert caplog.messages == [f"Waiting up to 20 s for {sys.executable} to end by itself"]
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
