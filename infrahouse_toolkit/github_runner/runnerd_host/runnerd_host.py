@@ -20,6 +20,7 @@ from infrahouse_toolkit.github_runner.exceptions import (
     IHRunnerdHostTerminating,
 )
 from infrahouse_toolkit.github_runner.runnerd_host.commands import HostCommands
+from infrahouse_toolkit.github_runner.runnerd_host.configs import RunnerdConfigs
 from infrahouse_toolkit.github_runner.runnerd_host.deadline import Deadline
 from infrahouse_toolkit.github_runner.runnerd_host.drain import Drain
 from infrahouse_toolkit.github_runner.runnerd_host.files import HostFiles
@@ -90,6 +91,7 @@ class RunnerdHost:  # pylint: disable=too-few-public-methods,too-many-instance-a
         self._files = HostFiles(stop)
         self._commands = HostCommands(stop)
         self._multipass = Multipass(self._commands, paths, stop)
+        self._configs = RunnerdConfigs(settings, paths)
         self._start_record = StartRecord(paths.start_record, self._files)
         self._runnerd = RunnerdUnit(self._commands, self._start_record)
 
@@ -237,7 +239,7 @@ class RunnerdHost:  # pylint: disable=too-few-public-methods,too-many-instance-a
         :rtype: HostState
         :raises IHRunnerdHostNotStarted: If runnerd is stopping, or if a slot is gone since it has started.
         :raises IHRunnerdHostRefused: If the host's image has runnerd, but not every slot.
-        :raises IHRunnerdHostUnknown: If systemd or Multipass doesn't say.
+        :raises IHRunnerdHostUnknown: If systemd or Multipass doesn't say, or runnerd's config, once it has started.
         """
         unit = self._runnerd.look(deadline)
         if unit.is_up:
@@ -245,7 +247,8 @@ class RunnerdHost:  # pylint: disable=too-few-public-methods,too-many-instance-a
         if unit.is_stopping:
             raise IHRunnerdHostNotStarted("runnerd isn't started: it is stopping. Run this again once it has ended")
         has_started = unit.has_started or self._start_record.is_there
-        lacking = self._multipass.lacking(*self._settings.slots, deadline)
+        # Once runnerd has started, it goes on with the config it has: other settings name other slots, not its own.
+        lacking = self._multipass.lacking(*(self._configs if has_started else self._settings).slots, deadline)
         lacks = f"lacks {', '.join(lacking)}, or its snapshot '{self._multipass.SNAPSHOT}'"
         if has_started and lacking:
             raise IHRunnerdHostNotStarted(

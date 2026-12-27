@@ -11,7 +11,7 @@ import signal
 import sys
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, NamedTuple, Set
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Set, Tuple
 from unittest import mock
 
 import pytest
@@ -858,6 +858,118 @@ def test_what_runnerd_ran_with_stays(shipped: bool, host: FakeHost, caplog: pyte
     assert host.units[RUNNERD] == ["active", "enabled"]
 
 
+# --- The slots that runnerd has ---
+
+#: The settings that name the slots, and other values for them. The host has three, runnerd-1 to runnerd-3.
+OTHER_SLOTS = {
+    "fewer": {"slots": 2},
+    "more": {"slots": 4},
+    "another name": {"slot_host": "other"},
+    "both": {"slot_host": "other", "slots": 1},
+}
+
+
+@pytest.fixture(name="ran", params=["made", "shipped"])
+def _ran(request: pytest.FixtureRequest, host: FakeHost) -> FakeHost:
+    """
+    :param request: Says where the host's slots are from.
+    :param host: A new host.
+    :return: It, once runnerd has run with three slots and has stopped.
+    """
+    if request.param == "shipped":
+        host.ship()
+    host.finish_setup()
+    host.units[RUNNERD][0] = "inactive"
+    return host
+
+
+@pytest.mark.parametrize("change", OTHER_SLOTS)
+def test_other_slots_in_the_settings(change: str, ran: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """runnerd runs with the config it has, so its slots are the ones that have to be there: all of them, and no more."""
+    ran.settings.update(OTHER_SLOTS[change])
+    before = ran.tree
+    del ran.vms["runnerd-3"]
+    failed, said = ran.try_to_run(caplog)
+    assert failed and "this host lacks runnerd-3, or its snapshot 'clean'. runnerd has started here before" in said
+    assert (ran.done, ran.tree) == ([], before)
+    ran.vms["runnerd-3"] = True
+    assert ran.try_to_run(caplog) == (False, "runnerd is started.")
+    assert (ran.done, ran.tree) == (STARTING[:1], before)
+
+
+@pytest.mark.parametrize("change", OTHER_SLOTS)
+def test_a_slot_that_goes_between_the_looks(change: str, ran: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """The last step goes by runnerd's config too."""
+    ran.settings.update(OTHER_SLOTS[change])
+    ran.before_the_last_look(lambda: ran.vms.pop("runnerd-3"))
+    failed, said = ran.try_to_run(caplog)
+    assert failed and said.startswith(
+        "start runnerd: failed after 0 s: runnerd isn't started: this host lacks runnerd-3"
+    )
+    assert (ran.done, ran.units[RUNNERD]) == ([], ["inactive", "enabled"])
+
+
+@pytest.mark.parametrize("shipped", [False, True])
+def test_other_slots_before_the_first_start(shipped: bool, host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """Until runnerd has started, the settings decide, and its config follows them."""
+    if shipped:
+        host.ship()
+    host.run(start=False)
+    host.done.clear()
+    host.settings["slots"] = 2
+    del host.vms["runnerd-3"]
+    assert host.try_to_run(caplog) == (False, "runnerd is started.")
+    assert host.done == STARTING
+    assert json.loads(Path(host.paths.runnerd_config).read_text())["slots"] == 2
+
+
+#: What can be in the place of runnerd's config that doesn't say which slots runnerd has.
+NO_SLOTS = {
+    "nothing": None,
+    "an empty file": "",
+    "half of it": '{"host": "runnerd", "slots": 3',
+    "a list": "[]",
+    "no name": '{"slots": 3}',
+    "no number": '{"host": "runnerd"}',
+    "a wrong name": '{"host": "a b", "slots": 3}',
+    "a wrong number": '{"host": "runnerd", "slots": 0}',
+    "a number that is text": '{"host": "runnerd", "slots": "3"}',
+    "a number that is true": '{"host": "runnerd", "slots": true}',
+    "bytes that are no text": b"\xff",
+    "too many levels": "[" * 100_000,
+    "too much": " " * 2 * 1024 * 1024,
+}
+
+
+@pytest.mark.parametrize("instead", NO_SLOTS)
+@pytest.mark.parametrize("at_the_last_look", [False, True])
+def test_a_config_that_says_nothing(
+    at_the_last_look: bool, instead: str, ran: FakeHost, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Without the slots that runnerd has, nobody can tell whether they are all there. Nothing starts, and no other
+    config is written."""
+    path, content = Path(ran.paths.runnerd_config), NO_SLOTS[instead]
+
+    def _replace() -> None:
+        """Put that in the config's place."""
+        path.unlink()
+        if content is not None:
+            path.write_bytes(content if isinstance(content, bytes) else content.encode())
+
+    if at_the_last_look:
+        # That step looks at runnerd's unit first.
+        ran.before["multipass list --snapshots"] = _replace
+    else:
+        _replace()
+    failed, said = ran.try_to_run(caplog)
+    assert failed and "can't tell which slots runnerd has here: " in said and "runnerd.json" in said
+    assert said.startswith("start runnerd: " if at_the_last_look else "look at the host: ")
+    assert ran.done == []
+    assert (path.read_bytes() if path.exists() else None) == (
+        content if content is None or isinstance(content, bytes) else content.encode()
+    )
+
+
 # --- An answer that says nothing ---
 
 SHOWN = (
@@ -1336,7 +1448,7 @@ def test_a_named_pipe_in_the_place_of_a_file(suffix: str, path: str, host: FakeH
     pipe.parent.chmod(0o755)
     os.mkfifo(pipe)
     if (path, suffix) == ("start_record", ""):
-        with pytest.raises(IHRunnerdHostStepError, match="nothing makes its slots again"):
+        with pytest.raises(IHRunnerdHostStepError, match="can't tell which slots runnerd has here"):
             host.run()
         return
     host.run()

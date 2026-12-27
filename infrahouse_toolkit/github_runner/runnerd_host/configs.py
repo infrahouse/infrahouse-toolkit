@@ -3,15 +3,21 @@ runnerd's configs on a host.
 """
 
 import json
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
+from infrahouse_toolkit.github_runner.exceptions import (
+    IHRunnerdHostFileError,
+    IHRunnerdHostUnknown,
+)
+from infrahouse_toolkit.github_runner.runnerd_host import rules
+from infrahouse_toolkit.github_runner.runnerd_host.files import HostFiles
 from infrahouse_toolkit.github_runner.runnerd_host.paths import HostPaths
 from infrahouse_toolkit.github_runner.runnerd_host.settings import HostSettings
 
 
 class RunnerdConfigs:
     """
-    Makes runnerd's configs from the host's settings.
+    Makes runnerd's configs from the host's settings, and reads the slots from the one that runnerd runs with.
 
     :param settings: The settings.
     :type settings: HostSettings
@@ -23,10 +29,33 @@ class RunnerdConfigs:
     #: image's ID.
     IMAGE_CPUS = 4
     IMAGE_MEMORY_GB = 8
+    #: How large runnerd's config may be, in bytes.
+    BYTES = 1024 * 1024
 
     def __init__(self, settings: HostSettings, paths: HostPaths) -> None:
         self._settings = settings
         self._paths = paths
+
+    # --- Public properties ---
+
+    @property
+    def slots(self) -> Tuple[str, int]:
+        """
+        :return: The name that runnerd's slots have before their numbers, and how many it has, by the config that it
+            runs with. Once runnerd has started, that one stays, whatever the settings are by then.
+        :rtype: tuple
+        :raises IHRunnerdHostUnknown: If the config isn't there, or doesn't say it.
+        """
+        path = self._paths.runnerd_config
+        try:
+            config = json.loads(HostFiles.read(path, self.BYTES).decode("utf-8"))
+        except (IHRunnerdHostFileError, OSError, RecursionError, ValueError) as err:
+            raise IHRunnerdHostUnknown(f"can't tell which slots runnerd has here: {path} can't be read: {err}") from err
+        host, slots = (config.get("host"), config.get("slots")) if isinstance(config, dict) else (None, None)
+        problems = [*rules.RUNNER_NAME.problems("host", host), *rules.NUMBER.problems("slots", slots)]
+        if problems:
+            raise IHRunnerdHostUnknown(f"can't tell which slots runnerd has here: in {path}, {', and '.join(problems)}")
+        return host, slots
 
     # --- Public methods ---
 

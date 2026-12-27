@@ -389,7 +389,7 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
         :return: Whether the host has every slot, each with its snapshot.
         :rtype: bool
         """
-        return not self._multipass.lacking(*self._settings.slots, deadline)
+        return not self._multipass.lacking(*self._configs.slots, deadline)
 
     def _has_units(self, deadline: Deadline) -> bool:
         """
@@ -456,8 +456,8 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
 
     def _start(self, deadline: Deadline) -> None:
         """
-        Look for the slots. If the host has every one, start runnerd and enable its unit. Nothing that was seen earlier
-        lets it start.
+        Look for the slots that runnerd's config names. If the host has every one, start runnerd and enable its unit.
+        Nothing that was seen earlier lets it start.
 
         :param deadline: The time it has.
         :type deadline: Deadline
@@ -465,6 +465,7 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
             its start.
         :raises IHRunnerdHostTerminating: If the host's drain has begun. It may have done so during the look, which can
             take minutes.
+        :raises IHRunnerdHostUnknown: If systemd, Multipass or runnerd's config doesn't say.
         """
         unit = self._runnerd.look(deadline)
         if unit.is_up:
@@ -474,7 +475,7 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
             return
         if unit.is_stopping:
             raise IHRunnerdHostNotStarted("runnerd isn't started: it is stopping. Run this again once it has ended")
-        lacking = self._multipass.lacking(*self._settings.slots, deadline)
+        lacking = self._multipass.lacking(*self._configs.slots, deadline)
         if lacking:
             raise IHRunnerdHostNotStarted(
                 f"runnerd isn't started: this host lacks {', '.join(lacking)}, or its snapshot "
