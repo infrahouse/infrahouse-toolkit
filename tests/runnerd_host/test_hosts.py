@@ -424,24 +424,78 @@ class TestOvertakenHost:
         assert (run.code, run.actions, run.runnerd) == (1, [], ["inactive", "enabled"]), run.output
         assert LACKS_A_SLOT in run.errors[-1]
 
+    def test_the_marker_alone_keeps_runnerd_from_starting(self, overtaken: SetUp) -> None:
+        """No stop is under way that systemd could refuse the start for: the command looks for the marker again."""
+        run = overtaken.runs["only the marker"]
+        assert (run.code, run.stderr, run.actions, run.runnerd) == (0, "", [], ["inactive", "enabled"]), run.output
+        assert run.steps[-1] == "start runnerd"
+        assert run.messages[-1] == TERMINATING
+
     def test_a_host_that_begins_to_terminate_is_left_alone(self, overtaken: SetUp) -> None:
-        """The refused start is no error there."""
+        """A stop is under way too, and nothing is asked of systemd."""
         run = overtaken.runs["terminating"]
         assert (run.code, run.stderr, run.runnerd) == (0, "", ["deactivating", "enabled"]), run.output
         assert run.messages[-1].startswith(TERMINATING)
         assert overtaken.notes["terminating"] == ["stop", "inactive"]
 
 
+class TestForgottenStart:
+    """A host on which runnerd started, and whose unit no run had enabled when it stopped."""
+
+    @pytest.fixture(name="forgotten")
+    def _forgotten(self, hosts: Hosts) -> SetUp:
+        """
+        :param hosts: Every host.
+        :return: The host.
+        """
+        return hosts["forgotten"].result()
+
+    def test_sigterm_ends_the_start(self, forgotten: SetUp) -> None:
+        """runnerd has started by then. Nothing comes after the command that was under way."""
+        run = forgotten.runs["SIGTERM"]
+        assert (run.code, run.actions, run.runnerd) == (143, NEW_HOST, ["active", "disabled"]), run.output
+        assert run.errors[-1].startswith("start runnerd: ended by SIGTERM after "), run.output
+        assert "  | asked for the start" in run.messages
+
+    def test_systemd_has_forgotten_it(self, forgotten: SetUp) -> None:
+        """The unit looks like one that never started. If it didn't, the next test would show nothing."""
+        assert sorted(str(forgotten.notes["systemd"]).splitlines()) == [
+            "ActiveEnterTimestampMonotonic=0",
+            "ActiveState=inactive",
+            "UnitFileState=disabled",
+        ]
+
+    @pytest.mark.parametrize("name", ["a slot short", "still a slot short"])
+    def test_nothing_makes_the_slots_again(self, forgotten: SetUp, name: str) -> None:
+        """The host itself remembers the start."""
+        run = forgotten.runs[name]
+        assert (run.code, run.actions, run.runnerd) == (1, [], ["inactive", "disabled"]), run.output
+        assert LACKS_A_SLOT in run.errors[-1] and "nothing makes its slots again" in run.errors[-1]
+
+    def test_the_enabling_is_made_up_for(self, forgotten: SetUp) -> None:
+        """With every slot runnerd starts. Its unit can't be enabled, and the next run does that, and nothing else."""
+        run = forgotten.runs["not enabled"]
+        assert (run.code, run.actions, run.runnerd) == (1, [RUN], ["active", "disabled"]), run.output
+        assert "no enable runnerd.service" in run.errors[-1]
+        run = forgotten.runs["enabled"]
+        assert (run.code, run.actions, run.runnerd) == (0, [], UP), run.output
+        assert run.steps == ["look at the host", "enable runnerd's unit"]
+
+
 class TestSilentMultipass:
     """Hosts whose Multipass can't list the slots."""
 
     def test_a_host_with_slots_isnt_taken_for_a_new_one(self, hosts: Hosts) -> None:
-        """The command says that it can't tell, and does nothing. With an answer, it sees the slots."""
+        """The command says that it can't tell, and does nothing, also with half an answer. With a whole one, it sees
+        the slots."""
         runs = hosts["silent"].result().runs
         run = runs["no answer"]
         assert (run.code, run.actions, run.runnerd) == (1, [], ["inactive", "disabled"]), run.output
         assert run.steps == ["look at the host"]
         assert "multipass list --snapshots --format csv: made to fail" in run.errors[-1]
+        run = runs["half an answer"]
+        assert (run.code, run.actions, run.runnerd) == (1, [], ["inactive", "disabled"]), run.output
+        assert "the row 'runnerd-3,clean', which is no snapshot's" in run.errors[-1]
         assert (runs["an answer"].code, runs["an answer"].actions) == (0, [RUN]), runs["an answer"].output
 
     def test_a_new_host_makes_no_slots(self, hosts: Hosts) -> None:
@@ -456,9 +510,12 @@ class TestSilentMultipass:
         assert (runs["still none"].code, runs["still none"].actions) == (1, [])
 
     def test_with_an_answer_it_makes_them(self, hosts: Hosts) -> None:
-        """And then runnerd starts."""
-        run = hosts["unanswered"].result().runs["an answer"]
+        """And then runnerd starts. An empty file isn't taken for the slot image: the host gets it from the bucket."""
+        unanswered = hosts["unanswered"].result()
+        run = unanswered.runs["an answer"]
         assert (run.code, run.actions, run.runnerd) == (0, [SNAPD, BUILD, RUN], UP), run.output
+        assert any(line.startswith("get the slot image: done (") for line in run.messages), run.output
+        assert unanswered.notes["image"] > 0
 
 
 class TestRefusedHosts:
