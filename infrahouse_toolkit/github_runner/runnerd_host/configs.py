@@ -29,8 +29,9 @@ class RunnerdConfigs:
     #: image's ID.
     IMAGE_CPUS = 4
     IMAGE_MEMORY_GB = 8
-    #: How large runnerd's config may be, in bytes.
-    BYTES = 1024 * 1024
+    #: How large runnerd's config may be, in bytes. One that is made from the largest settings is up to three times as
+    #: large as they are: it has a line for each label, and an escape for each character that isn't ASCII.
+    BYTES = 4 * HostSettings.BYTES
 
     def __init__(self, settings: HostSettings, paths: HostPaths) -> None:
         self._settings = settings

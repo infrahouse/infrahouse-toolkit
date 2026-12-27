@@ -3,6 +3,7 @@ Tests for runnerd's configs on a host (SEC-94), key by key.
 """
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -124,3 +125,39 @@ def test_the_files_are_ascii() -> None:
     written = HostConfigs(labels=["caf\u00e9"]).runnerd(from_slot_image=False)
     assert written.isascii() and written.endswith(b"}\n")
     assert json.loads(written)["labels"] == ["caf\u00e9"]
+
+
+#: Labels that make a config grow, by what they have.
+LABELS = {
+    "ASCII": "a",
+    "two bytes": "\u00e9",
+    "three bytes": "\u20ac",
+    "four bytes": "\U0001f600",
+    "a quote": '"',
+    "a backslash": "\\",
+    "a word": "\u00e9" * 32,
+    "a very long one": "\U0001f600" * 100_000,
+}
+
+
+@pytest.mark.parametrize("kind", LABELS)
+def test_the_largest_config_can_be_read_back(kind: str, tmp_path: Path) -> None:
+    """
+    A config can be larger than the settings that it is made from: it has a line for each label, and an escape for each
+    character that isn't ASCII. As many labels as a settings file can have still make one that the command reads.
+    """
+    file, label = tmp_path / "host.json", LABELS[kind]
+    values = {**SETTINGS, "terminating_marker": "/marker", "labels": []}
+    room = HostSettings.BYTES - len(json.dumps(values, ensure_ascii=False, separators=(",", ":")).encode())
+    size = len(json.dumps(label, ensure_ascii=False).encode()) + 1
+    values["labels"] = [label] * (room // size)
+    file.write_text(json.dumps(values, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    assert HostSettings.BYTES - size < file.stat().st_size <= HostSettings.BYTES
+    settings = HostSettings.load(str(file))
+    settings.check(for_slot_image=True)
+    paths = HostPaths(etc=str(tmp_path))
+    configs = RunnerdConfigs(settings, paths)
+    for from_slot_image in (False, True):
+        Path(paths.runnerd_config).write_bytes(configs.runnerd(from_slot_image))
+        assert configs.slots == ("runnerd", 3)
+        assert json.loads(Path(paths.runnerd_config).read_text(encoding="ascii"))["labels"] == values["labels"]

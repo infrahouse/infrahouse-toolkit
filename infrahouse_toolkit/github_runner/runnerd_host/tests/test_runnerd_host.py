@@ -885,7 +885,7 @@ def _ran(request: pytest.FixtureRequest, host: FakeHost) -> FakeHost:
 
 @pytest.mark.parametrize("change", OTHER_SLOTS)
 def test_other_slots_in_the_settings(change: str, ran: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
-    """runnerd runs with the config it has, so its slots are the ones that have to be there: all of them, and no more."""
+    """runnerd runs with the config that it has: every slot of that one has to be there, and no other."""
     ran.settings.update(OTHER_SLOTS[change])
     before = ran.tree
     del ran.vms["runnerd-3"]
@@ -923,6 +923,26 @@ def test_other_slots_before_the_first_start(shipped: bool, host: FakeHost, caplo
     assert json.loads(Path(host.paths.runnerd_config).read_text())["slots"] == 2
 
 
+@pytest.mark.parametrize("shipped", [False, True])
+def test_a_config_that_is_larger_than_the_settings(
+    shipped: bool, host: FakeHost, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Many labels that aren't ASCII make one of more than a megabyte. The run that has written it can read it, and so
+    can a later one."""
+    if shipped:
+        host.ship()
+    host.settings["labels"] = [f"{chr(0xE9) * 32}{number}" for number in range(5300)]
+    host.run()
+    assert host.done[-2:] == STARTING
+    config = Path(host.paths.runnerd_config).read_bytes()
+    assert len(config) > 1024 * 1024
+    assert json.loads(config)["labels"] == host.settings["labels"]
+    host.units[RUNNERD][0] = "inactive"
+    host.done.clear()
+    assert host.try_to_run(caplog) == (False, "runnerd is started.")
+    assert host.done == STARTING[:1]
+
+
 #: What can be in the place of runnerd's config that doesn't say which slots runnerd has.
 NO_SLOTS = {
     "nothing": None,
@@ -937,7 +957,7 @@ NO_SLOTS = {
     "a number that is true": '{"host": "runnerd", "slots": true}',
     "bytes that are no text": b"\xff",
     "too many levels": "[" * 100_000,
-    "too much": " " * 2 * 1024 * 1024,
+    "too much": " " * 5 * 1024 * 1024,
 }
 
 
