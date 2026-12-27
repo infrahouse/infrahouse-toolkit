@@ -5,6 +5,7 @@ Tests for ``ih-github runner-slot-image`` (SEC-94): what infrahouse-core's lock 
 import inspect
 import logging
 import re
+import time
 from typing import Any
 from unittest import mock
 
@@ -137,10 +138,14 @@ def test_a_renewal_that_fails_and_a_loss(pool: Pool, s3: FakeS3) -> None:
 
 def test_a_lock_that_is_taken_over(host: Host, s3: FakeS3) -> None:
     """The lock of a host that died has any content: the log says how old it was, and not whose."""
+    began = time.monotonic()
     s3.put(LOCK_KEY, SENTINEL.encode())
     s3.pass_time(62)
     result = host.run()
+    passed = time.monotonic() - began
     assert result.exit_code == 0, result.output
-    # S3's times are whole seconds: 63 when the next one has begun meanwhile.
-    assert re.search(r"its last holder's lease was over, and it was written 6[23] s ago", result.output)
+    said = re.search(r"its last holder's lease was over, and it was written (\d+) s ago", result.output)
+    # The run's own time comes on top, however slow the machine is. S3's times are whole seconds, so their difference
+    # can be one more.
+    assert 62 <= int(said[1]) <= 62 + passed + 1
     assert SENTINEL not in result.output
