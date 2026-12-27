@@ -4,11 +4,13 @@ Tests for how a host's commands are run (SEC-94), with real processes.
 
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import Iterator, List
+from unittest import mock
 
 import pytest
 
@@ -273,6 +275,17 @@ def test_a_signal(signum: signal.Signals, commands: HostCommands, tmp_path: Path
         process.wait_for_end()
     with pytest.raises(SystemExit):
         commands.do("/bin/echo", deadline=Deadline(PATIENCE))
+
+
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
+@pytest.mark.parametrize("ask", [True, False])
+def test_a_signal_before_it_begins(ask: bool, signum: signal.Signals, commands: HostCommands) -> None:
+    """Once it has come, no command is started, not even one that is ended at once."""
+    os.kill(os.getpid(), signum)
+    with mock.patch.object(subprocess, "Popen") as popen, pytest.raises(SystemExit) as stopped:
+        (commands.ask if ask else commands.do)("/bin/echo", deadline=Deadline(PATIENCE))
+    assert stopped.value.code == 128 + signum
+    popen.assert_not_called()
 
 
 def test_a_process_that_a_command_leaves(commands: HostCommands, tmp_path: Path) -> None:

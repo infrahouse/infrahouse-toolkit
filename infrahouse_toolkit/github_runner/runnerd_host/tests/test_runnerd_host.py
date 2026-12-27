@@ -1133,6 +1133,44 @@ def test_a_disk_that_is_slow(
     assert host.units[RUNNERD] == ["active", "enabled"]
 
 
+@pytest.mark.parametrize("ends_by_a_signal", [False, True])
+def test_the_last_thing_of_a_step(
+    ends_by_a_signal: bool, host: FakeHost, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A step has failed if its time is over, or a signal has come, when it has done everything."""
+    replace = os.replace
+
+    def _replace(source: str, target: str) -> None:
+        """
+        :param source: A file that gets its name.
+        :param target: The name.
+        """
+        is_last = Path(source).read_bytes() == StartRecord.DONE
+        replace(source, target)
+        if is_last and ends_by_a_signal:
+            os.kill(os.getpid(), signal.SIGTERM)
+        elif is_last:
+            host.clock.pass_time(250)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "replace", _replace)
+        if ends_by_a_signal:
+            with host.stop, pytest.raises(SystemExit) as stopped:
+                host.run()
+            assert stopped.value.code == 143
+            assert caplog.messages[-1] == "start runnerd: ended by SIGTERM after 0 s"
+            host.stop = type(host.stop)()
+        else:
+            assert host.try_to_run(caplog) == (
+                True,
+                "start runnerd: failed after 250 s, of 240 at most: its time is over. A new run goes on from this step",
+            )
+    assert host.units[RUNNERD] == ["active", "enabled"]
+    host.done.clear()
+    host.run()
+    assert host.done == []
+
+
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
 @pytest.mark.parametrize("step", WRITING)
 def test_a_signal_while_a_file_is_written(
