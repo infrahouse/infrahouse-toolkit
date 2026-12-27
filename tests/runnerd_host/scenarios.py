@@ -193,6 +193,9 @@ class Scenarios:
     :param docker: The Docker client.
     """
 
+    #: What systemd has of a unit that tells whether it has ever started.
+    TRACES = "ActiveState,ActiveEnterTimestampMonotonic,UnitFileState"
+
     def __init__(self, docker: Docker) -> None:
         self._docker = docker
 
@@ -210,8 +213,12 @@ class Scenarios:
             self.interrupted,
             self.mismatched,
             self.new,
+            self.other_slots,
+            self.other_slots_shipped,
             self.overtaken,
+            self.seen,
             self.shipped,
+            self.shipped_beside_an_empty_image,
             self.signalled,
             self.silent,
             self.slow,
@@ -258,8 +265,7 @@ class Scenarios:
         host.sh(Systemctl.MEND)
 
         host.sh(f"systemctl stop runnerd.service; {TAKE_A_SLOT}")
-        properties = "ActiveState,ActiveEnterTimestampMonotonic,UnitFileState"
-        notes: Dict[str, object] = {"systemd": host.sh(f"systemctl show --property={properties} runnerd.service")}
+        notes: Dict[str, object] = {"systemd": host.sh(f"systemctl show --property={self.TRACES} runnerd.service")}
         for name in ("a slot short", "still a slot short"):
             runs[name] = host.set_up()
 
@@ -274,18 +280,30 @@ class Scenarios:
     def incomplete(self) -> SetUp:
         """
         A host that has to make its slots, whose settings have none of the slot image's keys. Then with every key but
-        the bucket, with a bucket that is null, and with an empty one.
+        the bucket, with a bucket that is null, and with an empty one. Then with three settings that the toolkit's own
+        commands would take, and runnerd wouldn't.
 
         :return: The host. Its files before the runs and after them are in the notes.
         """
         host = Host(self._docker, OLDER_SETTINGS)
         without = {key: value for key, value in SETTINGS.items() if key != "slot_image_bucket"}
+        repository = {
+            "name": "example",
+            "url": "https://apt.example.com",
+            "suite": "noble",
+            "components": ["main"],
+            "key_url": "https://apt.example.com/key.asc",
+            "key_fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567",
+        }
         runs, notes = {}, {}
         for name, settings in {
             "no slot image": OLDER_SETTINGS,
             "no bucket": without,
             "a null bucket": {**without, "slot_image_bucket": None},
             "an empty bucket": {**without, "slot_image_bucket": ""},
+            "a key too many": {**SETTINGS, "apt_repositories": [{**repository, "arch": "amd64"}]},
+            "half a fingerprint": {**SETTINGS, "apt_repositories": [{**repository, "key_fingerprint": "01234567"}]},
+            "a long name": {**SETTINGS, "runner_prefix": "x" * 54},
         }.items():
             host.set(settings)
             before = host.files
@@ -369,6 +387,24 @@ class Scenarios:
             notes[f"after {name}"] = [host.files, host.starts]
         return SetUp(host, runs, notes)
 
+    def other_slots(self) -> SetUp:
+        """
+        A host that has made three slots and has run runnerd with them: see :meth:`_with_other_slots`.
+
+        :return: The host.
+        """
+        return self._with_other_slots(Host(self._docker, SETTINGS))
+
+    def other_slots_shipped(self) -> SetUp:
+        """
+        A host whose image shipped three slots, and that has run runnerd with them: see :meth:`_with_other_slots`.
+
+        :return: The host.
+        """
+        host = Host(self._docker, OLDER_SETTINGS)
+        host.ship_slots()
+        return self._with_other_slots(host)
+
     def overtaken(self) -> SetUp:
         """
         A host with the slots of its image, on which somebody else starts runnerd and stops it while the command is at
@@ -415,6 +451,36 @@ class Scenarios:
         with ThreadPoolExecutor(len(self.all)) as pool:
             return {scenario.__name__: pool.submit(scenario) for scenario in self.all}
 
+    def seen(self) -> SetUp:
+        """
+        A new host that makes its slots, and doesn't start runnerd. Its third slot goes, and the same command runs
+        again. Then somebody starts runnerd by hand, and the command runs twice while it is up. runnerd is stopped, and
+        the slot goes again: the command runs, and once more with the slot back.
+
+        :return: The host. In the notes: what the host has written down of runnerd's start by then, and what systemd
+            says of the stopped unit.
+        """
+        host = Host(self._docker, SETTINGS)
+        record = "cat /var/lib/runnerd-host.start 2> /dev/null || true"
+        runs = {"no start": host.set_up("--no-start")}
+        host.sh("rm -r /world/vms/runnerd-3")
+        runs["a slot short, never started"] = host.set_up("--no-start")
+        notes: Dict[str, object] = {"record before": host.sh(record)}
+
+        host.sh("systemctl start runnerd.service")
+        starts = host.starts
+        for name in ("up", "still up"):
+            runs[name] = host.set_up()
+        notes["was left alone"] = host.starts == starts
+        notes["record after"] = host.sh(record)
+
+        host.sh(f"systemctl stop runnerd.service; {TAKE_A_SLOT}")
+        notes["systemd"] = host.sh(f"systemctl show --property={self.TRACES} runnerd.service")
+        runs["a slot short"] = host.set_up()
+        host.sh(BRING_IT_BACK)
+        runs["whole again"] = host.set_up()
+        return SetUp(host, runs, notes)
+
     def shipped(self) -> SetUp:
         """
         A host whose image shipped the slots, and whose settings have no slot image: two runs. Then with every key.
@@ -434,6 +500,19 @@ class Scenarios:
         runs["every key"] = host.set_up()
         notes["starts at the end"] = host.starts
         return SetUp(host, runs, notes)
+
+    def shipped_beside_an_empty_image(self) -> SetUp:
+        """
+        A host whose image shipped the slots, and an empty file with the slot image's name.
+
+        :return: The host. runnerd's config and the file's size are in the notes.
+        """
+        host = Host(self._docker, OLDER_SETTINGS)
+        host.ship_slots()
+        host.write(SLOT_IMAGE, "")
+        runs = {"first": host.set_up()}
+        size = int(host.sh(f"stat --format %s {SLOT_IMAGE}"))
+        return SetUp(host, runs, {"config": host.json("/etc/runnerd/runnerd.json"), "image": size})
 
     def signalled(self) -> SetUp:
         """
@@ -464,8 +543,8 @@ class Scenarios:
 
     def silent(self) -> SetUp:
         """
-        A host with the slots of its image, on which Multipass doesn't answer, then prints half of its list, and then
-        all of it.
+        A host with the slots of its image, on which Multipass doesn't answer. Then it leaves something out of its list:
+        half of the last row, the last two columns, and all but two titles. Then it prints all of it.
 
         :return: The host.
         """
@@ -475,9 +554,14 @@ class Scenarios:
         host.fail("^multipass list")
         runs = {"no answer": host.set_up()}
         host.fail()
-        host.sh("touch /world/half-a-list")
-        runs["half an answer"] = host.set_up()
-        host.sh("rm /world/half-a-list")
+        for name, cut in {
+            "half an answer": "sed '$ s/,,.*//'",
+            "two columns": "cut -d, -f1,2",
+            "two titles": "head -n 1 | cut -d, -f1,2",
+        }.items():
+            host.write("/world/cut-the-list", cut)
+            runs[name] = host.set_up()
+        host.sh("rm /world/cut-the-list")
         runs["an answer"] = host.set_up()
         return SetUp(host, runs, {})
 
@@ -535,3 +619,35 @@ class Scenarios:
         host.sh(f": > {SLOT_IMAGE}")
         runs["an answer"] = host.set_up()
         return SetUp(host, runs, {"image": int(host.sh(f"stat --format %s {SLOT_IMAGE}"))})
+
+    # --- Private methods ---
+
+    @staticmethod
+    def _with_other_slots(host: Host) -> SetUp:
+        """
+        runnerd starts with three slots, and is stopped. The settings then ask for two, and for four under another name,
+        while the third slot is gone; and for four while it is there. Then it goes between the run's two looks. At last
+        it is back for good.
+
+        :param host: A host that isn't set up yet, or that has its image's slots.
+        :return: It. In the notes: runnerd's config after its start, and at the end.
+        """
+        settings = host.json("/etc/runnerd/host.json")
+        config = "/etc/runnerd/runnerd.json"
+        runs = {"first": host.set_up()}
+        notes: Dict[str, object] = {"config": host.json(config)}
+
+        host.sh(f"systemctl stop runnerd.service; {TAKE_A_SLOT}")
+        host.set({**settings, "slots": 2})
+        runs["two, a slot short"] = host.set_up()
+        host.set({**settings, "slots": 4, "slot_host": "other"})
+        runs["four others, a slot short"] = host.set_up()
+        host.sh(BRING_IT_BACK)
+        host.set({**settings, "slots": 2})
+        host.write("/world/after-look-1", TAKE_A_SLOT)
+        runs["two, a slot short at the last look"] = host.set_up()
+        host.sh(BRING_IT_BACK)
+        host.set({**settings, "slots": 4})
+        runs["four"] = host.set_up()
+        notes["config at the end"] = host.json(config)
+        return SetUp(host, runs, notes)

@@ -21,8 +21,8 @@ case "$*" in
         [ ! -e "$vm/clean" ] || echo "${vm##*/},clean,,\"\""
       done
     )
-    # A list that ends in the middle of a row, after the snapshot's name, or a whole one.
-    if [ -e /world/half-a-list ]; then echo "${rows%,,*}"; else echo "$rows"; fi
+    # What a test leaves of the list, if it has a script for that.
+    if [ -e /world/cut-the-list ]; then bash /world/cut-the-list <<< "$rows"; else echo "$rows"; fi
     looks=$(($(cat /world/looks) + 1))
     echo "$looks" > /world/looks
     # What a test has happen once Multipass has looked, and before the toolkit knows.

@@ -51,6 +51,8 @@ IS_STOPPING = "runnerd isn't started: it is stopping"
 NOTHING_TO_DO = "There is nothing to do."
 TERMINATING = "This host is terminating, and is left alone."
 UP = ["active", "enabled"]
+#: What systemd has of a unit that has never started, and of one that it has forgotten.
+NO_TRACES = ["ActiveEnterTimestampMonotonic=0", "ActiveState=inactive", "UnitFileState=disabled"]
 
 
 class TestContainers:
@@ -308,6 +310,46 @@ class TestShippedSlots:
         assert shipped.notes["files after"] == shipped.notes["files before"]
         assert shipped.host.sh("cat /root/runnerd/.git/HEAD").strip() == OLDER_COMMIT
 
+    def test_an_empty_file_is_no_slot_image(self, hosts: Hosts) -> None:
+        """With the slot image's name it changes nothing: the settings need none of its keys, and runnerd gets the
+        config that it gets without the file."""
+        beside = hosts["shipped_beside_an_empty_image"].result()
+        run = beside.runs["first"]
+        assert (run.code, run.actions, run.runnerd) == (0, [RUN], UP), run.output
+        assert beside.notes == {"config": hosts["shipped"].result().notes["config"], "image": 0}
+
+
+class TestOtherSlots:
+    """Hosts that have run runnerd with three slots, and whose settings ask for others since."""
+
+    @pytest.fixture(name="other", params=["other_slots", "other_slots_shipped"])
+    def _other(self, request: pytest.FixtureRequest, hosts: Hosts) -> SetUp:
+        """
+        :param request: Which host.
+        :param hosts: Every host.
+        :return: The host: one that has made its slots, or one whose image shipped them.
+        """
+        return hosts[request.param].result()
+
+    @pytest.mark.parametrize("name", ["two, a slot short", "four others, a slot short"])
+    def test_a_slot_of_runnerds_has_to_be_there(self, other: SetUp, name: str) -> None:
+        """runnerd starts with the config that it has, so all three have to be there, and no others."""
+        run = other.runs[name]
+        assert (run.code, run.actions, run.runnerd) == (1, [], ["inactive", "enabled"]), run.output
+        assert LACKS_A_SLOT in run.errors[-1] and run.steps == ["look at the host"]
+
+    def test_the_last_look_goes_by_that_too(self, other: SetUp) -> None:
+        """The slot goes once the first look has seen it."""
+        run = other.runs["two, a slot short at the last look"]
+        assert (run.code, run.actions, run.runnerd) == (1, [], ["inactive", "enabled"]), run.output
+        assert LACKS_A_SLOT in run.errors[-1] and run.steps == ["look at the host", "start runnerd"]
+
+    def test_with_its_slots_runnerd_starts(self, other: SetUp) -> None:
+        """Nobody misses a fourth one, and the config stays."""
+        run = other.runs["four"]
+        assert (run.code, run.actions, run.runnerd) == (0, [RUN], UP), run.output
+        assert other.notes["config at the end"] == other.notes["config"]
+
 
 class TestStoppedHost:
     """A host that has made its slots, and then lacks one while runnerd is up or stopped."""
@@ -459,11 +501,7 @@ class TestForgottenStart:
 
     def test_systemd_has_forgotten_it(self, forgotten: SetUp) -> None:
         """The unit looks like one that never started. If it didn't, the next test would show nothing."""
-        assert sorted(str(forgotten.notes["systemd"]).splitlines()) == [
-            "ActiveEnterTimestampMonotonic=0",
-            "ActiveState=inactive",
-            "UnitFileState=disabled",
-        ]
+        assert sorted(str(forgotten.notes["systemd"]).splitlines()) == NO_TRACES
 
     @pytest.mark.parametrize("name", ["a slot short", "still a slot short"])
     def test_nothing_makes_the_slots_again(self, forgotten: SetUp, name: str) -> None:
@@ -482,20 +520,64 @@ class TestForgottenStart:
         assert run.steps == ["look at the host", "enable runnerd's unit"]
 
 
+class TestSeenStart:
+    """A host on which somebody else has started runnerd, and whose unit nobody has enabled when it stops."""
+
+    @pytest.fixture(name="seen")
+    def _seen(self, hosts: Hosts) -> SetUp:
+        """
+        :param hosts: Every host.
+        :return: The host.
+        """
+        return hosts["seen"].result()
+
+    def test_until_runnerd_starts_a_slot_is_made_again(self, seen: SetUp) -> None:
+        """A run with --no-start leaves nothing that says that runnerd has started."""
+        run = seen.runs["a slot short, never started"]
+        assert (run.code, run.actions, run.runnerd) == (0, [SNAPD, BUILD], ["inactive", "disabled"]), run.output
+        assert seen.notes["record before"] == ""
+
+    @pytest.mark.parametrize("name", ["up", "still up"])
+    def test_a_runnerd_that_is_up_is_left_alone(self, seen: SetUp, name: str) -> None:
+        """It isn't enabled either. The host writes down that it has started."""
+        run = seen.runs[name]
+        assert (run.code, run.actions, run.runnerd) == (0, [], ["active", "disabled"]), run.output
+        assert run.messages[-1] == NOTHING_TO_DO
+        assert seen.notes["was left alone"]
+        assert seen.notes["record after"] == "runnerd was found to have started\n"
+
+    def test_nothing_makes_its_slots_again(self, seen: SetUp) -> None:
+        """To systemd the unit is like one that never started."""
+        assert sorted(str(seen.notes["systemd"]).splitlines()) == NO_TRACES
+        run = seen.runs["a slot short"]
+        assert (run.code, run.actions, run.runnerd) == (1, [], ["inactive", "disabled"]), run.output
+        assert LACKS_A_SLOT in run.errors[-1] and "nothing makes its slots again" in run.errors[-1]
+
+    def test_with_every_slot_runnerd_starts(self, seen: SetUp) -> None:
+        """And this time its unit is enabled."""
+        run = seen.runs["whole again"]
+        assert (run.code, run.actions, run.runnerd) == (0, [RUN], UP), run.output
+
+
 class TestSilentMultipass:
     """Hosts whose Multipass can't list the slots."""
 
     def test_a_host_with_slots_isnt_taken_for_a_new_one(self, hosts: Hosts) -> None:
-        """The command says that it can't tell, and does nothing, also with half an answer. With a whole one, it sees
-        the slots."""
+        """The command says that it can't tell, and does nothing, also with a part of an answer. With a whole one, it
+        sees the slots."""
         runs = hosts["silent"].result().runs
         run = runs["no answer"]
         assert (run.code, run.actions, run.runnerd) == (1, [], ["inactive", "disabled"]), run.output
         assert run.steps == ["look at the host"]
         assert "multipass list --snapshots --format csv: made to fail" in run.errors[-1]
-        run = runs["half an answer"]
-        assert (run.code, run.actions, run.runnerd) == (1, [], ["inactive", "disabled"]), run.output
-        assert "the row 'runnerd-3,clean', which is no snapshot's" in run.errors[-1]
+        for name, said in {
+            "half an answer": "the row 'runnerd-3,clean', which is no snapshot's",
+            "two columns": "runnerd-3,clean\\n', which is no list of snapshots",
+            "two titles": "it printed 'Instance,Snapshot\\n', which is no list of snapshots",
+        }.items():
+            run = runs[name]
+            assert (run.code, run.actions, run.runnerd) == (1, [], ["inactive", "disabled"]), run.output
+            assert said in run.errors[-1]
         assert (runs["an answer"].code, runs["an answer"].actions) == (0, [RUN]), runs["an answer"].output
 
     def test_a_new_host_makes_no_slots(self, hosts: Hosts) -> None:
@@ -529,6 +611,23 @@ class TestRefusedHosts:
         assert (run.code, run.actions, run.runnerd) == (1, [], ["inactive"]), run.output
         missing = [key for key in SLOT_IMAGE_SETTINGS if key in run.errors[-1]]
         assert missing == (list(SLOT_IMAGE_SETTINGS) if name == "no slot image" else ["slot_image_bucket"])
+        before, after = incomplete.notes[name]
+        assert after == before
+
+    @pytest.mark.parametrize(
+        "name, says",
+        [
+            ("a key too many", 'apt_repositories[0] has the key "arch"'),
+            ("half a fingerprint", "apt_repositories[0].key_fingerprint must be a key's full fingerprint"),
+            ("a long name", "runner_prefix must have 53 characters at most"),
+        ],
+    )
+    def test_settings_that_runnerd_wouldnt_take(self, hosts: Hosts, name: str, says: str) -> None:
+        """Before anything is installed, and not once runnerd reads its config."""
+        incomplete = hosts["incomplete"].result()
+        run = incomplete.runs[name]
+        assert (run.code, run.actions, run.runnerd) == (1, [], ["inactive"]), run.output
+        assert f"nothing was set up: {says}" in run.errors[-1]
         before, after = incomplete.notes[name]
         assert after == before
 
