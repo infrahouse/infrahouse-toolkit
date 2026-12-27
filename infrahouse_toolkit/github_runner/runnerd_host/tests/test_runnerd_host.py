@@ -726,6 +726,23 @@ def test_a_runnerd_that_somebody_else_starts(host: FakeHost, caplog: pytest.LogC
     assert not Path(host.paths.start_record).exists()
 
 
+def test_a_runnerd_that_comes_up_by_itself(host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """An earlier run asked for its start. It is up only when the last step looks, which then enables its unit."""
+    host.run(start=False)
+    host.done.clear()
+    host.remember_a_start(is_done=False)
+    host.units[RUNNERD] = ["activating", "disabled"]
+
+    def _come_up() -> None:
+        """Come up after systemd was asked, while the first look goes on."""
+        host.units[RUNNERD] = ["active", "disabled"]
+
+    host.before["multipass list --snapshots"] = _come_up
+    assert host.try_to_run(caplog) == (False, "runnerd is started.")
+    assert (host.done, host.units[RUNNERD]) == (STARTING[1:], ["active", "enabled"])
+    assert Path(host.paths.start_record).read_bytes() == StartRecord.DONE
+
+
 def test_slots_are_made_again_after_no_start(host: FakeHost) -> None:
     """A run with --no-start writes no record: runnerd hasn't started, and a slot that is lost comes back."""
     host.run(start=False)
