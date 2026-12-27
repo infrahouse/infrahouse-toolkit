@@ -1111,12 +1111,70 @@ def test_a_setting_that_the_look_needs(key: str, host: FakeHost, caplog: pytest.
     assert (host.asked, host.done) == ([], [])
 
 
-def test_wrong_settings_on_a_host_that_cant_be_told(host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
-    """The settings are what the message is about."""
-    del host.settings["github_app_id"]
-    host.faults[f"UnitFileState {RUNNERD}"] = 1, "no bus"
+#: How a look at a host with its slots can fail, by what makes it fail, and what it says then.
+FAILED_LOOKS: Dict[str, Tuple[Callable[[FakeHost], object], str]] = {
+    "runnerd stops": (
+        lambda host: host.units.update({RUNNERD: ["deactivating", "enabled"]}),
+        "runnerd isn't started: it is stopping. Run this again once it has ended",
+    ),
+    "systemd fails": (
+        lambda host: host.faults.update({f"UnitFileState {RUNNERD}": (1, "no bus")}),
+        "can't tell the state of runnerd.service: .* exited 1: no bus",
+    ),
+    "half of systemd's answer": (
+        lambda host: host.faults.update({f"UnitFileState {RUNNERD}": (0, "ActiveState=deactivating\n")}),
+        "can't tell the state of runnerd.service: systemctl show printed 'ActiveState=deactivating",
+    ),
+    "Multipass fails": (
+        lambda host: host.faults.update({"multipass list": (2, "no socket")}),
+        "can't tell whether this host has its slots: .* exited 2: no socket",
+    ),
+    "a slot is lost": (
+        lambda host: (host.remember_a_start(), host.vms.pop("runnerd-3")),
+        "this host lacks runnerd-3, .* nothing makes its slots again: replace the host",
+    ),
+    "no config of runnerd's": (
+        lambda host: (host.remember_a_start(), os.unlink(host.paths.runnerd_config)),
+        "can't tell which slots runnerd has here: ",
+    ),
+    "a record that can't be written": (
+        lambda host: (
+            host.units.update({RUNNERD: ["active", "disabled"]}),
+            os.makedirs(f"{host.paths.start_record}.unfinished"),
+        ),
+        "runnerd-host.start.unfinished",
+    ),
+}
+
+
+@pytest.mark.parametrize("has_all_keys", [True, False])
+@pytest.mark.parametrize("failure", FAILED_LOOKS)
+def test_a_look_that_fails(failure: str, has_all_keys: bool, host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """The run's last line always says why. If settings are wrong too that every host needs, it names them besides."""
+    host.run(start=False)
+    host.done.clear()
+    happens, says = FAILED_LOOKS[failure]
+    happens(host)
+    if not has_all_keys:
+        del host.settings["github_app_id"], host.settings["slot_image_bucket"]
+        host.settings["slot_vcpus"] = 0
     failed, said = host.try_to_run(caplog)
-    assert failed and "it has no github_app_id" in said
+    assert failed and re.match(rf"look at the host: failed after \d+ s.*: .*{says}", said), said
+    assert ("The settings file host.json is wrong" in said) != has_all_keys
+    if not has_all_keys:
+        assert "nothing was set up: it has no github_app_id; slot_vcpus must be " in said
+    assert "slot_image_bucket" not in said
+    assert said.count(re.search(says, said)[0]) == 1
+    assert host.done == []
+
+
+def test_wrong_settings_on_a_host_that_is_refused(host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """What its image lacks is in the last line beside them."""
+    host.ship(slots=2)
+    del host.settings["github_app_id"]
+    failed, said = host.try_to_run(caplog)
+    assert failed and "this host's image has runnerd" in said and "lacks runnerd-3" in said
+    assert "it has no github_app_id" in said
 
 
 def test_a_new_commit(host: FakeHost) -> None:

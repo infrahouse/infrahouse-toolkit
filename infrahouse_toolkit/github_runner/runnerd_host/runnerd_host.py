@@ -16,6 +16,7 @@ from infrahouse_toolkit.github_runner.exceptions import (
     IHRunnerdHostFileError,
     IHRunnerdHostNotStarted,
     IHRunnerdHostRefused,
+    IHRunnerdHostSettingsError,
     IHRunnerdHostStepError,
     IHRunnerdHostTerminating,
 )
@@ -163,14 +164,18 @@ class RunnerdHost:  # pylint: disable=too-few-public-methods,too-many-instance-a
         :type deadline: Deadline
         :return: What was found.
         :rtype: HostState
-        :raises IHRunnerdHostSettingsError: If a setting is missing or wrong that this host needs.
+        :raises IHRunnerdHostSettingsError: If a setting is missing or wrong that this host needs. If the look failed
+            too, the message begins with why.
         :raises IHRunnerdHostError: If the host is one to leave alone, or doesn't say what it is: see :meth:`_state`.
         """
         try:
             state = self._state(deadline)
-        except IHRunnerdHostError:
+        except (IHRunnerdHostError, OSError) as err:
             # Wrong settings are to be mended in any case, and a run that names them last would be one run too many.
-            self._settings.check()
+            try:
+                self._settings.check()
+            except IHRunnerdHostSettingsError as wrong:
+                raise IHRunnerdHostSettingsError(f"{err}. {wrong}") from err
             raise
         self._settings.check(for_slot_image=state in (HostState.MISSING, HostState.MADE))
         return state
