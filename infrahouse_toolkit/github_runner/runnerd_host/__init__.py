@@ -13,7 +13,10 @@ it, with:
 * :class:`~infrahouse_toolkit.github_runner.runnerd_host.configs.RunnerdConfigs`: runnerd's configs, made from it;
 * :class:`~infrahouse_toolkit.github_runner.runnerd_host.unit.SystemdUnit` and
   :class:`~infrahouse_toolkit.github_runner.runnerd_host.multipass.Multipass`: what the host has;
-* :class:`~infrahouse_toolkit.github_runner.runnerd_host.commands.HostCommands`: how a command is run.
+* :class:`~infrahouse_toolkit.github_runner.runnerd_host.start_record.StartRecord`: what the host remembers of runnerd's
+  start, and :class:`~infrahouse_toolkit.github_runner.runnerd_host.drain.Drain`: whether it is terminating;
+* :class:`~infrahouse_toolkit.github_runner.runnerd_host.commands.HostCommands`: how a command is run, and
+  :class:`~infrahouse_toolkit.github_runner.runnerd_host.files.HostFiles`: how a file is written.
 
 ``ih-github runnerd-host`` is its command line.
 """

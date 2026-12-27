@@ -4,6 +4,8 @@ The time that a step has.
 
 import time
 
+from infrahouse_toolkit.github_runner.exceptions import IHRunnerdHostCommandTimeout
+
 
 class Deadline:
     """
@@ -36,6 +38,15 @@ class Deadline:
         return time.monotonic() - self._began
 
     # --- Public methods ---
+
+    def check(self) -> None:
+        """
+        Go on, unless the time is over.
+
+        :raises IHRunnerdHostCommandTimeout: If it is.
+        """
+        if self.left == 0:
+            raise IHRunnerdHostCommandTimeout("its time is over")
 
     def within(self, seconds: float) -> "Deadline":
         """

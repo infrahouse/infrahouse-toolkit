@@ -5,8 +5,9 @@ Multipass on a runnerd host: the snap, its daemon and the slots.
 import csv
 import io
 import os
+import re
 import time
-from typing import List, Optional
+from typing import List, Optional, Set, Tuple
 
 from infrahouse_toolkit.github_runner.exceptions import (
     IHRunnerdHostCommandError,
@@ -14,6 +15,7 @@ from infrahouse_toolkit.github_runner.exceptions import (
 )
 from infrahouse_toolkit.github_runner.runnerd_host.commands import HostCommands
 from infrahouse_toolkit.github_runner.runnerd_host.deadline import Deadline
+from infrahouse_toolkit.github_runner.runnerd_host.files import HostFiles
 from infrahouse_toolkit.github_runner.runnerd_host.paths import HostPaths
 from infrahouse_toolkit.github_runner.runnerd_host.unit import SystemdUnit
 from infrahouse_toolkit.github_runner.slot_image.stop import StopSignals
@@ -47,6 +49,10 @@ class Multipass:
     SNAPSHOT = "clean"
     #: How many slots that are missing a message names.
     NAMED = 10
+    #: What ``snap list`` has of a snap.
+    SNAP_COLUMNS = ["Name", "Version", "Rev", "Tracking", "Publisher", "Notes"]
+    #: What Multipass takes for the name of an instance or of a snapshot.
+    NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
     def __init__(self, commands: HostCommands, paths: HostPaths, stop: StopSignals) -> None:
         self._commands = commands
@@ -57,15 +63,13 @@ class Multipass:
     # --- Public properties ---
 
     @property
-    def revision(self) -> Optional[str]:
+    def revision(self) -> str:
         """
-        :return: The revision of the snap that the host uses. None if there is none.
+        :return: The revision of the snap that the host uses.
         :rtype: str
+        :raises OSError: If there is none.
         """
-        try:
-            return os.readlink(self._paths.multipass_revision)
-        except FileNotFoundError:
-            return None
+        return os.readlink(self._paths.multipass_revision)
 
     # --- Public methods ---
 
@@ -82,7 +86,9 @@ class Multipass:
         :rtype: list
         :raises IHRunnerdHostUnknown: If Multipass doesn't say which slots there are.
         """
-        ready = self._ready_slots(deadline.within(self.ANSWER_SECONDS)) if self._has_client() else set()
+        # Without its client, Multipass isn't installed.
+        is_installed = HostFiles.exists(self._paths.multipass)
+        ready = self._ready_slots(deadline.within(self.ANSWER_SECONDS)) if is_installed else set()
         lacking: List[str] = []
         for number in range(1, slots + 1):
             if f"{host}-{number}" not in ready:
@@ -103,12 +109,11 @@ class Multipass:
         # answer. Without any snap, this prints nothing to its stdout.
         listing = self._commands.ask(SNAP, "list", deadline=deadline).stdout
         rows = [line.split() for line in listing.splitlines()]
-        if rows and (rows[0][:1] != ["Name"] or rows[0][-1:] != ["Notes"]):
+        found = [row for row in rows[1:] if row[:1] == ["multipass"]]
+        is_whole = listing.endswith("\n") and rows[0] == self.SNAP_COLUMNS
+        if listing and not (is_whole and len(found) < 2 and all(len(row) == len(rows[0]) for row in found)):
             raise IHRunnerdHostCommandError(f"{SNAP} list printed {listing[:300]!r}, which is no list of snaps")
-        for row in rows[1:]:
-            if row[:1] == ["multipass"]:
-                return row[-1].split(",")
-        return None
+        return found[0][-1].split(",") if found else None
 
     def wait_for_daemon(self, seconds: float, deadline: Deadline) -> None:
         """
@@ -140,21 +145,15 @@ class Multipass:
 
     # --- Private methods ---
 
-    def _has_client(self) -> bool:
-        """
-        :return: Whether the host has Multipass's client.
-        :rtype: bool
-        """
-        return os.access(self._paths.multipass, os.X_OK)
-
     @classmethod
-    def _parse(cls, listing: str) -> set:
+    def _parse(cls, listing: str) -> Set[str]:
         """
-        :param listing: What ``multipass list --snapshots --format csv`` printed.
+        :param listing: What ``multipass list --snapshots --format csv`` printed: a line of titles, and one for each
+            snapshot, which ends with the snapshot's comment in quotes.
         :type listing: str
         :return: The instances that have the snapshot.
         :rtype: set
-        :raises IHRunnerdHostCommandError: If it is no list of snapshots.
+        :raises IHRunnerdHostCommandError: If it is no list of snapshots, or not all of one.
         """
         try:
             rows = list(csv.reader(io.StringIO(listing), strict=True))
@@ -162,9 +161,17 @@ class Multipass:
             raise IHRunnerdHostCommandError(f"it printed {listing[:300]!r}, which is no CSV: {err}") from err
         if not rows or rows[0][:2] != ["Instance", "Snapshot"]:
             raise IHRunnerdHostCommandError(f"it printed {listing[:300]!r}, which is no list of snapshots")
-        return {row[0] for row in rows[1:] if row[1:2] == [cls.SNAPSHOT]}
+        if not listing.endswith("\n"):
+            raise IHRunnerdHostCommandError(f"the list that it printed is cut off after {listing[-100:]!r}")
+        snapshots: Set[Tuple[str, str]] = set()
+        for row in rows[1:]:
+            name = (row[0], row[1]) if len(row) == len(rows[0]) else ("", "")
+            if name in snapshots or not all(map(cls.NAME.fullmatch, name)):
+                raise IHRunnerdHostCommandError(f"it printed the row {','.join(row)[:100]!r}, which is no snapshot's")
+            snapshots.add(name)
+        return {instance for instance, snapshot in snapshots if snapshot == cls.SNAPSHOT}
 
-    def _ready_slots(self, waiting: Deadline) -> set:
+    def _ready_slots(self, waiting: Deadline) -> Set[str]:
         """
         :param waiting: How long the daemon may take.
         :type waiting: Deadline

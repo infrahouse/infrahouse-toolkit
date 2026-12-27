@@ -7,10 +7,10 @@ import selectors
 import signal
 import subprocess
 import time
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from dataclasses import dataclass
 from logging import getLogger
-from typing import Callable, Dict, Iterator, List, Mapping, Optional, Sequence
+from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from infrahouse_toolkit.github_runner.exceptions import (
     IHRunnerdHostCommandError,
@@ -64,8 +64,8 @@ class HostCommands:
 
     def __init__(self, stop: StopSignals) -> None:
         self._stop = stop
-        #: Called between the steps of a wait. What it raises ends the command.
-        self._check: Callable[[], None] = stop.check
+        #: What the log has already of each command that didn't answer: a wait asks the same again and again.
+        self._told: Dict[Tuple[str, ...], List[str]] = {}
         #: File descriptors that every command inherits: see :meth:`share`.
         self._shared: List[int] = []
 
@@ -73,7 +73,8 @@ class HostCommands:
 
     def ask(self, *argv: str, deadline: Deadline, answers: Sequence[int] = (0,)) -> Answer:
         """
-        Ask about the host. What the command prints goes nowhere else.
+        Ask about the host. What the command prints is in the log only if it is no answer, however the command ended,
+        and only once if it says the same again.
 
         :param argv: The command: its full path, and its arguments.
         :type argv: str
@@ -87,8 +88,8 @@ class HostCommands:
             long.
         :raises SystemExit: If a signal asked for a stop. The command has ended by then.
         """
-        stdout: List[bytes] = []
-        stderr = TerminalText()
+        answer: List[bytes] = []
+        stdout, stderr = TerminalText(), TerminalText()
         size = 0
 
         def _take(data: bytes) -> None:
@@ -98,16 +99,26 @@ class HostCommands:
             """
             nonlocal size
             size += len(data)
+            stdout.add(data)
             if size <= self.ANSWER_BYTES:
-                stdout.append(data)
+                answer.append(data)
 
-        code = self._run(argv, deadline, {}, _take, stderr.add)
-        printed = b"".join(stdout).decode("utf-8", errors="replace")
+        is_answered = False
+        try:
+            code = self._run(argv, deadline, {}, _take, stderr.add)
+            is_answered = code in answers and size <= self.ANSWER_BYTES
+        except IHRunnerdHostCommandTimeout as err:
+            raise IHRunnerdHostCommandTimeout(f"{err}: {self._end_of(stdout, stderr)}") from err
+        finally:
+            lines = [*stdout.lines, *stderr.lines]
+            if not is_answered and self._told.get(argv) != lines:
+                self._told[argv] = lines
+                self._log(lines)
         if code not in answers:
-            raise IHRunnerdHostCommandError(self._failed(argv, code, stderr))
+            raise IHRunnerdHostCommandError(self._failed(argv, code, stdout, stderr))
         if size > self.ANSWER_BYTES:
             raise IHRunnerdHostCommandError(f"{' '.join(argv)} printed {size} bytes, which is no answer")
-        return Answer(code, printed)
+        return Answer(code, b"".join(answer).decode("utf-8", errors="replace"))
 
     def do(self, *argv: str, deadline: Deadline, environment: Optional[Mapping[str, str]] = None) -> None:
         """
@@ -125,9 +136,10 @@ class HostCommands:
         output = TerminalText()
         try:
             code = self._run(argv, deadline, environment or {}, output.add, None)
+        except IHRunnerdHostCommandTimeout as err:
+            raise IHRunnerdHostCommandTimeout(f"{err}: {self._end_of(output)}") from err
         finally:
-            for line in output.lines:
-                LOG.info("  | %s", line)
+            self._log(output.lines)
         if code != 0:
             raise IHRunnerdHostCommandError(self._failed(argv, code, output))
 
@@ -138,24 +150,6 @@ class HostCommands:
         :type descriptor: int
         """
         self._shared.append(descriptor)
-
-    @contextmanager
-    def uninterrupted(self) -> Iterator[None]:
-        """
-        Run the commands of the ``with`` block one after the other, also if a signal asks for a stop meanwhile. Their
-        time still ends. The stop comes with the block's end.
-
-        :return: The block's context.
-        :rtype: Iterator
-        :raises SystemExit: If a signal asked for a stop before the block, or during it.
-        """
-        self._stop.check()
-        self._check = lambda: None
-        try:
-            yield
-        finally:
-            self._check = self._stop.check
-        self._stop.check()
 
     # --- Private methods ---
 
@@ -175,19 +169,29 @@ class HostCommands:
         process.wait()
 
     @staticmethod
-    def _failed(argv: Sequence[str], code: int, output: TerminalText) -> str:
+    def _end_of(*outputs: TerminalText) -> str:
+        """
+        :param outputs: What a command printed, to each of its outputs.
+        :type outputs: TerminalText
+        :return: The end of it, for a message.
+        :rtype: str
+        """
+        return " | ".join(output.end for output in outputs if output.end) or "it printed nothing"
+
+    @classmethod
+    def _failed(cls, argv: Sequence[str], code: int, *outputs: TerminalText) -> str:
         """
         :param argv: A command that failed.
         :type argv: Sequence
         :param code: Its exit code, negative for the number of the signal that it died of.
         :type code: int
-        :param output: What it printed.
-        :type output: TerminalText
+        :param outputs: What it printed, to each of its outputs.
+        :type outputs: TerminalText
         :return: How it ended, for a message.
         :rtype: str
         """
         how = f"exited {code}" if code >= 0 else f"died of signal {-code}"
-        return f"{' '.join(argv)} {how}: {output.end or 'it printed nothing'}"
+        return f"{' '.join(argv)} {how}: {cls._end_of(*outputs)}"
 
     def _follow(
         self,
@@ -226,12 +230,21 @@ class HostCommands:
             if ended and not ready:
                 return
             if heedful:
-                self._check()
+                self._stop.check()
             if deadline.left == 0:
                 raise TimeoutError
             if not selector.get_map():
                 # It has closed its output, and may go on.
                 time.sleep(0.01)
+
+    @staticmethod
+    def _log(lines: Sequence[str]) -> None:
+        """
+        :param lines: What a command printed. The mark tells it from the run's own lines.
+        :type lines: Sequence
+        """
+        for line in lines:
+            LOG.info("  | %s", line)
 
     def _run(  # pylint: disable=too-many-arguments
         self,
@@ -256,10 +269,12 @@ class HostCommands:
         :type stderr: Callable
         :return: Its exit code, negative for the number of the signal that it died of.
         :rtype: int
-        :raises IHRunnerdHostCommandError: If it can't be run, or takes too long.
+        :raises IHRunnerdHostCommandError: If it can't be run, or takes too long. It isn't run at all once the time is
+            over.
         :raises SystemExit: If a signal asked for a stop.
         """
-        self._check()
+        self._stop.check()
+        deadline.check()
         LOG.debug("Running %s", argv)
         variables: Dict[str, str] = {**self.ENVIRONMENT, **environment}
         try:

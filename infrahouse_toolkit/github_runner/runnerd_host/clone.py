@@ -3,13 +3,14 @@ runnerd's clone on a host.
 """
 
 import os
-import shutil
 
 from infrahouse_toolkit.github_runner.exceptions import IHRunnerdHostCommandError
 from infrahouse_toolkit.github_runner.runnerd_host.commands import HostCommands
 from infrahouse_toolkit.github_runner.runnerd_host.deadline import Deadline
+from infrahouse_toolkit.github_runner.runnerd_host.files import HostFiles
 
 GIT = "/usr/bin/git"
+RM = "/usr/bin/rm"
 
 
 class RunnerdClone:
@@ -54,13 +55,13 @@ class RunnerdClone:
         :raises IHRunnerdHostCommandError: If git fails, or the clone isn't at its commit in the end.
         """
         unfinished = f"{self._path}.unfinished"
-        self._remove(unfinished)
+        self._remove(unfinished, deadline)
         self._commands.do(GIT, "clone", "--quiet", self.URL, unfinished, deadline=deadline)
         self._commands.do(GIT, "-C", unfinished, "checkout", "--quiet", "--detach", self._commit, deadline=deadline)
         head = self._head(unfinished, deadline)
         if head != self._commit:
             raise IHRunnerdHostCommandError(f"{unfinished} is at {head or 'no commit'} after its checkout")
-        self._remove(self._path)
+        self._remove(self._path, deadline)
         os.rename(unfinished, self._path)
 
     # --- Private methods ---
@@ -78,11 +79,13 @@ class RunnerdClone:
         answer = self._commands.ask(GIT, "-C", path, "rev-parse", "HEAD", deadline=deadline, answers=(0, 128))
         return answer.stdout.strip() if answer.code == 0 else ""
 
-    @staticmethod
-    def _remove(path: str) -> None:
+    def _remove(self, path: str, deadline: Deadline) -> None:
         """
         :param path: A directory. It needn't be there.
         :type path: str
+        :param deadline: The time it has.
+        :type deadline: Deadline
         """
-        if os.path.lexists(path):
-            shutil.rmtree(path)
+        # A command, since that can be ended in the middle of its work.
+        if HostFiles.exists(path):
+            self._commands.do(RM, "--recursive", "--force", path, deadline=deadline)

@@ -60,24 +60,38 @@ IMAGE = {
 IN_THE_ID = {"cloud_init", "image", "disk", "apt_repositories", "packages", "prepull_images"}
 
 
-def _configs(**settings: Any) -> RunnerdConfigs:
+class HostConfigs(RunnerdConfigs):
     """
-    :param settings: Settings over the defaults.
-    :return: What makes the configs.
+    The configs of a host with the tests' settings.
+
+    :param settings: Settings over those.
+    :type settings: Any
     """
-    values = {**SETTINGS, "terminating_marker": "/marker", **settings}
-    return RunnerdConfigs(HostSettings(values, "host.json"), HostPaths())
+
+    def __init__(self, **settings: Any) -> None:
+        values = {**SETTINGS, "terminating_marker": "/marker", **settings}
+        super().__init__(HostSettings(values, "host.json"), HostPaths())
+
+    # --- Public properties ---
+
+    @property
+    def image_inputs(self) -> dict:
+        """
+        :return: What the image's ID covers of the host's config.
+        :rtype: dict
+        """
+        return {key: value for key, value in json.loads(self.image(processors=4)).items() if key in IN_THE_ID}
 
 
 def test_runnerd_config() -> None:
     """A host whose slots are from the slot image has the image, its cloud-init file and the disk besides."""
-    assert json.loads(_configs().runnerd(from_slot_image=True)) == FROM_SLOT_IMAGE
-    assert json.loads(_configs().runnerd(from_slot_image=False)) == SHIPPED
+    assert json.loads(HostConfigs().runnerd(from_slot_image=True)) == FROM_SLOT_IMAGE
+    assert json.loads(HostConfigs().runnerd(from_slot_image=False)) == SHIPPED
 
 
 def test_image_config() -> None:
     """It has the contents, and nothing that only runnerd's own run needs."""
-    assert json.loads(_configs().image(processors=16)) == IMAGE
+    assert json.loads(HostConfigs().image(processors=16)) == IMAGE
 
 
 @pytest.mark.parametrize(
@@ -85,7 +99,7 @@ def test_image_config() -> None:
 )
 def test_the_size_of_the_image_build(processors: int, slots: int, memory: int, cpus: int, shown: str) -> None:
     """It is what the host has, up to 4 processors and 8 GB."""
-    config = json.loads(_configs(slots=slots, slot_memory_gb=memory).image(processors))
+    config = json.loads(HostConfigs(slots=slots, slot_memory_gb=memory).image(processors))
     assert (config["cpus"], config["memory"]) == (cpus, shown)
 
 
@@ -102,17 +116,11 @@ def test_the_size_of_the_image_build(processors: int, slots: int, memory: int, c
 )
 def test_what_decides_the_image(settings: dict, is_the_same: bool) -> None:
     """Two hosts with the same disk and contents share an image, whatever else is different."""
-
-    def _inputs(**changed: Any) -> dict:
-        """What the ID covers of a host's config."""
-        config = json.loads(_configs(**changed).image(processors=4))
-        return {key: value for key, value in config.items() if key in IN_THE_ID}
-
-    assert (_inputs(**settings) == _inputs()) is is_the_same
+    assert (HostConfigs(**settings).image_inputs == HostConfigs().image_inputs) is is_the_same
 
 
 def test_the_files_are_ascii() -> None:
     """They end with a line feed, and hold any text."""
-    written = _configs(labels=["caf\u00e9"]).runnerd(from_slot_image=False)
+    written = HostConfigs(labels=["caf\u00e9"]).runnerd(from_slot_image=False)
     assert written.isascii() and written.endswith(b"}\n")
     assert json.loads(written)["labels"] == ["caf\u00e9"]

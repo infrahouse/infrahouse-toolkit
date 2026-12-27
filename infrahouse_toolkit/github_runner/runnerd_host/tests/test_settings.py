@@ -4,6 +4,7 @@ Tests for a runnerd host's settings file (SEC-94).
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -21,70 +22,94 @@ GOOD = {**SETTINGS, "terminating_marker": "/var/lib/runnerd-drain/terminating"}
 UNUSED = {"termination_hook_name", "asg_name"}
 
 
-def _load(tmp_path: Path, content: Any) -> HostSettings:
+class SettingsFile:
+    """
+    A settings file.
+
+    :param tmp_path: The test's directory.
+    :type tmp_path: Path
+    """
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.path = tmp_path / "host.json"
+
+    # --- Public methods ---
+
+    def load(self, content: Any) -> HostSettings:
+        """
+        :param content: The file's content: bytes, or a value to write as JSON.
+        :type content: Any
+        :return: The settings.
+        :rtype: HostSettings
+        """
+        self.path.write_bytes(content if isinstance(content, bytes) else json.dumps(content).encode())
+        return HostSettings.load(str(self.path))
+
+    def refusal(self, content: Any, for_slot_image: bool = True) -> str:
+        """
+        :param content: As :meth:`load` takes it.
+        :type content: Any
+        :param for_slot_image: Whether the host's slots come from the slot image.
+        :type for_slot_image: bool
+        :return: The message with which the settings are refused.
+        :rtype: str
+        """
+        with pytest.raises(IHRunnerdHostSettingsError) as refused:
+            self.load(content).check(for_slot_image)
+        said = str(refused.value)
+        assert said.isascii() and said.isprintable() and len(said) < 2000
+        return said
+
+
+@pytest.fixture(name="file")
+def _file(tmp_path: Path) -> SettingsFile:
     """
     :param tmp_path: The test's directory.
-    :param content: The file's content: bytes, or a value to write as JSON.
-    :return: The settings.
+    :return: A settings file, not written yet.
     """
-    path = tmp_path / "host.json"
-    path.write_bytes(content if isinstance(content, bytes) else json.dumps(content).encode())
-    return HostSettings.load(str(path))
+    return SettingsFile(tmp_path)
 
 
-def _refusal(tmp_path: Path, content: Any) -> str:
-    """
-    :param tmp_path: The test's directory.
-    :param content: As :func:`_load` takes it.
-    :return: The message with which the file is refused.
-    """
-    with pytest.raises(IHRunnerdHostSettingsError) as refused:
-        _load(tmp_path, content).check_slot_image()
-    said = str(refused.value)
-    assert said.isascii() and said.isprintable() and len(said) < 2000
-    return said
-
-
-def test_good_settings(tmp_path: Path) -> None:
+def test_good_settings(file: SettingsFile) -> None:
     """They pass, and a key that nobody knows doesn't matter."""
-    settings = _load(tmp_path, {**GOOD, "a_new_key": None})
-    settings.check_slot_image()
+    settings = file.load({**GOOD, "a_new_key": None})
+    settings.check(for_slot_image=True)
     assert settings.slots == ("runnerd", 3)
     assert {key: settings[key] for key in GOOD} == GOOD
 
 
 @pytest.mark.parametrize("key", SLOT_IMAGE_KEYS)
 @pytest.mark.parametrize("value", [None, "", 0, "wrong"])
-def test_the_five_keys(value: Any, key: str, tmp_path: Path) -> None:
+def test_the_five_keys(value: Any, key: str, file: SettingsFile) -> None:
     """Only a host that makes its slots needs them."""
-    settings = _load(tmp_path, {**GOOD, key: value})
+    settings = file.load({**GOOD, key: value})
     if key == "slot_image_bucket" and value == "wrong":
-        settings.check_slot_image()
+        settings.check(for_slot_image=True)
         return
     with pytest.raises(IHRunnerdHostSettingsError, match=f"This host makes its slots itself.*{key}"):
-        settings.check_slot_image()
+        settings.check(for_slot_image=True)
 
 
 @pytest.mark.parametrize("key", ["packages", "apt_repositories", "prepull_images"])
-def test_an_empty_list(key: str, tmp_path: Path) -> None:
+def test_an_empty_list(key: str, file: SettingsFile) -> None:
     """A pool's slots may need nothing."""
-    _load(tmp_path, {**GOOD, key: []}).check_slot_image()
+    file.load({**GOOD, key: []}).check(for_slot_image=True)
 
 
 @pytest.mark.parametrize("key", sorted(set(GOOD) - UNUSED))
 @pytest.mark.parametrize("value", [None, "", "missing"])
-def test_a_missing_key(value: Any, key: str, tmp_path: Path) -> None:
+def test_a_missing_key(value: Any, key: str, file: SettingsFile) -> None:
     """A null and an empty string, which Puppet makes of a null, count as missing."""
     settings = {**GOOD, key: value}
     if value == "missing":
         del settings[key]
-    said = _refusal(tmp_path, settings)
+    said = file.refusal(settings)
     assert f"is wrong, and nothing was changed: it has no {key}." in said
 
 
-def test_every_problem_is_named(tmp_path: Path) -> None:
+def test_every_problem_is_named(file: SettingsFile) -> None:
     """All of them in one message."""
-    said = _refusal(tmp_path, {**GOOD, "slots": 0, "slot_vcpus": None, "labels": [], "runnerd_commit": "main"})
+    said = file.refusal({**GOOD, "slots": 0, "slot_vcpus": None, "labels": [], "runnerd_commit": "main"})
     assert said.endswith(
         "it has no slot_vcpus; labels must be a list of one or more strings of printable characters, not []; "
         "slots must be a whole number, 1 or more, not 0; "
@@ -130,20 +155,60 @@ def test_every_problem_is_named(tmp_path: Path) -> None:
         ("apt_repositories", [{}]),
         ("apt_repositories", ["deb x"]),
         ("apt_repositories", [{"": 1}]),
+        ("apt_repositories", [{"name": "example"}]),
+        ("apt_repositories", [*SETTINGS["apt_repositories"], {"name": "example"}]),
+        ("apt_repositories", [{**SETTINGS["apt_repositories"][0], "components": []}]),
+        ("apt_repositories", [{**SETTINGS["apt_repositories"][0], "components": "main"}]),
+        ("apt_repositories", [{**SETTINGS["apt_repositories"][0], "url": 5}]),
+        ("apt_repositories", [{**SETTINGS["apt_repositories"][0], "suite": ""}]),
+        ("apt_repositories", SETTINGS["apt_repositories"][0]),
         ("prepull_images", ["postgres:18\n"]),
         ("prepull_images", [["postgres:18"]]),
     ],
 )
-def test_a_wrong_value(key: str, value: Any, tmp_path: Path) -> None:
+def test_a_wrong_value(key: str, value: Any, file: SettingsFile) -> None:
     """The message names the key, says what it has to be, and shows what it is."""
-    said = _refusal(tmp_path, {**GOOD, key: value})
+    said = file.refusal({**GOOD, key: value})
     assert f"{key} must be " in said and ", not " in said
 
 
-def test_text_that_a_shell_would_read(tmp_path: Path) -> None:
+@pytest.mark.parametrize("key", ["name", "url", "suite", "components", "key_url", "key_fingerprint"])
+def test_a_repository_without_a_key(key: str, file: SettingsFile) -> None:
+    """It has six, and runnerd's build fails without any of them. The host would have been set up halfway by then."""
+    repository = {name: value for name, value in SETTINGS["apt_repositories"][0].items() if name != key}
+    said = file.refusal({**GOOD, "apt_repositories": [repository]})
+    assert re.search("apt_repositories must be a list of objects, each with name, .* and components, a list", said)
+    assert not file.load({**GOOD, "apt_repositories": [repository]}).check()
+
+
+def test_the_problems_of_both_kinds(file: SettingsFile) -> None:
+    """A host that makes its slots hears of all of them at once, and one that has them only of its own."""
+    settings = {**GOOD, "github_app_id": None, "slot_image_bucket": None, "packages": "zsh", "labels": []}
+    said = file.refusal(settings)
+    assert said.startswith("This host makes its slots itself. ")
+    assert "it has no github_app_id; it has no slot_image_bucket; labels must be" in said
+    assert "; packages must be" in said
+    said = file.refusal(settings, for_slot_image=False)
+    assert said.startswith("The settings file ")
+    assert "it has no github_app_id; labels must be" in said
+    assert "slot_image_bucket" not in said and "packages" not in said
+
+
+@pytest.mark.parametrize("key", sorted({*GOOD, "a_new_key"} - UNUSED))
+def test_what_a_look_needs(key: str, file: SettingsFile) -> None:
+    """Three settings are needed to tell what the host is. The others are checked afterwards."""
+    settings = file.load({**GOOD, key: None})
+    if key in ("slots", "slot_host", "terminating_marker"):
+        with pytest.raises(IHRunnerdHostSettingsError, match=f"it has no {key}"):
+            settings.check_for_look()
+    else:
+        settings.check_for_look()
+
+
+def test_text_that_a_shell_would_read(file: SettingsFile) -> None:
     """It is text: nothing goes through a shell."""
     text = "a \"b\" 'c' $(id) `id` ; \\ \u00e9"
-    settings = _load(tmp_path, {**GOOD, "github_org_name": text, "labels": [text]})
+    settings = file.load({**GOOD, "github_org_name": text, "labels": [text]})
     assert (settings["github_org_name"], settings["labels"]) == (text, [text])
 
 
@@ -167,15 +232,15 @@ def test_text_that_a_shell_would_read(tmp_path: Path) -> None:
         pytest.param(b'{"a": "' + b"x" * 1024 * 1024 + b'"}', "is larger than 1048576 bytes", id="over 1 MB"),
     ],
 )
-def test_a_file_that_isnt_settings(content: bytes, why: str, tmp_path: Path) -> None:
+def test_a_file_that_isnt_settings(content: bytes, why: str, file: SettingsFile) -> None:
     """It is refused in one line, whatever it has."""
     with pytest.raises(IHRunnerdHostSettingsError, match=why):
-        _load(tmp_path, content)
+        file.load(content)
 
 
-def test_a_huge_number_of_slots(tmp_path: Path) -> None:
+def test_a_huge_number_of_slots(file: SettingsFile) -> None:
     """runnerd has no limit for it, so this is its number. The look for the slots is what bounds the work."""
-    assert _load(tmp_path, {**GOOD, "slots": 10**12}).slots == ("runnerd", 10**12)
+    assert file.load({**GOOD, "slots": 10**12}).slots == ("runnerd", 10**12)
 
 
 @pytest.mark.parametrize("name", ["no-such-file", "", "a\0b"])
@@ -183,3 +248,17 @@ def test_a_file_that_isnt_there(name: str, tmp_path: Path) -> None:
     """It is refused, and so is a directory."""
     with pytest.raises(IHRunnerdHostSettingsError, match="can't be read"):
         HostSettings.load(os.path.join(tmp_path, name))
+
+
+def test_a_named_pipe(file: SettingsFile) -> None:
+    """Nothing waits for somebody to write to it."""
+    os.mkfifo(file.path)
+    with pytest.raises(IHRunnerdHostSettingsError, match=r"can't be read: .*host.json isn't a file\.$"):
+        HostSettings.load(str(file.path))
+
+
+def test_a_link_to_the_file(file: SettingsFile, tmp_path: Path) -> None:
+    """It is as good as the file."""
+    file.load(GOOD)
+    (tmp_path / "link.json").symlink_to(file.path)
+    HostSettings.load(str(tmp_path / "link.json")).check(for_slot_image=True)

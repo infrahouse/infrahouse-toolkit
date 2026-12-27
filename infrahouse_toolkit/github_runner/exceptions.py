@@ -35,7 +35,11 @@ class IHRunnerdHostCommandError(IHRunnerdHostError):
 
 
 class IHRunnerdHostCommandTimeout(IHRunnerdHostCommandError):
-    """A command took longer than it may, and was ended."""
+    """A command took longer than it may, and was ended, or its step's time was over before it began."""
+
+
+class IHRunnerdHostFileError(IHRunnerdHostError):
+    """Something else is where the host has to have a file: a directory, a named pipe, or a file that is too large."""
 
 
 class IHRunnerdHostNotStarted(IHRunnerdHostError):
@@ -52,6 +56,10 @@ class IHRunnerdHostSettingsError(IHRunnerdHostError):
 
 class IHRunnerdHostStepError(IHRunnerdHostError):
     """A step failed. The message says which one, after how long, and why."""
+
+
+class IHRunnerdHostTerminating(IHRunnerdHostError):
+    """The host's drain has begun: the host is left alone, which is no failure."""
 
 
 class IHRunnerdHostUnknown(IHRunnerdHostError):

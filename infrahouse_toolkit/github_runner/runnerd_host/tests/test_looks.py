@@ -91,7 +91,20 @@ def test_a_unit_that_isnt_installed(host: FakeHost) -> None:
         pytest.param(SHOWN.replace("1234567890", "9" * 5000), id="a time of 5000 digits"),
         SHOWN.replace("NeedDaemonReload=no", "NeedDaemonReload=perhaps"),
         SHOWN.replace("LoadState=loaded", "LoadState="),
+        SHOWN.replace("LoadState=loaded", "LoadState=perhaps"),
         SHOWN.replace("UnitFileState=enabled\n", ""),
+        SHOWN.replace("UnitFileState=enabled\n", "UnitFileState\n"),
+        SHOWN.replace("UnitFileState=enabled\n", "UnitFileState=\n"),
+        SHOWN.replace("UnitFileState=enabled\n", "UnitFileState=Enabled\n"),
+        # Cut off, and so perhaps in the middle of a word.
+        SHOWN[:-1],
+        SHOWN + "UnitFileState=disabled\n",
+        SHOWN + SHOWN,
+        SHOWN + "\n",
+        SHOWN + "SubState=running\n",
+        # Active, and never became so.
+        SHOWN.replace("1234567890", "0"),
+        "Warning: The unit file changed on disk\n" + SHOWN,
         "Warning: The unit file changed on disk\n",
     ],
 )
@@ -110,6 +123,26 @@ def test_a_systemctl_that_fails(host: FakeHost) -> None:
     assert host.done == []
 
 
+def test_what_a_failed_look_prints(host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """It is in the log, once, however often the same is asked again."""
+    host.install_multipass()
+    host.faults["multipass list"] = 2, "list failed: cannot connect to the multipass socket\n"
+    with pytest.raises(IHRunnerdHostStepError, match="can't tell whether this host has its slots"):
+        host.run()
+    assert len(host.asked) > 10
+    assert [line for line in caplog.messages if line.startswith("  | ")] == [
+        "  | list failed: cannot connect to the multipass socket"
+    ]
+
+
+def test_what_a_look_prints_that_takes_too_long(host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """It is in the log and in the run's last line."""
+    host.seconds["show"] = 10_000
+    with pytest.raises(IHRunnerdHostStepError, match="took too long, and was ended: still at it$"):
+        host.run()
+    assert "  | still at it" in caplog.messages
+
+
 # --- multipass list --snapshots ---
 
 
@@ -119,13 +152,13 @@ def test_a_systemctl_that_fails(host: FakeHost) -> None:
         (HEADER, 2, ["runnerd-1", "runnerd-2"]),
         (HEADER + 'runnerd-1,clean,,""\nrunnerd-2,clean,,"a, b"\n', 2, []),
         (HEADER + 'runnerd-1,clean,,"two\nlines,clean"\nrunnerd-2,clean,,\n', 2, []),
+        (HEADER + 'runnerd-1,clean,,"a ""quoted"" one"\nrunnerd-2,clean,,""\n', 2, []),
         (HEADER + "runnerd-1,snapshot1,,\nrunnerd-1,clean,snapshot1,\nrunnerd-2,clean2,,\n", 2, ["runnerd-2"]),
         (HEADER + "runnerd-10,clean,,\nxrunnerd-1,clean,,\n", 1, ["runnerd-1"]),
         (HEADER + "".join(f"runnerd-{n},clean,,\n" for n in range(1, 10)), 10, ["runnerd-10"]),
         (HEADER + "".join(f"runnerd-{n},clean,,\n" for n in range(2, 11)), 10, ["runnerd-1"]),
         (HEADER + "".join(f"runnerd-{n},clean,,\n" for n in range(1, 11)), 10, []),
         (HEADER + "clean,runnerd-1,,\n", 1, ["runnerd-1"]),
-        (HEADER + "runnerd-1\n\n", 1, ["runnerd-1"]),
         (HEADER, 10**12, [f"runnerd-{n}" for n in range(1, 11)]),
     ],
 )
@@ -141,6 +174,16 @@ def test_the_slots(listing: str, slots: int, lacking: List[str], multipass_of: A
         ("No snapshots found.\n", "which is no list of snapshots"),
         ("Name,State,IPv4,Release,AllIPv4\nrunnerd-1,clean,,,\n", "which is no list of snapshots"),
         (HEADER + 'runnerd-1,clean,,"never closed\n', "which is no CSV"),
+        (HEADER + "runnerd-1,clean\n", "the row 'runnerd-1,clean', which is no snapshot's"),
+        (HEADER + "runnerd-1\n", "the row 'runnerd-1', which is no snapshot's"),
+        (HEADER + "\n", "the row '', which is no snapshot's"),
+        (HEADER + 'runnerd-1,clean,,"",\n', "which is no snapshot's"),
+        (HEADER + ',clean,,""\n', "which is no snapshot's"),
+        (HEADER + 'runnerd-1,,,""\n', "which is no snapshot's"),
+        (HEADER + 'runnerd-1,clean me,,""\n', "which is no snapshot's"),
+        (HEADER + 'runnerd-1,clean,,""\nrunnerd-1,clean,,""\n', "which is no snapshot's"),
+        (HEADER + 'runnerd-1,clean,,""', "is cut off after"),
+        (HEADER[:-1], "is cut off after"),
     ],
 )
 def test_what_multipass_never_prints(listing: str, why: str, multipass_of: Any) -> None:
@@ -200,10 +243,21 @@ def test_the_snap(listing: str, notes: Optional[List[str]], multipass_of: Any) -
     assert multipass_of(listing, command="snap list").notes(Deadline(60)) == notes
 
 
-def test_what_snap_never_prints(multipass_of: Any) -> None:
+@pytest.mark.parametrize(
+    "listing",
+    [
+        "error: something\n",
+        "Name  Notes\ncore22  base\n",
+        "Name  Version  Rev  Tracking  Publisher  Notes",
+        "Name  Version  Rev  Tracking  Publisher  Notes\nmultipass  1.16\n",
+        "Name  Version  Rev  Tracking  Publisher  Notes\nmultipass  1.16  2  x  c**  held",
+        "Name  Version  Rev  Tracking  Publisher  Notes\n" + "multipass  1.16  2  x  c**  held\n" * 2,
+    ],
+)
+def test_what_snap_never_prints(listing: str, multipass_of: Any) -> None:
     """It isn't read as "not installed"."""
     with pytest.raises(IHRunnerdHostCommandError, match="which is no list of snaps"):
-        multipass_of("error: something\n", command="snap list").notes(Deadline(60))
+        multipass_of(listing, command="snap list").notes(Deadline(60))
 
 
 def test_a_snapd_that_fails(host: FakeHost) -> None:
@@ -254,8 +308,8 @@ def test_the_clock_is_the_units(host: FakeHost) -> None:
     """systemd's times are read against the same clock that Python has."""
     assert Clock.monotonic(host.clock) == host.clock.now
     commands = mock.create_autospec(HostCommands, instance=True)
-    commands.ask.return_value.stdout = SHOWN.replace("1234567890", "0")
-    assert SystemdUnit(RUNNERD, commands).look(Deadline(30)).since == 0
+    commands.ask.return_value.stdout = SHOWN
+    assert SystemdUnit(RUNNERD, commands).look(Deadline(30)).since == 1234.56789
 
 
 def test_the_command_lines(host: FakeHost) -> None:

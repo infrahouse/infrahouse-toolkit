@@ -13,7 +13,12 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from unittest import mock
 
-from infrahouse_toolkit.github_runner.exceptions import IHRunnerdHostCommandTimeout
+import pytest
+
+from infrahouse_toolkit.github_runner.exceptions import (
+    IHRunnerdHostCommandTimeout,
+    IHRunnerdHostError,
+)
 from infrahouse_toolkit.github_runner.runnerd_host import (
     deadline,
     multipass,
@@ -23,6 +28,7 @@ from infrahouse_toolkit.github_runner.runnerd_host.commands import HostCommands
 from infrahouse_toolkit.github_runner.runnerd_host.paths import HostPaths
 from infrahouse_toolkit.github_runner.runnerd_host.runnerd_host import RunnerdHost
 from infrahouse_toolkit.github_runner.runnerd_host.settings import HostSettings
+from infrahouse_toolkit.github_runner.runnerd_host.start_record import StartRecord
 from infrahouse_toolkit.github_runner.slot_image.stop import StopSignals
 
 RUNNERD = "runnerd.service"
@@ -121,19 +127,37 @@ class FakeCommands(HostCommands):
         stdout: Callable[[bytes], None],
         stderr: Optional[Callable[[bytes], None]],
     ) -> int:
-        """Run a command: see :meth:`HostCommands._run`."""
-        self._check()
+        """
+        Have the host run a command: see :meth:`HostCommands._run`.
+
+        :param argv: The command.
+        :type argv: Sequence
+        :param deadline: The time it has.
+        :type deadline: Deadline
+        :param environment: Its variables besides the usual ones.
+        :type environment: Mapping
+        :param stdout: Takes what it prints.
+        :type stdout: Callable
+        :param stderr: Takes what it prints when it fails. None if ``stdout`` does.
+        :type stderr: Callable
+        :return: Its exit code.
+        :rtype: int
+        """
+        self._stop.check()
+        deadline.check()
         host = self._host
         host.environments[tuple(argv)] = dict(environment)
         (host.done if stderr is None else host.asked).append(host.short(argv))
         seconds = next((time for words, time in host.seconds.items() if words in host.short(argv)), 0)
         if seconds >= deadline.left:
+            # As a process that prints something, and then hangs.
+            (stderr or stdout)(b"still at it\n")
             host.clock.pass_time(deadline.left)
             raise IHRunnerdHostCommandTimeout(f"{' '.join(argv)} took too long, and was ended")
         host.clock.pass_time(seconds)
         code, said = host.answer(argv)
         (stdout if code == 0 or stderr is None else stderr)(said.encode())
-        self._check()
+        self._stop.check()
         return code
 
 
@@ -166,7 +190,7 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
         self.faults: Dict[str, Said] = {}
         #: What happens just before a command that has these words. Once.
         self.before: Dict[str, Callable[[], object]] = {}
-        #: How long a command takes that has these words, in seconds.
+        #: How long a command takes that has these words, in seconds. One that takes longer than it may prints a line.
         self.seconds: Dict[str, float] = {}
         self.snaps: Dict[str, str] = {"core22": "base"}
         self.packages: Set[str] = {"git"}
@@ -179,6 +203,7 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
         self.multipassd_since = 0.0
         for path in (self.paths.units, self.paths.etc, self.paths.rules_loader, self.paths.lock, self.paths.clone):
             os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.makedirs(os.path.dirname(self.paths.start_record), exist_ok=True)
         os.makedirs(self.paths.units, exist_ok=True)
 
     # --- Public properties ---
@@ -191,12 +216,17 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
         :rtype: dict
         """
         tree: Dict[str, Any] = {}
-        for path in sorted(self.root.rglob("*")):
-            status = path.lstat()
-            if str(path) == self.paths.lock:
-                continue
-            content = path.read_bytes() if path.is_file() else None
-            tree[str(path)] = (status.st_mode, content, status.st_mtime_ns if content is not None else None)
+        directories = [str(self.root)]
+        while directories:
+            with os.scandir(directories.pop()) as entries:
+                for entry in entries:
+                    status = entry.stat(follow_symlinks=False)
+                    is_file = entry.is_file(follow_symlinks=False)
+                    if entry.is_dir(follow_symlinks=False):
+                        directories.append(entry.path)
+                    if entry.path != self.paths.lock:
+                        content = Path(entry.path).read_bytes() if is_file else None
+                        tree[entry.path] = (status.st_mode, content, status.st_mtime_ns if is_file else None)
         return tree
 
     # --- Public methods ---
@@ -217,6 +247,21 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
         program = short.split()[0]
         return getattr(self, f"_{program.replace('-', '_').replace('.', '_')}")(list(argv[1:]))
 
+    def before_the_last_look(self, happens: Callable[[], object]) -> None:
+        """
+        Have something happen just before a run looks for the slots the second time, which is the last step's look.
+
+        :param happens: Makes it happen.
+        :type happens: Callable
+        """
+        words = "multipass list --snapshots"
+
+        def _first() -> None:
+            """The look at the host. The next one is the last step's."""
+            self.before[words] = happens
+
+        self.before[words] = _first
+
     def clone(self, path: Optional[str] = None, commit: str = COMMIT) -> None:
         """
         Put runnerd's clone on the host.
@@ -233,6 +278,17 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
         for name, content in CLONED.items():
             (clone / name).write_text(content)
 
+    def drain(self) -> None:
+        """Have the host's drain make its marker."""
+        self.marker.parent.mkdir(parents=True, exist_ok=True)
+        self.marker.touch()
+
+    def finish_setup(self) -> None:
+        """Make it a host that has made its slots, whose runnerd has started and serves."""
+        self.run()
+        self.asked.clear()
+        self.done.clear()
+
     def give_slots(self, *numbers: int, snapshot: bool = True) -> None:
         """
         Put slots on the host.
@@ -244,6 +300,15 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
         """
         self.install_multipass()
         self.vms.update({f"runnerd-{number}": snapshot for number in numbers})
+
+    def host(self, image_timeout: float = 900) -> RunnerdHost:
+        """
+        :param image_timeout: How long to wait for another host's image.
+        :type image_timeout: float
+        :return: The code under test, on this host.
+        :rtype: RunnerdHost
+        """
+        return RunnerdHost(HostSettings(self.settings, "host.json"), self.stop, image_timeout, self.paths)
 
     def install_multipass(self) -> None:
         """Put Multipass on the host, not held. Its daemon has run for long."""
@@ -271,6 +336,17 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
         image.write_text("the image")
         os.utime(image, (2_000_000_000, 2_000_000_000))
 
+    def remember_a_start(self, is_done: bool = True) -> None:
+        """
+        Write down that a run of the command has asked for runnerd's start.
+
+        :param is_done: Whether it has enabled the unit too.
+        :type is_done: bool
+        """
+        path = Path(self.paths.start_record)
+        path.write_bytes(StartRecord.DONE if is_done else StartRecord.ASKED)
+        path.chmod(0o644)
+
     def run(self, start: bool = True, image_timeout: float = 900) -> None:
         """
         Run the command's code on the host.
@@ -289,117 +365,6 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
             patches.enter_context(mock.patch.object(self.stop, "sleep", self._sleep))
             self.host(image_timeout).set_up(start)
 
-    def host(self, image_timeout: float = 900) -> RunnerdHost:
-        """
-        :param image_timeout: How long to wait for another host's image.
-        :type image_timeout: float
-        :return: The code under test, on this host.
-        :rtype: RunnerdHost
-        """
-        return RunnerdHost(HostSettings(self.settings, "host.json"), self.stop, image_timeout, self.paths)
-
-    def short(self, argv: Sequence[str]) -> str:
-        """
-        :param argv: A command.
-        :type argv: Sequence
-        :return: It in words: its program without the directory, and the host's paths without the test's directory.
-        :rtype: str
-        """
-        assert os.path.isabs(argv[0]), argv
-        return " ".join([os.path.basename(argv[0]), *argv[1:]]).replace(str(self.root), "")
-
-    # --- Private methods ---
-
-    def _apt_get(self, arguments: List[str]) -> Said:
-        """What ``apt-get`` does, as each method below that is named after a program."""
-        if "install" in arguments:
-            self.packages.update(arguments[arguments.index("install") + 1 :])
-        return 0, ""
-
-    def _dpkg_query(self, arguments: List[str]) -> Said:
-        return (0, "installed") if arguments[-1] in self.packages else (1, "no packages found matching it")
-
-    def _git(self, arguments: List[str]) -> Said:
-        if arguments[0] == "clone":
-            self.clone(arguments[-1], "f" * 40)
-            return 0, ""
-        head = Path(arguments[1]) / ".git/HEAD"
-        if arguments[2] == "checkout":
-            head.write_text(arguments[-1])
-            return 0, ""
-        return 0, f"{head.read_text()}\n"
-
-    def _ih_github(self, arguments: List[str]) -> Said:
-        assert Path(arguments[arguments.index("--config") + 1]).exists()
-        self.make_image()
-        return 0, "2026-12-26 00:00:00,000: INFO: the image is there"
-
-    def _multipass(self, arguments: List[str]) -> Said:
-        if "--snapshots" not in arguments:
-            return 0, "No instances found.\n"
-        rows = ["Instance,Snapshot,Parent,Comment"]
-        rows += [f'{name},clean,,""' for name, snapshot in self.vms.items() if snapshot]
-        return 0, "".join(f"{row}\n" for row in rows)
-
-    def _python3(self, arguments: List[str]) -> Said:
-        assert arguments[1:4] == ["build", "--force", "--config"]
-        self.vms = {f"runnerd-{number}": True for number in range(1, self.settings["slots"] + 1)}
-        return 0, ""
-
-    def _runnerd_check_names(self, _: List[str]) -> Said:
-        return 0, "the names are those"
-
-    def _sleep(self, seconds: float) -> None:
-        """
-        :param seconds: How long to let pass.
-        :type seconds: float
-        """
-        self.stop.check()
-        self.clock.pass_time(seconds)
-
-    def _snap(self, arguments: List[str]) -> Said:
-        if arguments[0] == "install":
-            self.install_multipass()
-            self.multipassd_since = self.clock.now
-        if arguments[0] == "refresh":
-            self.snaps["multipass"] = "held"
-        if arguments[0] == "list":
-            rows = [f"{name}  1.16.1  15319  latest/stable  canonical**  {notes}" for name, notes in self.snaps.items()]
-            return 0, "\n".join(["Name  Version  Rev  Tracking  Publisher  Notes", *rows]) if rows else ""
-        return 0, ""
-
-    def _systemctl(self, arguments: List[str]) -> Said:
-        if arguments[0] == "daemon-reload":
-            self.load_units()
-            return 0, ""
-        unit = self.units.get(arguments[-1], ["inactive", ""])
-        path = Path(self.paths.units, arguments[-1])
-        is_there = path.exists() or arguments[-1] == MULTIPASSD
-        if arguments[0] == "show":
-            load = "loaded" if arguments[-1] in self.loaded or arguments[-1] == MULTIPASSD else "not-found"
-            stale = path.exists() and self.loaded.get(arguments[-1]) != path.stat().st_mtime_ns
-            since = int(self.multipassd_since * 1_000_000) if arguments[-1] == MULTIPASSD else 0
-            return 0, (
-                f"ActiveEnterTimestampMonotonic={since}\nActiveState={unit[0] if is_there else 'inactive'}\n"
-                f"LoadState={load}\nNeedDaemonReload={'yes' if load == 'loaded' and stale else 'no'}\n"
-                f"UnitFileState={unit[1] if is_there else ''}\n"
-            )
-        if not is_there:
-            return 1, f"Unit {arguments[-1]} does not exist"
-        if arguments[0] == "start":
-            unit[0] = "active"
-        else:
-            unit[1] = {"enable": "enabled", "unmask": "disabled"}[arguments[0]]
-        return 0, ""
-
-    # --- What a host can be, for the tests ---
-
-    def finish_setup(self) -> None:
-        """Make it a host that has made its slots, whose runnerd has started and serves."""
-        self.run()
-        self.asked.clear()
-        self.done.clear()
-
     def ship(self, slots: int = 3) -> None:
         """
         Make it a host whose image came with runnerd, at an older commit, and with slots.
@@ -414,3 +379,210 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
             shutil.copy(Path(self.paths.clone, "linux", name), self.paths.units)
         self.load_units()
         self.units[RULES] = ["active", "enabled"]
+
+    def short(self, argv: Sequence[str]) -> str:
+        """
+        :param argv: A command.
+        :type argv: Sequence
+        :return: It in words: its program without the directory, and the host's paths without the test's directory.
+        :rtype: str
+        """
+        assert os.path.isabs(argv[0]), argv
+        return " ".join([os.path.basename(argv[0]), *argv[1:]]).replace(str(self.root), "")
+
+    def try_to_run(self, caplog: pytest.LogCaptureFixture, **options: Any) -> Tuple[bool, str]:
+        """
+        Run the command's code on the host, which may fail.
+
+        :param caplog: The log, which has only this run afterwards.
+        :type caplog: pytest.LogCaptureFixture
+        :param options: Options of :meth:`run`.
+        :type options: Any
+        :return: Whether it failed, and its last line.
+        :rtype: tuple
+        """
+        caplog.clear()
+        try:
+            self.run(**options)
+        except IHRunnerdHostError as err:
+            return True, str(err)
+        return False, caplog.messages[-1]
+
+    # --- Private methods ---
+
+    def _sleep(self, seconds: float) -> None:
+        """
+        Let time pass, as :meth:`StopSignals.sleep` does.
+
+        :param seconds: How long.
+        :type seconds: float
+        """
+        self.stop.check()
+        self.clock.pass_time(seconds)
+
+    # --- Private methods: the host's programs, each named after its own ---
+
+    def _apt_get(self, arguments: List[str]) -> Said:
+        """
+        Install packages.
+
+        :param arguments: Its arguments.
+        :type arguments: list
+        :return: Its exit code, and what it prints.
+        :rtype: tuple
+        """
+        if "install" in arguments:
+            self.packages.update(arguments[arguments.index("install") + 1 :])
+        return 0, ""
+
+    def _dpkg_query(self, arguments: List[str]) -> Said:
+        """
+        Say whether a package is installed.
+
+        :param arguments: Its arguments.
+        :type arguments: list
+        :return: Its exit code, and what it prints.
+        :rtype: tuple
+        """
+        return (0, "installed") if arguments[-1] in self.packages else (1, "no packages found matching it")
+
+    def _git(self, arguments: List[str]) -> Said:
+        """
+        Clone runnerd, at its last commit, or check one out, or say which one it is.
+
+        :param arguments: Its arguments.
+        :type arguments: list
+        :return: Its exit code, and what it prints.
+        :rtype: tuple
+        """
+        if arguments[0] == "clone":
+            self.clone(arguments[-1], "f" * 40)
+            return 0, ""
+        head = Path(arguments[1]) / ".git/HEAD"
+        if arguments[2] == "checkout":
+            head.write_text(arguments[-1])
+            return 0, ""
+        return 0, f"{head.read_text()}\n"
+
+    def _ih_github(self, arguments: List[str]) -> Said:
+        """
+        Get the slot image, as ``ih-github runner-slot-image`` does: in place of any file, but of no directory.
+
+        :param arguments: Its arguments.
+        :type arguments: list
+        :return: Its exit code, and what it prints.
+        :rtype: tuple
+        """
+        assert Path(arguments[arguments.index("--config") + 1]).exists()
+        Path(self.paths.image).unlink(missing_ok=True)
+        self.make_image()
+        return 0, "2026-12-26 00:00:00,000: INFO: the image is there"
+
+    def _multipass(self, arguments: List[str]) -> Said:
+        """
+        List the VMs' snapshots. Without that option, there is nothing to list.
+
+        :param arguments: Its arguments.
+        :type arguments: list
+        :return: Its exit code, and what it prints.
+        :rtype: tuple
+        """
+        if "--snapshots" not in arguments:
+            return 0, "No instances found.\n"
+        rows = ["Instance,Snapshot,Parent,Comment"]
+        rows += [f'{name},clean,,""' for name, snapshot in self.vms.items() if snapshot]
+        return 0, "".join(f"{row}\n" for row in rows)
+
+    def _python3(self, arguments: List[str]) -> Said:
+        """
+        Make the slots, as ``runnerd.py build --force`` does.
+
+        :param arguments: Its arguments.
+        :type arguments: list
+        :return: Its exit code, and what it prints.
+        :rtype: tuple
+        """
+        assert arguments[1:4] == ["build", "--force", "--config"]
+        assert Path(self.paths.image).read_text() == "the image"
+        self.vms = {f"runnerd-{number}": True for number in range(1, self.settings["slots"] + 1)}
+        return 0, ""
+
+    def _rm(self, arguments: List[str]) -> Said:
+        """
+        Remove a directory.
+
+        :param arguments: Its arguments.
+        :type arguments: list
+        :return: Its exit code, and what it prints.
+        :rtype: tuple
+        """
+        shutil.rmtree(arguments[-1])
+        return 0, ""
+
+    def _runnerd_check_names(self, arguments: List[str]) -> Said:
+        """
+        Say that Multipass's names are those that the rules expect.
+
+        :param arguments: Its arguments.
+        :type arguments: list
+        :return: Its exit code, and what it prints.
+        :rtype: tuple
+        """
+        assert not arguments
+        return 0, "the names are those"
+
+    def _snap(self, arguments: List[str]) -> Said:
+        """
+        Install Multipass, hold it, or list the snaps.
+
+        :param arguments: Its arguments.
+        :type arguments: list
+        :return: Its exit code, and what it prints.
+        :rtype: tuple
+        """
+        if arguments[0] == "install":
+            self.install_multipass()
+            self.multipassd_since = self.clock.now
+        if arguments[0] == "refresh":
+            self.snaps["multipass"] = "held"
+        if arguments[0] == "list":
+            rows = [f"{name}  1.16.1  15319  latest/stable  canonical**  {notes}" for name, notes in self.snaps.items()]
+            return 0, "".join(f"{row}\n" for row in ["Name  Version  Rev  Tracking  Publisher  Notes", *rows])
+        return 0, ""
+
+    def _systemctl(self, arguments: List[str]) -> Said:
+        """
+        Load the units, say what one is, or start, enable or unmask it.
+
+        :param arguments: Its arguments.
+        :type arguments: list
+        :return: Its exit code, and what it prints.
+        :rtype: tuple
+        """
+        if arguments[0] == "daemon-reload":
+            self.load_units()
+            return 0, ""
+        name = arguments[-1]
+        unit = self.units.get(name, ["inactive", ""])
+        path = Path(self.paths.units, name)
+        is_there = path.exists() or name == MULTIPASSD
+        if arguments[0] == "show":
+            load = "loaded" if name in self.loaded or name == MULTIPASSD else "not-found"
+            stale = path.exists() and self.loaded.get(name) != path.stat().st_mtime_ns
+            # Of a unit that isn't active, systemd soon forgets when it was.
+            since = self.multipassd_since if name == MULTIPASSD else 900 * (unit[0] in ("active", "reloading"))
+            return 0, (
+                f"ActiveEnterTimestampMonotonic={int(since * 1_000_000)}\n"
+                f"ActiveState={unit[0] if is_there else 'inactive'}\n"
+                f"LoadState={load}\nNeedDaemonReload={'yes' if load == 'loaded' and stale else 'no'}\n"
+                f"UnitFileState={unit[1] if is_there else ''}\n"
+            )
+        if not is_there:
+            return 1, f"Unit {name} does not exist"
+        if unit[1] == "masked" and arguments[0] != "unmask":
+            return 1, f"Unit {name} is masked"
+        if arguments[0] == "start":
+            unit[0] = "active"
+        else:
+            unit[1] = {"enable": "enabled", "unmask": "disabled"}[arguments[0]]
+        return 0, ""

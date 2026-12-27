@@ -30,6 +30,8 @@ class HostPaths:  # pylint: disable=too-many-instance-attributes
     records: str = "/var/lib/runnerd-host"
     #: The loader of the slots' firewall rules.
     rules_loader: str = "/usr/local/sbin/runnerd-slot-rules"
+    #: That runnerd may have started here. It isn't in ``records``, which a host whose image ships its slots never gets.
+    start_record: str = "/var/lib/runnerd-host.start"
     #: The toolkit's ``ih-github``, as a host has it.
     toolkit: str = "/usr/local/bin/ih-github"
     #: systemd's units.

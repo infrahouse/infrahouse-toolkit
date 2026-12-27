@@ -3,22 +3,26 @@ The steps of a runnerd host's setup.
 """
 
 import os
+import stat
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
 from infrahouse_toolkit.github_runner.exceptions import (
     IHRunnerdHostCommandError,
     IHRunnerdHostCommandTimeout,
+    IHRunnerdHostFileError,
     IHRunnerdHostNotStarted,
 )
 from infrahouse_toolkit.github_runner.runnerd_host.clone import RunnerdClone
 from infrahouse_toolkit.github_runner.runnerd_host.commands import HostCommands
 from infrahouse_toolkit.github_runner.runnerd_host.configs import RunnerdConfigs
 from infrahouse_toolkit.github_runner.runnerd_host.deadline import Deadline
+from infrahouse_toolkit.github_runner.runnerd_host.drain import Drain
 from infrahouse_toolkit.github_runner.runnerd_host.files import HostFiles
 from infrahouse_toolkit.github_runner.runnerd_host.multipass import SNAP, Multipass
 from infrahouse_toolkit.github_runner.runnerd_host.paths import HostPaths
 from infrahouse_toolkit.github_runner.runnerd_host.settings import HostSettings
+from infrahouse_toolkit.github_runner.runnerd_host.start_record import StartRecord
 from infrahouse_toolkit.github_runner.runnerd_host.unit import SYSTEMCTL, SystemdUnit
 
 APT_GET = "/usr/bin/apt-get"
@@ -49,10 +53,12 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
 
     Each one goes by what it makes, as the host has it. So a run after one that failed does only what is left.
 
-    :param settings: The host's settings.
+    :param settings: The host's settings, checked for what it is.
     :type settings: HostSettings
     :param paths: Where the host has things.
     :type paths: HostPaths
+    :param files: Reads and writes the host's files.
+    :type files: HostFiles
     :param commands: Runs the steps' commands.
     :type commands: HostCommands
     :param multipass: The host's Multipass.
@@ -65,6 +71,8 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
     #: What the slot image's step may take after its wait, in seconds: the image's ID (60), runnerd's build, which ends
     #: by itself within 3540, and the upload or the download (900).
     IMAGE_SECONDS = 4500
+    #: How large a file of runnerd's clone may be that the host gets, in bytes.
+    FILE_BYTES = 1024 * 1024
     #: How long the slots may take. ``runnerd.py build`` ends by itself within 2040 s, and Multipass is asked before
     #: and after it.
     SLOTS_SECONDS = 2400
@@ -73,12 +81,14 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
         self,
         settings: HostSettings,
         paths: HostPaths,
+        files: HostFiles,
         commands: HostCommands,
         multipass: Multipass,
         image_timeout: float,
     ) -> None:
         self._settings = settings
         self._paths = paths
+        self._files = files
         self._commands = commands
         self._multipass = multipass
         self._image_timeout = image_timeout
@@ -86,6 +96,8 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
         self._configs = RunnerdConfigs(settings, paths)
         self._runnerd = SystemdUnit("runnerd.service", commands)
         self._rules = SystemdUnit("runnerd-slot-rules.service", commands)
+        self._drain = Drain(settings["terminating_marker"])
+        self._start_record = StartRecord(paths.start_record, files)
 
     # --- Public methods ---
 
@@ -115,6 +127,13 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
             Step("wait for multipassd", 360, lambda deadline: self._multipass.wait_for_daemon(300, deadline)),
             Step("install the packages", 600, self._install_packages, self._has_packages),
         ]
+
+    def enabling(self) -> Step:
+        """
+        :return: The enabling of runnerd's unit, for a run that ended between runnerd's start and that.
+        :rtype: Step
+        """
+        return Step("enable runnerd's unit", 90, self._enable)
 
     def image(self) -> List[Step]:
         """
@@ -206,7 +225,7 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
         # What the check says holds for the Multipass that it asked. It leaves nothing to see, so that is written down.
         revision = self._multipass.revision
         self._commands.do(os.path.join(self._paths.clone, "linux", "runnerd-check-names"), deadline=deadline)
-        HostFiles.write(self._paths.names_record, f"{revision}\n".encode(), 0o644)
+        self._files.write(self._paths.names_record, f"{revision}\n".encode(), 0o644, deadline)
 
     def _command(self, *argv: str) -> Callable[[Deadline], None]:
         """
@@ -217,8 +236,7 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
         """
         return lambda deadline: self._commands.do(*argv, deadline=deadline)
 
-    @staticmethod
-    def _directory(name: str, path: str) -> Step:
+    def _directory(self, name: str, path: str) -> Step:
         """
         :param name: The step's name.
         :type name: str
@@ -228,8 +246,37 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
         :rtype: Step
         """
         return Step(
-            name, 30, lambda _: HostFiles.make_directory(path, 0o755), lambda _: HostFiles.has_directory(path, 0o755)
+            name,
+            30,
+            lambda deadline: self._files.make_directory(path, 0o755, deadline),
+            lambda deadline: self._files.has_directory(path, 0o755, deadline),
         )
+
+    def _enable(self, deadline: Deadline) -> None:
+        """
+        Enable runnerd's unit, which has been started: at the host's next boot, runnerd starts by itself.
+
+        :param deadline: The time it has.
+        :type deadline: Deadline
+        :raises IHRunnerdHostNotStarted: If runnerd isn't up, or if its unit isn't enabled in the end.
+        """
+        unit = self._runnerd.look(deadline)
+        if unit.active == "inactive":
+            raise IHRunnerdHostNotStarted(
+                "runnerd isn't started: systemd has skipped it, or it has stopped. See 'systemctl status runnerd'"
+            )
+        if not unit.is_enabled:
+            self._runnerd.do("enable", deadline=deadline)
+            unit = self._runnerd.look(deadline)
+            if not unit.is_enabled:
+                raise IHRunnerdHostNotStarted(
+                    f"runnerd's unit isn't enabled after 'systemctl enable': systemd calls it {unit.file or 'absent'}"
+                )
+        self._start_record.finish(deadline)
+        if not unit.is_up:
+            raise IHRunnerdHostNotStarted(
+                f"runnerd is {unit.active} right after its start. See 'journalctl -u runnerd'"
+            )
 
     def _file(self, name: str, path: str, content: bytes) -> Step:
         """
@@ -243,14 +290,19 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
         :rtype: Step
         """
 
-        def _write(_: Deadline) -> None:
-            """Write the file, and make its directory first."""
-            HostFiles.make_directory(self._paths.etc, 0o755)
-            HostFiles.write(path, content, 0o644)
+        def _write(deadline: Deadline) -> None:
+            """
+            Write the file, and make its directory first.
 
-        return Step(name, 30, _write, lambda _: HostFiles.has(path, content, 0o644))
+            :param deadline: The time it has.
+            :type deadline: Deadline
+            """
+            self._files.make_directory(self._paths.etc, 0o755, deadline)
+            self._files.write(path, content, 0o644, deadline)
 
-    def _files(self) -> List[tuple]:
+        return Step(name, 30, _write, lambda deadline: self._files.has(path, content, 0o644, deadline))
+
+    def _from_clone(self) -> List[tuple]:
         """
         :return: The files that the host has from runnerd's clone: each with its content and its permissions.
         :rtype: list
@@ -264,41 +316,49 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
             (os.path.join(self._paths.units, self._rules.name), 0o644),
             (os.path.join(self._paths.units, self._runnerd.name), 0o644),
         ]:
-            with open(os.path.join(self._paths.clone, "linux", os.path.basename(path)), "rb") as source:
-                files.append((path, source.read(), mode))
+            source = os.path.join(self._paths.clone, "linux", os.path.basename(path))
+            files.append((path, self._files.read(source, self.FILE_BYTES), mode))
         return files
 
-    def _has_checked_names(self, _: Deadline) -> bool:
+    def _has_checked_names(self, deadline: Deadline) -> bool:
         """
-        :param _: The time it has.
-        :type _: Deadline
+        :param deadline: The time it has.
+        :type deadline: Deadline
         :return: Whether the check has passed for the Multipass that the host has now.
         :rtype: bool
         """
-        return HostFiles.has(self._paths.names_record, f"{self._multipass.revision}\n".encode(), 0o644)
+        return self._files.has(self._paths.names_record, f"{self._multipass.revision}\n".encode(), 0o644, deadline)
 
-    def _has_files(self, _: Deadline) -> bool:
+    def _has_files(self, deadline: Deadline) -> bool:
         """
-        :param _: The time it has.
-        :type _: Deadline
+        :param deadline: The time it has.
+        :type deadline: Deadline
         :return: Whether the host has the clone's files.
         :rtype: bool
         """
-        return all(HostFiles.has(*file) for file in self._files())
+        return all(self._files.has(*file, deadline) for file in self._from_clone())
 
     def _has_image(self, _: Deadline) -> bool:
         """
         :param _: The time it has.
         :type _: Deadline
         :return: Whether the host's slot image is newer than all it is made from. It gets its name once it is whole.
+            Whatever else has its name, such as an empty file, is no image, and is replaced by one.
         :rtype: bool
+        :raises IHRunnerdHostFileError: If a directory is there: no file can take its place.
         """
         try:
-            made = os.stat(self._paths.image).st_mtime_ns
+            image = os.lstat(self._paths.image)
         except FileNotFoundError:
             return False
+        if stat.S_ISDIR(image.st_mode):
+            raise IHRunnerdHostFileError(
+                f"{self._paths.image} is a directory, where the slot image has to be. Remove it"
+            )
+        if not stat.S_ISREG(image.st_mode) or image.st_size == 0:
+            return False
         inputs = (self._paths.image_config, self._paths.base_yaml, self._paths.script)
-        return all(made > os.stat(path).st_mtime_ns for path in inputs)
+        return all(image.st_mtime_ns > os.stat(path).st_mtime_ns for path in inputs)
 
     def _has_packages(self, deadline: Deadline) -> bool:
         """
@@ -343,14 +403,14 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
         looks = [unit.look(deadline) for unit in (self._rules, self._runnerd)]
         return all(look.load == "loaded" and not look.needs_reload for look in looks)
 
-    def _install_files(self, _: Deadline) -> None:
+    def _install_files(self, deadline: Deadline) -> None:
         """
-        :param _: The time it has.
-        :type _: Deadline
+        :param deadline: The time it has.
+        :type deadline: Deadline
         """
-        HostFiles.make_directory(self._paths.etc, 0o755)
-        for file in self._files():
-            HostFiles.write(*file)
+        self._files.make_directory(self._paths.etc, 0o755, deadline)
+        for file in self._from_clone():
+            self._files.write(*file, deadline)
 
     def _install_packages(self, deadline: Deadline) -> None:
         """
@@ -398,40 +458,39 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
 
     def _start(self, deadline: Deadline) -> None:
         """
-        Look for the slots, and start runnerd if the host has every one. Nothing that was seen earlier lets it start.
+        Look for the slots. If the host has every one, start runnerd and enable its unit. Nothing that was seen earlier
+        lets it start.
 
         :param deadline: The time it has.
         :type deadline: Deadline
         :raises IHRunnerdHostNotStarted: If runnerd is stopping, if the host lacks a slot, or if runnerd isn't up after
             its start.
+        :raises IHRunnerdHostTerminating: If the host's drain has begun. It may have done so during the look, which can
+            take minutes.
         """
         unit = self._runnerd.look(deadline)
+        if unit.is_up:
+            # It has started since the look at the host: by somebody else, or by itself after a crash.
+            if self._start_record.lacks_enabling(unit, deadline):
+                self._enable(deadline)
+            return
         if unit.is_stopping:
             raise IHRunnerdHostNotStarted("runnerd isn't started: it is stopping. Run this again once it has ended")
-        if not unit.is_up:
-            lacking = self._multipass.lacking(*self._settings.slots, deadline)
-            if lacking:
-                raise IHRunnerdHostNotStarted(
-                    f"runnerd isn't started: this host lacks {', '.join(lacking)}, or its snapshot "
-                    f"'{self._multipass.SNAPSHOT}'"
-                )
-        # A stop between the start and the unit's enabling would leave a runnerd that has started, and nothing that
-        # says so once it has ended.
-        with self._commands.uninterrupted():
-            if not unit.is_up:
-                if unit.is_masked:
-                    self._runnerd.do("unmask", deadline=deadline)
-                # A stop may have begun since the look: systemd then refuses the start, which would otherwise wait for
-                # the stop's end, with nobody to look for the slots.
-                self._runnerd.do("start", "--job-mode=fail", deadline=deadline)
-                unit = self._runnerd.look(deadline)
-                if unit.active == "inactive":
-                    raise IHRunnerdHostNotStarted(
-                        "runnerd isn't started: systemd has skipped it. See 'systemctl status runnerd'"
-                    )
-            if not unit.is_enabled:
-                self._runnerd.do("enable", deadline=deadline)
-        if not unit.is_up:
+        lacking = self._multipass.lacking(*self._settings.slots, deadline)
+        if lacking:
             raise IHRunnerdHostNotStarted(
-                f"runnerd is {unit.active} right after its start. See 'journalctl -u runnerd'"
+                f"runnerd isn't started: this host lacks {', '.join(lacking)}, or its snapshot "
+                f"'{self._multipass.SNAPSHOT}'"
             )
+        self._drain.check()
+        # From here on runnerd may start, whatever becomes of this run. If its unit is enabled, nothing is left to do
+        # after that, and the record is there for good.
+        if not (unit.is_enabled and self._start_record.is_there):
+            self._start_record.ask(deadline)
+        if unit.is_masked:
+            self._runnerd.do("unmask", deadline=deadline)
+        self._drain.check()
+        # A stop may have begun since the look: systemd then refuses the start, which would otherwise wait for the
+        # stop's end, with nobody to look for the slots.
+        self._runnerd.do("start", "--job-mode=fail", deadline=deadline)
+        self._enable(deadline)

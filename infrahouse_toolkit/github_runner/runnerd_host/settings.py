@@ -5,9 +5,13 @@ What a runnerd host is to be: the settings file of ``ih-github runnerd-host``.
 import json
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, List, Mapping, NoReturn, Tuple
+from typing import Any, Callable, Dict, Iterable, Mapping, NoReturn, Tuple
 
-from infrahouse_toolkit.github_runner.exceptions import IHRunnerdHostSettingsError
+from infrahouse_toolkit.github_runner.exceptions import (
+    IHRunnerdHostFileError,
+    IHRunnerdHostSettingsError,
+)
+from infrahouse_toolkit.github_runner.runnerd_host.files import HostFiles
 
 
 @dataclass(frozen=True)
@@ -67,12 +71,22 @@ BUCKET = Rule.pattern(
 )
 COMMIT = Rule.pattern(r"[0-9a-f]{40}", "a commit's full SHA, 40 lowercase hex digits")
 PATH = Rule.pattern(r"/[!-~]+", "an absolute path, without spaces")
-REPOSITORY = Rule("an object", lambda value: isinstance(value, dict) and len(value) > 0 and "" not in value)
+#: The components of a repository, of which there is at least one.
+COMPONENTS = Rule.list_of(TEXT, "a list of one or more strings of printable characters", least=1)
+#: The six keys that runnerd wants of a repository, and what it has under each. It checks what is in them, and whether
+#: there are more.
+REPOSITORY = Rule(
+    "a repository",
+    lambda value: isinstance(value, dict)
+    and all(TEXT.holds(value.get(key)) for key in ("name", "url", "suite", "key_url", "key_fingerprint"))
+    and COMPONENTS.holds(value.get("components")),
+)
 
 
 class HostSettings:
     """
-    The settings of a host, checked.
+    The settings of a host. Which ones it needs depends on what it is. So they are checked once that is known, with
+    :meth:`check`, and before with :meth:`check_for_look`. Nothing else is to be read before that.
 
     A key that this class doesn't know is ignored. The fact has some for the host's drain, which is Puppet's, and
     terraform-aws-actions-runner may add one before the toolkit reads it: a host with that module must still work.
@@ -81,7 +95,6 @@ class HostSettings:
     :type values: Mapping
     :param path: The file that they come from, for messages.
     :type path: str
-    :raises IHRunnerdHostSettingsError: If one that every host needs is missing or wrong. The message names all of them.
     """
 
     #: How large the file may be, in bytes.
@@ -104,20 +117,25 @@ class HostSettings:
         "runnerd_commit": COMMIT,
         "terminating_marker": PATH,
     }
+    #: Those that a look at the host needs.
+    LOOK_KEYS = ("slots", "slot_host", "terminating_marker")
     #: What a host needs whose slots come from the slot image. These are keys of the fact too. An image that ships its
     #: slots comes with a fact that may not have them.
     SLOT_IMAGE_RULES: Dict[str, Rule] = {
         "slot_disk_gb": NUMBER,
         "slot_image_bucket": BUCKET,
         "packages": Rule.list_of(TEXT, "a list of strings of printable characters"),
-        "apt_repositories": Rule.list_of(REPOSITORY, "a list of objects"),
+        "apt_repositories": Rule.list_of(
+            REPOSITORY,
+            "a list of objects, each with name, url, suite, key_url and key_fingerprint, which are strings, and "
+            "components, a list of one or more strings",
+        ),
         "prepull_images": Rule.list_of(TEXT, "a list of strings of printable characters"),
     }
 
     def __init__(self, values: Mapping[str, Any], path: str) -> None:
         self._values = values
         self._path = path
-        self._check(self.RULES)
 
     def __getitem__(self, key: str) -> Any:
         """
@@ -140,13 +158,35 @@ class HostSettings:
 
     # --- Public methods ---
 
-    def check_slot_image(self) -> None:
+    def check(self, for_slot_image: bool = False) -> None:
         """
-        Check what only a host needs whose slots come from the slot image.
+        Check what the host needs.
 
-        :raises IHRunnerdHostSettingsError: If a key is missing or wrong.
+        :param for_slot_image: Whether its slots come from the slot image, which takes more settings.
+        :type for_slot_image: bool
+        :raises IHRunnerdHostSettingsError: If a key is missing or wrong. The message names all of them.
         """
-        self._check(self.SLOT_IMAGE_RULES, "This host makes its slots itself. ")
+        rules = {**self.RULES, **self.SLOT_IMAGE_RULES} if for_slot_image else self.RULES
+        # Of a null inside a structured fact, Puppet makes an empty string.
+        missing = [key for key in rules if self._values.get(key) in (None, "")]
+        wrong = {key: rule for key, rule in rules.items() if key not in missing and not rule.holds(self._values[key])}
+        problems = [f"it has no {key}" for key in missing]
+        problems += [f"{key} must be {rule.words}, not {self._shown(self._values[key])}" for key, rule in wrong.items()]
+        if problems:
+            why = "This host makes its slots itself. " if {*missing, *wrong} & {*self.SLOT_IMAGE_RULES} else ""
+            raise IHRunnerdHostSettingsError(
+                f"{why}The settings file {self._path} is wrong, and nothing was changed: {'; '.join(problems)}."
+            )
+
+    def check_for_look(self) -> None:
+        """
+        Check what every host needs, if a look at this one isn't possible: what else it needs can't be told then.
+
+        :raises IHRunnerdHostSettingsError: If a key is missing or wrong that the look needs. The message names all that
+            are, of those that every host needs.
+        """
+        if not all(self.RULES[key].holds(self._values.get(key)) for key in self.LOOK_KEYS):
+            self.check()
 
     @classmethod
     def load(cls, path: str) -> "HostSettings":
@@ -155,16 +195,13 @@ class HostSettings:
         :type path: str
         :return: Its settings.
         :rtype: HostSettings
-        :raises IHRunnerdHostSettingsError: If it can't be read, isn't one JSON object, or lacks what every host needs.
+        :raises IHRunnerdHostSettingsError: If it can't be read, or isn't one JSON object.
         """
         try:
-            with open(path, "rb") as settings_file:
-                content = settings_file.read(cls.BYTES + 1)
-        except (OSError, ValueError) as err:
+            content = HostFiles.read(path, cls.BYTES)
+        except (IHRunnerdHostFileError, OSError, ValueError) as err:
             # ValueError: a null character in the path.
             raise IHRunnerdHostSettingsError(f"The settings file {path} can't be read: {err}.") from err
-        if len(content) > cls.BYTES:
-            raise IHRunnerdHostSettingsError(f"The settings file {path} is larger than {cls.BYTES} bytes.")
         try:
             values = json.loads(content.decode("utf-8"), parse_constant=cls._refuse)
         except RecursionError as err:
@@ -179,24 +216,6 @@ class HostSettings:
         return cls(values, path)
 
     # --- Private methods ---
-
-    def _check(self, rules: Mapping[str, Rule], why: str = "") -> None:
-        """
-        :param rules: What the settings have to be, by their keys.
-        :type rules: Mapping
-        :param why: Why the host needs them, if not every host does.
-        :type why: str
-        :raises IHRunnerdHostSettingsError: If a key is missing or wrong.
-        """
-        # Of a null inside a structured fact, Puppet makes an empty string.
-        missing = [key for key in rules if self._values.get(key) in (None, "")]
-        wrong = [key for key in rules if key not in missing and not rules[key].holds(self._values[key])]
-        problems: List[str] = [f"it has no {key}" for key in missing]
-        problems += [f"{key} must be {rules[key].words}, not {self._shown(self._values[key])}" for key in wrong]
-        if problems:
-            raise IHRunnerdHostSettingsError(
-                f"{why}The settings file {self._path} is wrong, and nothing was changed: {'; '.join(problems)}."
-            )
 
     @staticmethod
     def _is_deeper_than(value: Any, levels: int) -> bool:

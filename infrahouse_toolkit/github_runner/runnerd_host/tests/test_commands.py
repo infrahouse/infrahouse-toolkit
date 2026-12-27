@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, List
 
 import pytest
 
@@ -45,38 +45,53 @@ def _commands(stop: StopSignals) -> HostCommands:
     return HostCommands(stop)
 
 
-def _wait_for(path: Path) -> str:
+class Process:
     """
-    :param path: A file that a command writes.
-    :return: What it has, once it has a line.
-    """
-    until = time.monotonic() + PATIENCE
-    while not (path.exists() and path.read_text().endswith("\n")):
-        assert time.monotonic() < until, f"no {path}"
-        time.sleep(0.01)
-    return path.read_text()
+    A process that isn't this one's child: a command's.
 
+    :param pid: Its PID.
+    :type pid: int
+    """
 
-def _is_alive(pid: int) -> bool:
-    """
-    :param pid: A process that isn't this one's child.
-    :return: Whether it runs.
-    """
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
+    def __init__(self, pid: int) -> None:
+        self.pid = pid
 
+    # --- Public properties ---
 
-def _wait_for_end(pid: int) -> None:
-    """
-    :param pid: A process that has to end.
-    """
-    until = time.monotonic() + PATIENCE
-    while _is_alive(pid):
-        assert time.monotonic() < until, f"{pid} is still there"
-        time.sleep(0.01)
+    @property
+    def is_alive(self) -> bool:
+        """
+        :return: Whether it runs.
+        :rtype: bool
+        """
+        try:
+            os.kill(self.pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    # --- Public methods ---
+
+    @classmethod
+    def all_in(cls, path: Path) -> List["Process"]:
+        """
+        :param path: A file that a command writes PIDs to, in one line. It needn't be there yet.
+        :type path: Path
+        :return: Its processes.
+        :rtype: list
+        """
+        until = time.monotonic() + PATIENCE
+        while not (path.exists() and path.read_text().endswith("\n")):
+            assert time.monotonic() < until, f"no {path}"
+            time.sleep(0.01)
+        return [cls(int(pid)) for pid in path.read_text().split()]
+
+    def wait_for_end(self) -> None:
+        """Wait until it has ended, which it has to."""
+        until = time.monotonic() + PATIENCE
+        while self.is_alive:
+            assert time.monotonic() < until, f"{self.pid} is still there"
+            time.sleep(0.01)
 
 
 def test_an_answer(commands: HostCommands) -> None:
@@ -85,13 +100,59 @@ def test_an_answer(commands: HostCommands) -> None:
     assert (answer.code, answer.stdout) == (1, "yes\n")
 
 
-def test_no_answer(commands: HostCommands, caplog: pytest.LogCaptureFixture) -> None:
-    """Any other code is a failure, with the end of what the command said about it."""
+def test_an_answer_isnt_in_the_log(commands: HostCommands, caplog: pytest.LogCaptureFixture) -> None:
+    """Neither is what the command prints to its stderr besides."""
     caplog.set_level("INFO")
-    with pytest.raises(IHRunnerdHostCommandError) as failure:
-        commands.ask(SH, "-c", "echo out; for n in 1 2 3 4; do echo $n >&2; done; exit 7", deadline=Deadline(PATIENCE))
-    assert str(failure.value).endswith("exit 7 exited 7: 2 | 3 | 4")
+    commands.ask(SH, "-c", "echo yes; echo noise >&2", deadline=Deadline(PATIENCE))
     assert not caplog.messages
+
+
+@pytest.mark.parametrize(
+    "script, end, lines",
+    [
+        ("echo out; exit 7", "exited 7: out", ["  | out"]),
+        ("echo err >&2; exit 7", "exited 7: err", ["  | err"]),
+        (
+            "for n in 1 2 3 4; do echo o$n; echo e$n >&2; done; printf 'caf\\303\\251\\033[2K'; exit 7",
+            "exited 7: o3 | o4 | caf?? | e2 | e3 | e4",
+            [*(f"  | o{n}" for n in range(1, 5)), "  | caf??", *(f"  | e{n}" for n in range(1, 5))],
+        ),
+        ("exit 7", "exited 7: it printed nothing", []),
+    ],
+)
+def test_no_answer(
+    script: str, end: str, lines: List[str], commands: HostCommands, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Any other code is a failure. The message has the end of each output, and the log has all of both, cleaned."""
+    caplog.set_level("INFO")
+    for _ in range(2):
+        with pytest.raises(IHRunnerdHostCommandError) as failure:
+            commands.ask(SH, "-c", script, deadline=Deadline(PATIENCE))
+        assert str(failure.value).endswith(end), failure.value
+        # The second time it says the same, and the log has that already.
+        assert caplog.messages == lines
+    with pytest.raises(IHRunnerdHostCommandError):
+        commands.ask(SH, "-c", "echo something else; exit 7", deadline=Deadline(PATIENCE))
+    assert caplog.messages == [*lines, "  | something else"]
+
+
+def test_no_answer_in_time(commands: HostCommands, caplog: pytest.LogCaptureFixture) -> None:
+    """What the command had printed to both outputs by then is in the log and in the message."""
+    caplog.set_level("INFO")
+    script = "echo asking; echo no route >&2; exec sleep 1000"
+    with pytest.raises(
+        IHRunnerdHostCommandTimeout, match=r"sleep 1000 took too long, and was ended: asking \| no route$"
+    ):
+        commands.ask(SH, "-c", script, deadline=Deadline(1))
+    assert caplog.messages == ["  | asking", "  | no route"]
+
+
+@pytest.mark.parametrize("ask", [True, False])
+def test_out_of_time_before_it_begins(ask: bool, commands: HostCommands, tmp_path: Path) -> None:
+    """Once the time is over, no command is started."""
+    with pytest.raises(IHRunnerdHostCommandTimeout, match="its time is over"):
+        (commands.ask if ask else commands.do)(SH, "-c", f"touch {tmp_path}/ran", deadline=Deadline(0))
+    assert not (tmp_path / "ran").exists()
 
 
 def test_an_endless_answer(commands: HostCommands, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -174,10 +235,11 @@ def test_out_of_time(commands: HostCommands, tmp_path: Path) -> None:
         f"trap 'echo cleaning up; echo cleaned > {tmp_path}/cleaned; exit 0' TERM;"
         f" sleep 1000 & echo $! > {pids}; wait"
     )
-    with pytest.raises(IHRunnerdHostCommandTimeout, match="took too long, and was ended"):
+    with pytest.raises(IHRunnerdHostCommandTimeout, match="took too long, and was ended: cleaning up$"):
         commands.do(SH, "-c", script, deadline=Deadline(1))
-    assert _wait_for(tmp_path / "cleaned") == "cleaned\n"
-    _wait_for_end(int(pids.read_text()))
+    assert (tmp_path / "cleaned").read_text() == "cleaned\n"
+    for process in Process.all_in(pids):
+        process.wait_for_end()
 
 
 def test_a_command_that_ignores_sigterm(
@@ -189,8 +251,8 @@ def test_a_command_that_ignores_sigterm(
     script = f"trap '' TERM; sleep 1000 & echo $$ $! > {pids}; while :; do sleep 1; done"
     with pytest.raises(IHRunnerdHostCommandTimeout):
         commands.do(SH, "-c", script, deadline=Deadline(0.5))
-    for pid in _wait_for(pids).split():
-        _wait_for_end(int(pid))
+    for process in Process.all_in(pids):
+        process.wait_for_end()
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT])
@@ -200,34 +262,15 @@ def test_a_signal(signum: signal.Signals, commands: HostCommands, tmp_path: Path
 
     def _signal() -> None:
         """Signal this process once the command runs."""
-        _wait_for(pids)
+        Process.all_in(pids)
         os.kill(os.getpid(), signum)
 
     threading.Thread(target=_signal, daemon=True).start()
     with pytest.raises(SystemExit) as stopped:
         commands.do(SH, "-c", f"sleep 1000 & echo $$ $! > {pids}; wait", deadline=Deadline(PATIENCE))
     assert stopped.value.code == 128 + signum
-    for pid in pids.read_text().split():
-        _wait_for_end(int(pid))
-    with pytest.raises(SystemExit):
-        commands.do("/bin/echo", deadline=Deadline(PATIENCE))
-
-
-def test_uninterrupted(commands: HostCommands, tmp_path: Path) -> None:
-    """A signal ends nothing inside the block, and the run right after it."""
-    with pytest.raises(SystemExit):
-        with commands.uninterrupted():
-            commands.do(SH, "-c", f"kill -TERM {os.getpid()}; sleep 0.5; touch {tmp_path}/one", deadline=Deadline(9))
-            commands.do(SH, "-c", f"touch {tmp_path}/two", deadline=Deadline(9))
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["one", "two"]
-
-
-def test_uninterrupted_still_has_a_limit(commands: HostCommands) -> None:
-    """The time of a command ends there too, and signals count again after the block."""
-    with pytest.raises(IHRunnerdHostCommandTimeout):
-        with commands.uninterrupted():
-            commands.do("/bin/sleep", "1000", deadline=Deadline(0.3))
-    os.kill(os.getpid(), signal.SIGTERM)
+    for process in Process.all_in(pids):
+        process.wait_for_end()
     with pytest.raises(SystemExit):
         commands.do("/bin/echo", deadline=Deadline(PATIENCE))
 
@@ -241,11 +284,11 @@ def test_a_process_that_a_command_leaves(commands: HostCommands, tmp_path: Path)
             SH, "-c", f"sleep 1000 & echo $! > {pids}; echo done; exit {code}", deadline=Deadline(9), answers=(0, 1)
         )
         assert answer.stdout == "done\n"
-        left = int(_wait_for(pids))
+        left = Process.all_in(pids)[0]
         if code == 0:
-            assert _is_alive(left)
-            os.kill(left, signal.SIGKILL)
-        _wait_for_end(left)
+            assert left.is_alive
+            os.kill(left.pid, signal.SIGKILL)
+        left.wait_for_end()
 
 
 def test_a_command_that_closes_its_output(commands: HostCommands, tmp_path: Path) -> None:
@@ -264,11 +307,11 @@ def test_the_lock_is_the_commands_too(commands: HostCommands, tmp_path: Path) ->
     # As the kernel does when it kills the run: the lock isn't released, its descriptor is closed.
     os.close(lock.fileno())
     os.open("/dev/null", os.O_RDONLY)
-    left = int(_wait_for(pids))
+    left = Process.all_in(pids)[0]
     with pytest.raises(LockAcquireError):
         with SystemLock(lock_file, blocking=False):
             pass
-    os.kill(left, signal.SIGKILL)
-    _wait_for_end(left)
+    os.kill(left.pid, signal.SIGKILL)
+    left.wait_for_end()
     with SystemLock(lock_file, blocking=False):
         pass
