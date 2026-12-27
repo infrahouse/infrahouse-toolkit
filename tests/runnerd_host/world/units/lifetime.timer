@@ -1,0 +1,8 @@
+# The tests' process removes its containers. This is for one that has died. boot sets the time.
+[Unit]
+Description=Lifetime of the container
+[Timer]
+OnActiveSec=LIFETIME
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

@@ -11,3 +11,6 @@ extend_skip = [".terraform"]
 # A bare `pytest`, as tox runs it, collects what `make test` does. tests/integration deploys to AWS, from a
 # virtualenv of its own: `make test-integration` runs it.
 testpaths = ["infrahouse_toolkit", "scripts"]
+markers = [
+    "runnerd_host: sets runnerd hosts up in privileged containers. `make test-runnerd-host` runs it.",
+]

@@ -1,0 +1,29 @@
+#!/bin/bash
+# Makes the packages of the stand-ins, and the repository in the image that apt installs them from.
+set -euo pipefail
+mkdir -p /world/packages
+cd /world/packages
+
+package() { # package <name> <stand-in> <where it goes>
+  local tree
+  tree=$(mktemp -d)
+  chmod 0755 "$tree"
+  mkdir "$tree/DEBIAN"
+  printf '%s\n' "Package: $1" 'Version: 1:99-1' 'Architecture: all' 'Maintainer: nobody <nobody@example.com>' \
+    'Description: stand-in' > "$tree/DEBIAN/control"
+  [ -z "$2" ] || install -D -m 0755 "/world/bin/$2" "$tree$3"
+  if [ -e "/world/bin/$1.triggers" ]; then
+    install -m 0644 "/world/bin/$1.triggers" "$tree/DEBIAN/triggers"
+    install -m 0755 "/world/bin/$1.postinst" "$tree/DEBIAN/postinst"
+  fi
+  dpkg-deb --build "$tree" "$1.deb" > /dev/null
+}
+package git git /usr/bin/git
+package nftables nft /usr/sbin/nft
+package qemu-utils '' ''
+package manuals '' ''
+
+for deb in *.deb; do
+  dpkg-deb --field "$deb"
+  printf '%s\n' "Filename: ./$deb" "Size: $(stat -c %s "$deb")" "SHA256: $(sha256sum "$deb" | cut -d' ' -f1)" ''
+done > Packages

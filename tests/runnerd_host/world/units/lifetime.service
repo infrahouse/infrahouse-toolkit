@@ -1,0 +1,6 @@
+# Ends the container, which Docker then removes. --force: runnerd's unit waits for its jobs without a limit.
+[Unit]
+Description=End of the container's lifetime
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl poweroff --force

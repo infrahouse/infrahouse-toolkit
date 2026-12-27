@@ -35,6 +35,7 @@ pytest -xvvs infrahouse_toolkit/cli/ih_ec2/cmd_list/ -k "test_my_func"    # Sing
 make dist                       # Build wheel + sdist
 make package-standalone         # Build the standalone .deb, the released package, into dist/
 make package-smoke-test         # Install dist/*.deb on a clean ubuntu:noble and smoke-test it
+make test-runnerd-host          # Set runnerd hosts up in privileged containers, with dist/*.deb (needs Docker)
 make package-macos              # Build the macOS arm64 tarball for Homebrew into dist/ (arm64 Mac, pinned uv)
 make package-macos-smoke-test   # Unpack dist/*-macos-arm64.tar.gz as Homebrew would and smoke-test it
 make homebrew-test              # Run publish-homebrew's scripts against a local tap, gh and the token stubbed
@@ -82,7 +83,7 @@ Entry points are registered in `setup.py` `console_scripts`.
 | `ih-certbot` | Bundled certbot wrapper |
 | `ih-ec2` | EC2 instance management; Session Manager shells and tunnels, SSM Run Command |
 | `ih-elastic` | Elasticsearch cluster operations |
-| `ih-github` | GitHub: runners, CI/CD; the drift pull request; a runnerd host's token and its slot image |
+| `ih-github` | GitHub: runners, CI/CD; the drift pull request; a runnerd host's setup, its token and its slot image |
 | `ih-mysql` | MySQL/Percona cluster bootstrap |
 | `ih-openvpn` | OpenVPN certificate management |
 | `ih-plan` | Terraform plan helpers; `has-changes` says whether a saved plan has changes |
@@ -290,6 +291,57 @@ Entry points are registered in `setup.py` `console_scripts`.
   - Tests (`slot_image/tests/`): `fake_s3.py`, an HTTP server on localhost with the bucket's policy, faults and a clock
     the test moves, so that several processes share one bucket; `fake_runnerd.py`; `Host.run()` in the test's process,
     `Host.start()` in its own; `test_wait.py` puts a clock of its own in the place of the command's
+- `infrahouse_toolkit/github_runner/runnerd_host/` — `RunnerdHost`, behind `ih-github runnerd-host` (SEC-94): makes a
+  runnerd host's slots, unless its image came with them, and starts runnerd. The command's page has what it finds and
+  does, the settings (puppet-code writes them) and the files. `_look()` decides, `_plan()` lists the steps,
+  `HostSteps` has them
+  - Three rules hold everywhere. A look that fails is an `IHRunnerdHostError`, never "not there": `SystemdUnit` and
+    `Multipass` take only the whole output that they expect, and `HostFiles.exists()` raises what the system can't tell.
+    Nothing restarts, reloads or stops runnerd's unit, the rules' unit or multipassd. runnerd is started in one place,
+    `HostSteps._start()`, which looks for the slots itself, looks for the drain's marker after that and after an unmask,
+    and starts with `--job-mode=fail`: a start that waits for a stop's end would skip the look
+  - A `Step` goes by what it makes: `is_made` is asked before it and after it. One that leaves nothing to see (the
+    names' check) writes a record of what it holds for. Never take a marker for what a step makes.
+    `/var/lib/runnerd-host` says that the clone is the host's own: without it, a clone and a missing slot are an image
+    that was built wrong, and refused
+  - `StartRecord`, `/var/lib/runnerd-host.start`, is on the disk before the start is asked for, so it holds however the
+    run ends then. systemd alone doesn't tell: a unit that started, wasn't enabled and has stopped looks new. After it,
+    or an enabled unit, the plan is the start alone (`HostState.STARTED`): no slot, config or unit file is written
+    again. It never stands for the slots. Its contents: `ASKED`, and the unit's enabling is still to come; `DONE`; and
+    `SEEN`, of a start that a run has only found. Without `ASKED`, a runnerd that is up and disabled is somebody else's,
+    and left alone. Every look at runnerd's unit goes through `RunnerdUnit`, which writes `SEEN` down if systemd says
+    that runnerd has run (`UnitLook.has_run`) and nothing is written yet; a unit that is only masked or enabled isn't
+    that. So a look can write this one file, on a host that is refused too, and before the settings are checked
+  - Once runnerd has started, its slots are those of `runnerd.json` (`RunnerdConfigs.slots`), and never the settings',
+    which may ask for others by then. Before that the settings decide. The last step's look, and the slots' step, always
+    go by the config, which the run has just written on a host where runnerd is new. A config that doesn't say it is an
+    `IHRunnerdHostUnknown`
+  - A signal ends the command that is under way, and no other one runs, at the start too. `HostFiles` checks the signal
+    and the step's time before each file, and before a file gets its name; it never waits for a named pipe
+  - `HostSettings.check()` comes after the look, since what the host is decides which keys it needs: so one message
+    names all that are wrong, after the reason of a look that failed. `check_for_look()` has the three that the look
+    itself needs. Nothing else reads a setting before
+  - `rules.py` has what the values may be: the forms of the pinned runnerd (`SlotContents`, `Config`) for all that goes
+    into its configs, and the patterns of `cli/ih_github/params.py` for what becomes an option of the toolkit's own
+    commands (a test compares them). What it lets through, neither may refuse later, when the host is set up halfway.
+    So a later runnerd with other forms, or another key of a repository, needs a change here. An unknown key of the
+    settings themselves is ignored
+  - A new step needs a limit, and the page's longest run, which a test adds up, changes with it. The launch hook ends a
+    host after 1800 seconds
+  - `HostCommands` runs everything: full path, no shell, an environment of its own, pipes (the Multipass snap reads
+    nothing from a file, and what it writes to one is lost), a session that is ended with SIGTERM, then SIGKILL. The
+    commands inherit the lock's descriptor, so what a killed run leaves keeps other runs out. `TerminalText` is what a
+    command printed as a terminal would end up showing it, in ASCII, in bounded memory
+  - The slot image's step runs `ih-github runner-slot-image` as a command, so there is one implementation of it
+  - dpkg must never be cut off: every `apt-get` on the host refuses to work after that, Puppet's too. It dies as soon as
+    its `apt-get` does, although it is in a session of its own. So a command that has a dpkg at work gets an `Ending`:
+    SIGINT to `apt-get` alone, on which it lets its dpkg finish, and a minute before SIGTERM; `dpkg` itself would die of
+    SIGINT, and is only waited for. If one was cut off all the same, the packages' step finishes it. Its look goes by
+    dpkg's journal too, since dpkg still works when the packages count as installed; `apt-get check` tells a dpkg that
+    was cut off from one that is at work
+  - Tests: `runnerd_host/tests/` with `FakeHost`, the decision as a table that has to have every combination; and
+    `tests/runnerd_host/`, containers with systemd and the package from `dist/` (`make test-runnerd-host`,
+    packaging/README.md, "Container tests")
 - `infrahouse_toolkit/config_drift/` — `ConfigDriftPullRequest`, behind `ih-github config-drift-pr` (IH-215): opens
   an environment's drift pull request, or pushes an empty commit to the open one, as the GitHub App
   `infrahouse-config-drift`, so that CI plans it (GitHub starts no workflow for what a job's `GITHUB_TOKEN` pushes).

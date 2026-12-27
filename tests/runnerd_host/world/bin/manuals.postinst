@@ -1,0 +1,6 @@
+#!/bin/sh
+# As man-db's script: dpkg runs it for what others have installed, at the end of its work, when they count as installed
+# already; and again if it was cut off. It takes as many seconds as a test has written to /world/slow-dpkg.
+[ -e /world/slow-dpkg ] || exit 0
+touch /world/hanging
+sleep "$(cat /world/slow-dpkg)"

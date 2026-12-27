@@ -223,6 +223,32 @@ It runs in a virtualenv of its own, `.venv-integration`, which the target makes 
 `tests/integration/requirements.txt` with `INTEGRATION_PYTHON` (`python3` by default, 3.11 or newer): pytest-infrahouse
 needs isort 8, which the pylint in `requirements_dev.txt` doesn't allow.
 
+## Container tests
+
+`make test-runnerd-host` runs `ih-github runnerd-host` on hosts: containers of Ubuntu 24.04 with systemd, on which the
+standalone package from `dist/` is installed. CI does it once for each pull request, with the amd64 package that it has
+built (`runnerd host in containers` in `.github/workflows/python-CI.yml`). `make test` doesn't run it, and needs no
+Docker.
+
+```bash
+make package-standalone
+make test-runnerd-host
+```
+
+- **It needs Docker, and starts privileged containers:** systemd doesn't run in others. A privileged container has the
+  rights of root on the machine that Docker runs on. They have no network. The image's build needs one.
+- **The package in `dist/`** has to be the only one for Docker's architecture, and of this tree. A test fails if
+  `runnerd_host`'s modules in it are others.
+- **What is real:** systemd, apt, the package, and `ih-github runner-slot-image`. The stand-ins for `snap`,
+  `multipass`, `git`, `nft`, runnerd and S3 are in `tests/runnerd_host/world`. Each call that changes the host is a line
+  in the container's `/world/actions`, and a test can make a call fail or never end.
+- **Scenarios:** `tests/runnerd_host/scenarios.py`. Each has a host of its own, and all of them run at the same time,
+  before the first test. The tests in `test_hosts.py` then look at what they left. It takes about a minute.
+- **What stays:** nothing. Each session of the tests has its own image and containers, by a label, and removes them
+  however it ends. If its process is killed, each container ends an hour after its start, and Docker removes it. Its
+  image is left then: `docker image prune --all --filter label=infrahouse-toolkit.runnerd-host-tests`, when no such
+  tests run.
+
 ## macOS tarball
 
 `make package-macos` builds `dist/infrahouse-toolkit-<version>-macos-arm64.tar.gz` and its `.sha256`, the

@@ -1,0 +1,18 @@
+# Stand-in for runnerd's unit, with the relations that the real one has.
+[Unit]
+Description=runnerd: ephemeral GitHub Actions runners in Multipass VMs
+Requires=runnerd-slot-rules.service snap.multipass.multipassd.service
+After=runnerd-slot-rules.service snap.multipass.multipassd.service
+
+[Service]
+# The real one has no ExecStartPre and no ExecStartPost. Here a start returns once the stand-in heeds a SIGTERM.
+ExecStartPre=/usr/bin/rm -f /world/serving
+ExecStart=/usr/bin/python3 /root/runnerd/runnerd.py run --config /etc/runnerd/runnerd.json
+ExecStartPost=/usr/bin/bash -c 'until [ -e /world/serving ]; do sleep 0.05; done'
+Restart=on-failure
+RestartSec=30
+KillMode=mixed
+TimeoutStopSec=infinity
+
+[Install]
+WantedBy=multi-user.target

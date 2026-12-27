@@ -17,6 +17,7 @@ from infrahouse_toolkit.cli.ih_github.cmd_run import cmd_run
 from infrahouse_toolkit.cli.ih_github.cmd_runner import cmd_runner
 from infrahouse_toolkit.cli.ih_github.cmd_runner_app_token import cmd_runner_app_token
 from infrahouse_toolkit.cli.ih_github.cmd_runner_slot_image import cmd_runner_slot_image
+from infrahouse_toolkit.cli.ih_github.cmd_runnerd_host import cmd_runnerd_host
 from infrahouse_toolkit.cli.ih_github.cmd_scan import cmd_scan
 
 LOG = getLogger()
@@ -50,6 +51,7 @@ for cmd in [
     cmd_config_drift_pr,
     cmd_runner_app_token,
     cmd_runner_slot_image,
+    cmd_runnerd_host,
 ]:
     # noinspection PyTypeChecker
     ih_github.add_command(cmd)

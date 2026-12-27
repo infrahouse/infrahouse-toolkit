@@ -1,0 +1,9 @@
+#!/bin/bash
+# Stand-in for runnerd's check of the names that the slots' firewall rules go by.
+set -euo pipefail
+. /world/bin/lib.sh
+action runnerd-check-names
+# The first VM of a new host is this check's. In the daemon's log, for the order of the two.
+echo "the names' check launches its VM" >> /world/daemon
+/snap/bin/multipass list > /dev/null
+echo "runnerd-check-names: the names are those the slots' firewall rules expect"

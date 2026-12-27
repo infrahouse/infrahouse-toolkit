@@ -12,6 +12,7 @@ Subpackages
    infrahouse_toolkit.cli.ih_github.cmd_runner
    infrahouse_toolkit.cli.ih_github.cmd_runner_app_token
    infrahouse_toolkit.cli.ih_github.cmd_runner_slot_image
+   infrahouse_toolkit.cli.ih_github.cmd_runnerd_host
    infrahouse_toolkit.cli.ih_github.cmd_scan
 
 Submodules
