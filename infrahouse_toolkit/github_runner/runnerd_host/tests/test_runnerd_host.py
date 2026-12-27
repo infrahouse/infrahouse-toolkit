@@ -864,13 +864,13 @@ def test_every_wrong_setting_is_named(host: FakeHost, caplog: pytest.LogCaptureF
     before = host.tree
     failed, said = host.try_to_run(caplog)
     assert failed
-    for problem in ("it has no github_app_id", "it has no slot_image_bucket", "apt_repositories must be a list of obj"):
+    for problem in ("it has no github_app_id", "it has no slot_image_bucket", "apt_repositories[0] has no url"):
         assert problem in said
     assert (host.done, host.tree) == ([], before)
 
     host.ship()
     failed, said = host.try_to_run(caplog)
-    assert failed and said.endswith("host.json is wrong, and nothing was changed: it has no github_app_id.")
+    assert failed and said.endswith("host.json is wrong, and nothing was set up: it has no github_app_id.")
     assert host.done == []
 
 

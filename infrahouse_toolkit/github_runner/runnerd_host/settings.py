@@ -3,84 +3,15 @@ What a runnerd host is to be: the settings file of ``ih-github runnerd-host``.
 """
 
 import json
-import re
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, Mapping, NoReturn, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, NoReturn, Tuple
 
 from infrahouse_toolkit.github_runner.exceptions import (
     IHRunnerdHostFileError,
     IHRunnerdHostSettingsError,
 )
+from infrahouse_toolkit.github_runner.runnerd_host import rules
 from infrahouse_toolkit.github_runner.runnerd_host.files import HostFiles
-
-
-@dataclass(frozen=True)
-class Rule:
-    """
-    What a setting has to be.
-    """
-
-    #: It in words, for "slots must be ...".
-    words: str
-    #: Whether a value is one.
-    holds: Callable[[Any], bool]
-
-    # --- Public methods ---
-
-    @classmethod
-    def list_of(cls, item: "Rule", words: str, least: int = 0) -> "Rule":
-        """
-        :param item: What each item has to be.
-        :type item: Rule
-        :param words: The rule in words.
-        :type words: str
-        :param least: How many items there must be at least.
-        :type least: int
-        :return: The rule of such a list.
-        :rtype: Rule
-        """
-        return cls(words, lambda value: isinstance(value, list) and len(value) >= least and all(map(item.holds, value)))
-
-    @classmethod
-    def pattern(cls, pattern: str, words: str) -> "Rule":
-        """
-        :param pattern: The regular expression that has to match the whole string.
-        :type pattern: str
-        :param words: The rule in words.
-        :type words: str
-        :return: The rule of such a string.
-        :rtype: Rule
-        """
-        return cls(words, lambda value: isinstance(value, str) and re.fullmatch(pattern, value) is not None)
-
-
-#: A string for a config of runnerd's. runnerd checks what is in it.
-TEXT = Rule(
-    "a string of printable characters", lambda value: isinstance(value, str) and value.isprintable() and value != ""
-)
-#: JSON's true is a number in Python.
-NUMBER = Rule(
-    "a whole number, 1 or more", lambda value: isinstance(value, int) and not isinstance(value, bool) and value >= 1
-)
-#: As runnerd has it for its ``host`` and ``runner_prefix``.
-NAME = Rule.pattern(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", "a name: letters, digits, '.', '_' and '-', 64 at most")
-#: The region and the bucket are options of ``ih-github runner-slot-image``, which has the same patterns.
-REGION = Rule.pattern(r"[a-z]{2}(?:-[a-z]+)+-[0-9]{1,2}", "an AWS region's name, such as us-west-1")
-BUCKET = Rule.pattern(
-    r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", "a bucket's name: 3 to 63 lowercase letters, digits, '.' and '-'"
-)
-COMMIT = Rule.pattern(r"[0-9a-f]{40}", "a commit's full SHA, 40 lowercase hex digits")
-PATH = Rule.pattern(r"/[!-~]+", "an absolute path, without spaces")
-#: The components of a repository, of which there is at least one.
-COMPONENTS = Rule.list_of(TEXT, "a list of one or more strings of printable characters", least=1)
-#: The six keys that runnerd wants of a repository, and what it has under each. It checks what is in them, and whether
-#: there are more.
-REPOSITORY = Rule(
-    "a repository",
-    lambda value: isinstance(value, dict)
-    and all(TEXT.holds(value.get(key)) for key in ("name", "url", "suite", "key_url", "key_fingerprint"))
-    and COMPONENTS.holds(value.get("components")),
-)
+from infrahouse_toolkit.github_runner.runnerd_host.rules import ListRule, Rule
 
 
 class HostSettings:
@@ -104,34 +35,37 @@ class HostSettings:
     #: What every host needs. The last four are Puppet's own, and the others are keys of the ``runnerd`` fact, as
     #: terraform-aws-actions-runner's docs/runnerd.md tables them.
     RULES: Dict[str, Rule] = {
-        "github_org_name": TEXT,
-        "github_app_id": NUMBER,
-        "github_app_kms_key_arn": TEXT,
-        "labels": Rule.list_of(TEXT, "a list of one or more strings of printable characters", least=1),
-        "slots": NUMBER,
-        "slot_vcpus": NUMBER,
-        "slot_memory_gb": NUMBER,
-        "aws_region": REGION,
-        "slot_host": NAME,
-        "runner_prefix": NAME,
-        "runnerd_commit": COMMIT,
-        "terminating_marker": PATH,
+        "github_org_name": rules.ORGANIZATION,
+        "github_app_id": rules.NUMBER,
+        "github_app_kms_key_arn": rules.KMS_KEY,
+        "labels": ListRule("a list of one or more strings", rules.TEXT, least=1),
+        "slots": rules.NUMBER,
+        "slot_vcpus": rules.NUMBER,
+        "slot_memory_gb": rules.NUMBER,
+        "aws_region": rules.REGION,
+        "slot_host": rules.VM_NAME,
+        "runner_prefix": rules.RUNNER_NAME,
+        "runnerd_commit": rules.COMMIT,
+        "terminating_marker": rules.PATH,
     }
     #: Those that a look at the host needs.
     LOOK_KEYS = ("slots", "slot_host", "terminating_marker")
     #: What a host needs whose slots come from the slot image. These are keys of the fact too. An image that ships its
     #: slots comes with a fact that may not have them.
     SLOT_IMAGE_RULES: Dict[str, Rule] = {
-        "slot_disk_gb": NUMBER,
-        "slot_image_bucket": BUCKET,
-        "packages": Rule.list_of(TEXT, "a list of strings of printable characters"),
-        "apt_repositories": Rule.list_of(
-            REPOSITORY,
-            "a list of objects, each with name, url, suite, key_url and key_fingerprint, which are strings, and "
-            "components, a list of one or more strings",
-        ),
-        "prepull_images": Rule.list_of(TEXT, "a list of strings of printable characters"),
+        "slot_disk_gb": rules.NUMBER,
+        "slot_image_bucket": rules.BUCKET,
+        "packages": ListRule("a list of strings", rules.PACKAGE),
+        "apt_repositories": rules.REPOSITORIES,
+        "prepull_images": ListRule("a list of strings", rules.IMAGE),
     }
+    #: What runnerd begins its runners' names with: either of them can be it.
+    NAME_KEYS = ("slot_host", "runner_prefix")
+    #: How long a runner's name may be, by GitHub's rule, and what runnerd puts at its end: 8 hex digits.
+    RUNNER_NAME_LENGTH = 64
+    RUNNER_SUFFIX_DIGITS = 8
+    #: How many things that are wrong with one setting a message names.
+    NAMED = 5
 
     def __init__(self, values: Mapping[str, Any], path: str) -> None:
         self._values = values
@@ -166,16 +100,16 @@ class HostSettings:
         :type for_slot_image: bool
         :raises IHRunnerdHostSettingsError: If a key is missing or wrong. The message names all of them.
         """
-        rules = {**self.RULES, **self.SLOT_IMAGE_RULES} if for_slot_image else self.RULES
+        checked = {**self.RULES, **self.SLOT_IMAGE_RULES} if for_slot_image else self.RULES
         # Of a null inside a structured fact, Puppet makes an empty string.
-        missing = [key for key in rules if self._values.get(key) in (None, "")]
-        wrong = {key: rule for key, rule in rules.items() if key not in missing and not rule.holds(self._values[key])}
-        problems = [f"it has no {key}" for key in missing]
-        problems += [f"{key} must be {rule.words}, not {self._shown(self._values[key])}" for key, rule in wrong.items()]
+        missing = [key for key in checked if self._values.get(key) in (None, "")]
+        wrong = {key: self._problems(key, rule) for key, rule in checked.items() if key not in missing}
+        problems = [f"it has no {key}" for key in missing] + [each for found in wrong.values() for each in found]
         if problems:
-            why = "This host makes its slots itself. " if {*missing, *wrong} & {*self.SLOT_IMAGE_RULES} else ""
+            needed_for_image = [key for key in self.SLOT_IMAGE_RULES if key in missing or wrong.get(key)]
             raise IHRunnerdHostSettingsError(
-                f"{why}The settings file {self._path} is wrong, and nothing was changed: {'; '.join(problems)}."
+                f"{'This host makes its slots itself. ' if needed_for_image else ''}The settings file {self._path} is "
+                f"wrong, and nothing was set up: {'; '.join(problems)}."
             )
 
     def check_for_look(self) -> None:
@@ -185,7 +119,7 @@ class HostSettings:
         :raises IHRunnerdHostSettingsError: If a key is missing or wrong that the look needs. The message names all that
             are, of those that every host needs.
         """
-        if not all(self.RULES[key].holds(self._values.get(key)) for key in self.LOOK_KEYS):
+        if any(self.RULES[key].problems(key, self._values.get(key)) for key in self.LOOK_KEYS):
             self.check()
 
     @classmethod
@@ -233,6 +167,28 @@ class HostSettings:
             layer = [inner for each in nested for inner in (each.values() if isinstance(each, dict) else each)]
         return any(isinstance(each, (dict, list)) for each in layer)
 
+    def _problems(self, key: str, rule: Rule) -> List[str]:
+        """
+        :param key: The key of a setting that isn't missing.
+        :type key: str
+        :param rule: What it has to be.
+        :type rule: Rule
+        :return: What is wrong with it. If that is a lot, the first :attr:`NAMED` problems, and how many there are more.
+        :rtype: list
+        """
+        value = self._values[key]
+        problems = rule.problems(key, value)
+        if len(problems) > self.NAMED:
+            return [*problems[: self.NAMED], f"{len(problems) - self.NAMED} more in {key}"]
+        if key in self.NAME_KEYS and not problems:
+            slots = self._values.get("slots")
+            # Without a number, that of one slot: then the name is too long in any case.
+            last = 1 if self.RULES["slots"].problems("slots", slots) else slots
+            longest = max(0, self.RUNNER_NAME_LENGTH - len(f"-{last}-") - self.RUNNER_SUFFIX_DIGITS)
+            if len(value) > longest:
+                return [f"{key} must have {longest} characters at most for this number of slots, not {len(value)}"]
+        return problems
+
     @staticmethod
     def _refuse(constant: str) -> NoReturn:
         """
@@ -241,14 +197,3 @@ class HostSettings:
         :raises ValueError: Always.
         """
         raise ValueError(f"{constant} is no value")
-
-    @staticmethod
-    def _shown(value: Any) -> str:
-        """
-        :param value: A wrong value.
-        :type value: Any
-        :return: It as JSON, for a message. A long one is cut.
-        :rtype: str
-        """
-        shown = json.dumps(value)
-        return shown if len(shown) <= 60 else f"{shown[:60]}..."
