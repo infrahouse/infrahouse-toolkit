@@ -10,14 +10,17 @@
         ih-github runnerd-host --settings /etc/runnerd/host.json
 
     Root runs it: Puppet, at each of its runs while runnerd isn't up, or a person. A run with nothing to do changes
-    nothing. One that failed is followed by another one, which goes on from the step that failed.
+    nothing, but that it writes down a start of runnerd that it is the first one to see. One that failed is followed by
+    another one, which goes on from the step that failed.
 
     **What it does** depends on what it finds on the host:
 
     - *runnerd is up*: nothing. If the last run that started it ended before it had enabled its unit, the unit is
-      enabled. A runnerd that somebody else has started is left as it is, enabled or not.
+      enabled. A runnerd that somebody else has started is left as it is, enabled or not. The first run that sees it
+      writes that down.
     - *runnerd has started here before, and isn't up*: it is started, if the host has every slot. Nothing else is done,
-      whatever the settings are by now: it goes on with what it ran with.
+      whatever the settings are by now: it goes on with what it ran with. Its slots are therefore the ones that
+      ``runnerd.json`` names, and not those of the settings.
     - *The host has to make its slots*: it lacks a slot, or a slot's snapshot ``clean``, and runnerd has never started
       here. The steps are those of runnerd's README, in its order: Multipass, ``git``, ``nftables`` and ``qemu-utils``,
       runnerd's clone at its commit, the slots' firewall rules and the units, ``runnerd-check-names``, the slot image,
@@ -27,15 +30,18 @@
       unit is started and enabled, unless it is, ``runnerd.json`` is written, and runnerd is started. Nothing is made
       again.
     - *The host's image came with its slots*: it has them all, and no slot image. The same, and ``runnerd.json`` has no
-      image in it.
+      image in it. An empty file with the slot image's name is none.
 
-    Nothing starts runnerd but the last step, and that looks for the slots itself: runnerd starts only if every one is
-    there with its snapshot. Just before it asks systemd for the start, it writes ``/var/lib/runnerd-host.start``, and
-    it enables the unit afterwards. By any of these a later run knows that runnerd has started, or may have: the file,
-    the enabled unit, or what systemd says of the unit. A unit that has started, isn't enabled and has stopped looks to
-    systemd like a new one, and then only the file tells. It never stands for the slots.
+    Nothing starts runnerd but the last step, and that looks for the slots itself: runnerd starts only if every one that
+    ``runnerd.json`` names is there with its snapshot. Just before it asks systemd for the start, it writes
+    ``/var/lib/runnerd-host.start``, and it enables the unit afterwards. By any of these a later run knows that runnerd
+    has started, or may have: the file, the enabled unit, or what systemd says of the unit. A unit that has started,
+    isn't enabled and has stopped looks to systemd like a new one, and then only the file tells. It never stands for the
+    slots. If somebody else starts runnerd, the file is written by the first run that sees that, while runnerd is up or
+    as long as systemd remembers it. A start that no run has seen is one that nobody knows of: once runnerd has stopped,
+    the host counts as one on which it has never started.
 
-    **What it refuses.** It exits 1, and has changed nothing, when
+    **What it refuses.** It exits 1, and has changed nothing, but for that file if it has just seen a start, when
 
     - *runnerd is stopping*, which takes it as long as its longest job. A start would wait for the stop's end, with
       nobody to look for the slots then. If a stop begins between the look and the start, systemd refuses the start;
@@ -45,7 +51,9 @@
       runnerd. ``/root/runnerd`` is the host's own, and not its image's, if ``/var/lib/runnerd-host`` is there;
     - *systemd or Multipass doesn't answer*, or answers what nobody expects, such as half of a list. Multipass has two
       minutes: just after a boot it doesn't answer at once;
-    - *the settings are wrong*;
+    - *runnerd has started here before, and its config is gone* or doesn't say which slots runnerd has. Nothing writes
+      ``runnerd.json`` again on such a host: put it back, or replace the host;
+    - *the settings are wrong*. If the look at the host failed too, the message says both;
     - *another run is at work* on the host, or a command that a killed run has left.
 
     A host that is terminating is left alone, with exit 0: one that has the file that the setting ``terminating_marker``
@@ -54,12 +62,13 @@
 
     The command never restarts, reloads or stops runnerd's unit, the rules' unit or multipassd: each would end the
     host's jobs. Once runnerd has started on a host, nothing of what the command made changes. Another
-    ``runnerd_commit``, and any other setting that has changed, reaches new hosts only. So does a setting that was wrong
-    when runnerd was started and failed: replace the host.
+    ``runnerd_commit``, another number of ``slots``, and any other setting that has changed, reaches new hosts only. So
+    does a setting that was wrong when runnerd was started and failed: replace the host.
 
     **The settings** are one JSON object in the file ``--settings``, or in the one that it links to. A key that isn't in
     these tables is ignored. A null and an empty string count as missing, and an empty list doesn't. The message names
-    every key that is missing or wrong, of those that the host needs, and nothing has been changed then. What it needs
+    every key that is missing or wrong, of those that the host needs, and nothing has been set up then. In a list it
+    names the item, counted from 0, such as ``packages[2]``, and five wrong ones of a list at most. What the host needs
     depends on what it is, so the host is looked at first. For that look the command needs ``slots``, ``slot_host`` and
     ``terminating_marker``. Without them it looks at nothing, and names only the keys that every host needs.
 
@@ -73,13 +82,13 @@
          - Value
          - What for
        * - ``github_org_name``
-         - string
+         - organization's name
          - The organization that the runners register with.
        * - ``github_app_id``
          - whole number, 1 or more
          - The GitHub App that runnerd gets its token as.
        * - ``github_app_kms_key_arn``
-         - string
+         - ARN of a KMS key, or of a key's alias
          - The KMS key that signs for the App.
        * - ``labels``
          - list of one or more strings
@@ -97,10 +106,10 @@
          - region, such as ``us-west-1``
          - The region of the bucket.
        * - ``slot_host``
-         - name
+         - name of letters, digits and ``-``, the first a letter
          - What the slots' names begin with. An image that ships its slots has built them under this name.
        * - ``runner_prefix``
-         - name
+         - name of letters, digits, ``.``, ``_`` and ``-``, the first a letter or a digit
          - What the runners' names begin with. It tells the hosts apart: the host's instance ID.
        * - ``runnerd_commit``
          - 40 lowercase hex digits
@@ -109,7 +118,8 @@
          - absolute path
          - The file that says that the host is terminating. The host's drain makes it before it stops runnerd.
 
-    A name has letters, digits, ``.``, ``_`` and ``-``, 64 at most, and begins with a letter or a digit. A host needs
+    ``slot_host`` and ``runner_prefix`` have 53 characters at most with up to 9 slots, 52 with 10 to 99, and so on.
+    GitHub takes 64 for a runner's name, and runnerd puts ``-<slot>-<8 hex digits>`` after either of them. A host needs
     these five too, keys of the fact, unless its image came with its slots:
 
     .. list-table::
@@ -125,16 +135,22 @@
          - bucket name
          - The bucket in which the pool's hosts share the slot image.
        * - ``packages``
-         - list of strings
+         - list of Debian packages' names
          - The packages that the slots have.
        * - ``apt_repositories``
          - list of objects
-         - The repositories that they come from. Each has all of ``name``, ``url``, ``suite``, ``key_url`` and
-           ``key_fingerprint``, which are strings, and ``components``, a list of one or more strings. runnerd checks
-           what is in them, and refuses any other key.
+         - The repositories that they come from. Each has the six keys below, and no other.
        * - ``prepull_images``
-         - list of strings
+         - list of Docker images, such as ``postgres:18``
          - The Docker images that the slots have.
+
+    The six keys of a repository are strings, but for ``components``. What each may have is what runnerd takes:
+
+    - ``name``: lowercase letters, digits and ``-``, 63 at most, and the first isn't ``-``. No two have the same one;
+    - ``url`` and ``key_url``: ``https://``, a host, a port if need be, and a path of letters, digits and ``._~+/-``;
+    - ``suite``, and each of the one or more ``components``: letters, digits, ``.``, ``_`` and ``-``, the first a letter
+      or a digit;
+    - ``key_fingerprint``: the key's full one, 40 or 64 hex digits, without spaces.
 
     An example:
 
@@ -182,7 +198,8 @@
     - ``/var/lib/runnerd-host``: that the clone is the host's own, and for which revision of the Multipass snap
       ``runnerd-check-names`` has passed;
     - ``/var/lib/runnerd-host.start``: that runnerd may have started here, and whether its unit's enabling is still to
-      come. It is on the disk before the start is asked for.
+      come. It is on the disk before the start is asked for. If somebody else has started runnerd, it says only that
+      runnerd was found to have started.
 
     **What a step goes by** is what it makes, as the host has it: the snap and its hold as snapd lists them, the
     packages, the clone's commit, the files' content and permissions, what systemd has loaded, an image that is newer

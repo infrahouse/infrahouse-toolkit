@@ -307,13 +307,25 @@ Entry points are registered in `setup.py` `console_scripts`.
   - `StartRecord`, `/var/lib/runnerd-host.start`, is on the disk before the start is asked for, so it holds however the
     run ends then. systemd alone doesn't tell: a unit that started, wasn't enabled and has stopped looks new. After it,
     or an enabled unit, the plan is the start alone (`HostState.STARTED`): no slot, config or unit file is written
-    again. It never stands for the slots. Its two contents say whether the unit's enabling is still to come. Without
-    the first one, a runnerd that is up and disabled is somebody else's, and left alone
+    again. It never stands for the slots. Its contents: `ASKED`, and the unit's enabling is still to come; `DONE`; and
+    `SEEN`, of a start that a run has only found. Without `ASKED`, a runnerd that is up and disabled is somebody else's,
+    and left alone. Every look at runnerd's unit goes through `RunnerdUnit`, which writes `SEEN` down if systemd says
+    that runnerd has run (`UnitLook.has_run`) and nothing is written yet; a unit that is only masked or enabled isn't
+    that. So a look can write this one file, on a host that is refused too, and before the settings are checked
+  - Once runnerd has started, its slots are those of `runnerd.json` (`RunnerdConfigs.slots`), and never the settings',
+    which may ask for others by then. Before that the settings decide. The last step's look, and the slots' step, always
+    go by the config, which the run has just written on a host where runnerd is new. A config that doesn't say it is an
+    `IHRunnerdHostUnknown`
   - A signal ends the command that is under way, and no other one runs, at the start too. `HostFiles` checks the signal
     and the step's time before each file, and before a file gets its name; it never waits for a named pipe
   - `HostSettings.check()` comes after the look, since what the host is decides which keys it needs: so one message
-    names all that are wrong. `check_for_look()` has the three that the look itself needs. Nothing else reads a setting
-    before
+    names all that are wrong, after the reason of a look that failed. `check_for_look()` has the three that the look
+    itself needs. Nothing else reads a setting before
+  - `rules.py` has what the values may be: the forms of the pinned runnerd (`SlotContents`, `Config`) for all that goes
+    into its configs, and the patterns of `cli/ih_github/params.py` for what becomes an option of the toolkit's own
+    commands (a test compares them). What it lets through, neither may refuse later, when the host is set up halfway.
+    So a later runnerd with other forms, or another key of a repository, needs a change here. An unknown key of the
+    settings themselves is ignored
   - A new step needs a limit, and the page's longest run, which a test adds up, changes with it. The launch hook ends a
     host after 1800 seconds
   - `HostCommands` runs everything: full path, no shell, an environment of its own, pipes (the Multipass snap reads
