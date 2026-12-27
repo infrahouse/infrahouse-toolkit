@@ -207,6 +207,7 @@ class Scenarios:
         :return: Every scenario.
         """
         return [
+            self.cut_off,
             self.failing,
             self.forgotten,
             self.incomplete,
@@ -227,6 +228,49 @@ class Scenarios:
         ]
 
     # --- Public methods ---
+
+    def cut_off(self) -> SetUp:
+        """
+        A new host with a dpkg that takes a few seconds for the end of its work, when the packages count as installed.
+        In that time
+
+        - "SIGTERM": the run gets it;
+        - "out of time": the packages' step has no time left;
+        - "SIGTERM while it finishes dpkg": the run gets it while it does that. Somebody else's dpkg was cut off before
+          the run, when it had installed the last of the packages.
+
+        Then somebody else's dpkg is cut off once more, on a host that lacks a package, and the command runs again.
+
+        :return: The host. What ``apt-get check`` exits with, before each run and after it, is in the notes. It is 100
+            if a dpkg was cut off, as every install's is then.
+        """
+        host = Host(self._docker, SETTINGS)
+        asks = "apt-get check > /dev/null 2>&1; echo $?"
+        cuts = f"(apt-get install -y nftables > /dev/null 2>&1 &); {host.HANGING}; pkill -KILL 'dpkg|apt-get'; sleep 1"
+        limit, short = 'Step("install the packages", 600', 'Step("install the packages", 2'
+        runs, notes = {}, {}
+
+        def _run(name: str, before: str, signal: str = "") -> None:
+            """
+            :param name: The run's name.
+            :param before: What happens before it: a script.
+            :param signal: What the run gets while dpkg is slow.
+            """
+            host.sh(f"rm -f /world/hanging; {before}")
+            asked = host.sh(asks).strip()
+            host.sh("rm -f /world/hanging")
+            runs[name] = host.set_up(signal=signal)
+            notes[name] = [asked, host.sh(asks).strip()]
+
+        slow, fast = "echo 4 > /world/slow-dpkg", "rm -f /world/slow-dpkg"
+        _run("SIGTERM", slow, "TERM")
+        host.patch("steps", limit, short)
+        _run("out of time", f"{fast}; apt-get remove -y qemu-utils nftables; {slow}")
+        host.patch("steps", short, limit)
+        remove = f"{fast}; apt-get remove -y nftables; {slow}"
+        _run("SIGTERM while it finishes dpkg", f"{remove}; {cuts}", "TERM")
+        _run("the last run", f"{remove}; apt-get remove -y qemu-utils; {cuts}; {fast}")
+        return SetUp(host, runs, notes)
 
     def failing(self) -> SetUp:
         """

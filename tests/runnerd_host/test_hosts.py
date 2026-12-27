@@ -259,6 +259,43 @@ class TestRunsThatEndEarly:
         run = slow.runs["in time"]
         assert (run.code, run.actions) == (0, [SNAPD, CLONE, *NEW_HOST[4:]]), run.output
 
+    @pytest.fixture(name="cut_off")
+    def _cut_off(self, hosts: Hosts) -> SetUp:
+        """
+        :param hosts: Every host.
+        :return: The host whose dpkg is slow, and is cut off by others.
+        """
+        return hosts["cut_off"].result()
+
+    @pytest.mark.parametrize("name", ["SIGTERM", "SIGTERM while it finishes dpkg"])
+    def test_sigterm_doesnt_cut_dpkg_off(self, cut_off: SetUp, name: str) -> None:
+        """The run waits until dpkg has ended. An install, by Puppet for example, then works as before."""
+        run = cut_off.runs[name]
+        assert run.code == 143, run.output
+        assert run.errors[-1].startswith("install the packages: ended by SIGTERM after "), run.output
+        waits = "apt-get" if name == "SIGTERM" else "dpkg"
+        assert f"Waiting up to 60 s for /usr/bin/{waits} to end by itself" in run.messages
+        assert cut_off.notes[name] == ["0" if name == "SIGTERM" else "100", "0"]
+        assert CLONE not in run.actions
+
+    def test_a_step_without_time_doesnt_cut_dpkg_off(self, cut_off: SetUp) -> None:
+        """It fails all the same."""
+        run = cut_off.runs["out of time"]
+        assert run.code == 1, run.output
+        assert run.errors[-1].startswith("install the packages: failed after "), run.output
+        assert "s, of 2 at most: /usr/bin/apt-get " in run.errors[-1]
+        assert "took too long, and was ended" in run.errors[-1]
+        assert cut_off.notes["out of time"] == ["0", "0"]
+
+    def test_a_dpkg_that_was_cut_off_is_finished(self, cut_off: SetUp) -> None:
+        """apt-get refuses to work after it. The run gets past that, and goes on to its end."""
+        run = cut_off.runs["the last run"]
+        assert (run.code, run.actions, run.runnerd) == (0, [SNAPD, CLONE, *NEW_HOST[4:]], UP), run.output
+        assert any("dpkg was interrupted" in message for message in run.messages), run.output
+        assert cut_off.notes["the last run"] == ["100", "0"]
+        installed = "dpkg-query --show --showformat='${db:Status-Status} ' git nftables qemu-utils"
+        assert cut_off.host.sh(installed).split() == ["installed"] * 3
+
 
 class TestShippedSlots:
     """A host whose image has it all, with an older runnerd and without qemu-utils."""

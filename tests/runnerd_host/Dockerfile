@@ -3,7 +3,8 @@
 # the package, as toolkit.deb, and the stand-in for S3, fake_s3.py.
 #
 # git, nftables and qemu-utils are packages of a repository in the image: apt installs them as it does on a host, but
-# what is in them are the stand-ins. The network is needed to build the image, not to run it.
+# what is in them are the stand-ins. manuals is a fourth one, which every host has: with it, dpkg can be slow. The
+# network is needed to build the image, not to run it.
 FROM ubuntu:24.04
 
 RUN apt-get update \
@@ -23,7 +24,7 @@ RUN /world/bin/make-packages \
 # The package's git is the stand-in. No lists of packages stay: a cloud image comes without them, or with old ones.
 COPY toolkit.deb fake_s3.py /world/
 RUN apt-get update \
-  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /world/toolkit.deb \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends manuals /world/toolkit.deb \
   && rm -rf /var/lib/apt/lists/*
 
 CMD ["/world/bin/boot"]
