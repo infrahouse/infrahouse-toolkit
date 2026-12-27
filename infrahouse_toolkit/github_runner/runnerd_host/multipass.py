@@ -51,6 +51,8 @@ class Multipass:
     NAMED = 10
     #: What ``snap list`` has of a snap.
     SNAP_COLUMNS = ["Name", "Version", "Rev", "Tracking", "Publisher", "Notes"]
+    #: What ``multipass list --snapshots`` has of a snapshot.
+    SNAPSHOT_COLUMNS = ["Instance", "Snapshot", "Parent", "Comment"]
     #: What Multipass takes for the name of an instance or of a snapshot.
     NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
@@ -159,13 +161,14 @@ class Multipass:
             rows = list(csv.reader(io.StringIO(listing), strict=True))
         except csv.Error as err:
             raise IHRunnerdHostCommandError(f"it printed {listing[:300]!r}, which is no CSV: {err}") from err
-        if not rows or rows[0][:2] != ["Instance", "Snapshot"]:
+        # All of them: the titles may be cut short, and the rows with them.
+        if not rows or rows[0] != cls.SNAPSHOT_COLUMNS:
             raise IHRunnerdHostCommandError(f"it printed {listing[:300]!r}, which is no list of snapshots")
         if not listing.endswith("\n"):
             raise IHRunnerdHostCommandError(f"the list that it printed is cut off after {listing[-100:]!r}")
         snapshots: Set[Tuple[str, str]] = set()
         for row in rows[1:]:
-            name = (row[0], row[1]) if len(row) == len(rows[0]) else ("", "")
+            name = (row[0], row[1]) if len(row) == len(cls.SNAPSHOT_COLUMNS) else ("", "")
             if name in snapshots or not all(map(cls.NAME.fullmatch, name)):
                 raise IHRunnerdHostCommandError(f"it printed the row {','.join(row)[:100]!r}, which is no snapshot's")
             snapshots.add(name)

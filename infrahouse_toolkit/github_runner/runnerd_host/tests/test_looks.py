@@ -172,6 +172,14 @@ def test_the_slots(listing: str, slots: int, lacking: List[str], multipass_of: A
     [
         ("", "which is no list of snapshots"),
         ("No snapshots found.\n", "which is no list of snapshots"),
+        # Titles that are cut short, with rows as short as they are, and without any.
+        ("Instance,Snapshot\n", "which is no list of snapshots"),
+        ("Instance,Snapshot\nrunnerd-1,clean\n", "which is no list of snapshots"),
+        ("Instance,Snapshot,Parent\n", "which is no list of snapshots"),
+        ("Instance,Snapshot,Parent\nrunnerd-1,clean,\n", "which is no list of snapshots"),
+        ("Instance,Snapshot,Parent,Comm\nrunnerd-1,clean,,\n", "which is no list of snapshots"),
+        ("Instance,Snapshot,Comment,Parent\nrunnerd-1,clean,,\n", "which is no list of snapshots"),
+        ("Instance,Snapshot,Parent,Comment,Created\nrunnerd-1,clean,,,\n", "which is no list of snapshots"),
         ("Name,State,IPv4,Release,AllIPv4\nrunnerd-1,clean,,,\n", "which is no list of snapshots"),
         (HEADER + 'runnerd-1,clean,,"never closed\n', "which is no CSV"),
         (HEADER + "runnerd-1,clean\n", "the row 'runnerd-1,clean', which is no snapshot's"),
