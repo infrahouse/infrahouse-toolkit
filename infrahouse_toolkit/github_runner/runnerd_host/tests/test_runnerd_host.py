@@ -1351,11 +1351,12 @@ def test_a_dpkg_that_cant_be_finished(host: FakeHost, caplog: pytest.LogCaptureF
 
 
 def test_a_dpkg_that_takes_too_long(host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
-    """The step's time is over then, and nothing else runs."""
+    """The step's time is over then, and nothing else runs. The last line says what took it."""
     host.begin_dpkg()
     host.seconds["dpkg --configure"] = 100_000
     failed, said = host.try_to_run(caplog)
-    assert failed and said.startswith("install the packages: failed after 600 s")
+    assert failed and said.startswith("install the packages: failed after 600 s"), said
+    assert "/usr/bin/dpkg --configure -a took too long, and was ended" in said
     assert host.done[3:] == [INSTALL, MENDING[0]]
 
 
