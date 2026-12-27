@@ -295,15 +295,25 @@ Entry points are registered in `setup.py` `console_scripts`.
   runnerd host's slots, unless its image came with them, and starts runnerd. The command's page has what it finds and
   does, the settings (puppet-code writes them) and the files. `_look()` decides, `_plan()` lists the steps,
   `HostSteps` has them
-  - Three rules hold everywhere. A look that fails is an `IHRunnerdHostError`, never "not there": `UnitLook` and
-    `Multipass.lacking()` take only the output that they expect. Nothing restarts, reloads or stops runnerd's unit, the
-    rules' unit or multipassd. runnerd is started in one place, `HostSteps._start()`, which looks for the slots itself
+  - Three rules hold everywhere. A look that fails is an `IHRunnerdHostError`, never "not there": `SystemdUnit` and
+    `Multipass` take only the whole output that they expect, and `HostFiles.exists()` raises what the system can't tell.
+    Nothing restarts, reloads or stops runnerd's unit, the rules' unit or multipassd. runnerd is started in one place,
+    `HostSteps._start()`, which looks for the slots itself, looks for the drain's marker after that and after an unmask,
     and starts with `--job-mode=fail`: a start that waits for a stop's end would skip the look
   - A `Step` goes by what it makes: `is_made` is asked before it and after it. One that leaves nothing to see (the
-    names' check) writes a record of what it holds for. Never go by a marker alone. `/var/lib/runnerd-host` says that
-    the clone is the host's own: without it, a clone and a missing slot are an image that was built wrong, and refused
-  - Once the unit is enabled, runnerd has started here, and nothing makes the slots again. The start and the enabling
-    are one `uninterrupted()` block
+    names' check) writes a record of what it holds for. Never take a marker for what a step makes.
+    `/var/lib/runnerd-host` says that the clone is the host's own: without it, a clone and a missing slot are an image
+    that was built wrong, and refused
+  - `StartRecord`, `/var/lib/runnerd-host.start`, is on the disk before the start is asked for, so it holds however the
+    run ends then. systemd alone doesn't tell: a unit that started, wasn't enabled and has stopped looks new. After it,
+    or an enabled unit, the plan is the start alone (`HostState.STARTED`): no slot, config or unit file is written
+    again. It never stands for the slots. Its two contents say whether the unit's enabling is still to come. Without
+    the first one, a runnerd that is up and disabled is somebody else's, and left alone
+  - A signal ends the command that is under way, and no other one runs, at the start too. `HostFiles` checks the signal
+    and the step's time before each file, and before a file gets its name; it never waits for a named pipe
+  - `HostSettings.check()` comes after the look, since what the host is decides which keys it needs: so one message
+    names all that are wrong. `check_for_look()` has the three that the look itself needs. Nothing else reads a setting
+    before
   - A new step needs a limit, and the page's longest run, which a test adds up, changes with it. The launch hook ends a
     host after 1800 seconds
   - `HostCommands` runs everything: full path, no shell, an environment of its own, pipes (the Multipass snap reads

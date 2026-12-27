@@ -14,21 +14,26 @@
 
     **What it does** depends on what it finds on the host:
 
-    - *runnerd is up*: nothing. If a run was killed between runnerd's start and its unit's enabling, the unit is
-      enabled.
+    - *runnerd is up*: nothing. If the last run that started it ended before it had enabled its unit, the unit is
+      enabled. A runnerd that somebody else has started is left as it is, enabled or not.
+    - *runnerd has started here before, and isn't up*: it is started, if the host has every slot. Nothing else is done,
+      whatever the settings are by now: it goes on with what it ran with.
     - *The host has to make its slots*: it lacks a slot, or a slot's snapshot ``clean``, and runnerd has never started
       here. The steps are those of runnerd's README, in its order: Multipass, ``git``, ``nftables`` and ``qemu-utils``,
       runnerd's clone at its commit, the slots' firewall rules and the units, ``runnerd-check-names``, the slot image,
       and the slots. The slot image is ``ih-github runner-slot-image``'s, with the pool's bucket. Then runnerd is
       started.
-    - *The host has made its slots*: it has them all, and the slot image. The rules' unit is started and enabled, unless
-      it is, ``runnerd.json`` is written, and runnerd is started. Nothing is made again.
+    - *The host has made its slots*: it has them all, and the slot image, and runnerd has never started here. The rules'
+      unit is started and enabled, unless it is, ``runnerd.json`` is written, and runnerd is started. Nothing is made
+      again.
     - *The host's image came with its slots*: it has them all, and no slot image. The same, and ``runnerd.json`` has no
       image in it.
 
     Nothing starts runnerd but the last step, and that looks for the slots itself: runnerd starts only if every one is
-    there with its snapshot. The unit is enabled once runnerd has started, and that is how a later run knows that it
-    has.
+    there with its snapshot. Just before it asks systemd for the start, it writes ``/var/lib/runnerd-host.start``, and
+    it enables the unit afterwards. By any of these a later run knows that runnerd has started, or may have: the file,
+    the enabled unit, or what systemd says of the unit. A unit that has started, isn't enabled and has stopped looks to
+    systemd like a new one, and then only the file tells. It never stands for the slots.
 
     **What it refuses.** It exits 1, and has changed nothing, when
 
@@ -38,21 +43,25 @@
       again. Replace the host;
     - *the host's image has runnerd, but not every slot* that the settings ask for. An image has to have them all, or no
       runnerd. ``/root/runnerd`` is the host's own, and not its image's, if ``/var/lib/runnerd-host`` is there;
-    - *systemd or Multipass doesn't answer*, or answers what nobody expects. Multipass has two minutes: just after a
-      boot it doesn't answer at once;
+    - *systemd or Multipass doesn't answer*, or answers what nobody expects, such as half of a list. Multipass has two
+      minutes: just after a boot it doesn't answer at once;
     - *the settings are wrong*;
     - *another run is at work* on the host, or a command that a killed run has left.
 
     A host that is terminating is left alone, with exit 0: one that has the file that the setting ``terminating_marker``
-    names. If that file appears during a run, the step that is under way is the last one.
+    names. If that file appears during a run, the step that is under way is the last one. The last step looks for the
+    file again right before it asks for runnerd's start, since its look for the slots can take two minutes.
 
     The command never restarts, reloads or stops runnerd's unit, the rules' unit or multipassd: each would end the
     host's jobs. Once runnerd has started on a host, nothing of what the command made changes. Another
-    ``runnerd_commit`` reaches new hosts only.
+    ``runnerd_commit``, and any other setting that has changed, reaches new hosts only. So does a setting that was wrong
+    when runnerd was started and failed: replace the host.
 
-    **The settings** are one JSON object in the file ``--settings``. A key that isn't in these tables is ignored. A null
-    and an empty string count as missing, and an empty list doesn't. The message names every key that is missing or
-    wrong, and nothing has been changed then.
+    **The settings** are one JSON object in the file ``--settings``, or in the one that it links to. A key that isn't in
+    these tables is ignored. A null and an empty string count as missing, and an empty list doesn't. The message names
+    every key that is missing or wrong, of those that the host needs, and nothing has been changed then. What it needs
+    depends on what it is, so the host is looked at first. For that look the command needs ``slots``, ``slot_host`` and
+    ``terminating_marker``. Without them it looks at nothing, and names only the keys that every host needs.
 
     Every host needs these. The first eight are keys of the host's ``runnerd`` fact, as terraform-aws-actions-runner's
     ``docs/runnerd.md`` describes them:
@@ -120,7 +129,9 @@
          - The packages that the slots have.
        * - ``apt_repositories``
          - list of objects
-         - The repositories that they come from. runnerd checks what is in them.
+         - The repositories that they come from. Each has all of ``name``, ``url``, ``suite``, ``key_url`` and
+           ``key_fingerprint``, which are strings, and ``components``, a list of one or more strings. runnerd checks
+           what is in them, and refuses any other key.
        * - ``prepull_images``
          - list of strings
          - The Docker images that the slots have.
@@ -145,7 +156,16 @@
           "slot_disk_gb": 30,
           "slot_image_bucket": "example-pool-runnerd",
           "packages": ["golang"],
-          "apt_repositories": [],
+          "apt_repositories": [
+            {
+              "name": "example",
+              "url": "https://apt.example.com",
+              "suite": "noble",
+              "components": ["main"],
+              "key_url": "https://apt.example.com/key.asc",
+              "key_fingerprint": "0123456789ABCDEF0123456789ABCDEF01234567"
+            }
+          ],
           "prepull_images": ["postgres:18"]
         }
 
@@ -160,27 +180,33 @@
     - ``/var/snap/multipass/common/slot-cache/slot.qcow2``: the slot image. Multipass reads one only from the snap's own
       directories;
     - ``/var/lib/runnerd-host``: that the clone is the host's own, and for which revision of the Multipass snap
-      ``runnerd-check-names`` has passed.
+      ``runnerd-check-names`` has passed;
+    - ``/var/lib/runnerd-host.start``: that runnerd may have started here, and whether its unit's enabling is still to
+      come. It is on the disk before the start is asked for.
 
     **What a step goes by** is what it makes, as the host has it: the snap and its hold as snapd lists them, the
     packages, the clone's commit, the files' content and permissions, what systemd has loaded, an image that is newer
-    than all it is made from, the slots with their snapshots. Only ``runnerd-check-names`` leaves nothing to see, so its
-    success is written down. After a step, the same look has to find what the step makes.
+    than all it is made from, the slots with their snapshots. ``runnerd-check-names`` leaves nothing to see, so its
+    success is written down. After a step, the same look has to find what the step makes. Something else in the place of
+    a file, such as an empty file with the slot image's name, is replaced. A directory there is an error: remove it.
 
-    **Time.** Each step has a limit, and one that runs out is ended. The wait for another host's slot image is
-    ``--image-timeout``, 900 seconds by default. With that, a run takes 11670 seconds at most, with each step at its
-    limit. Whatever calls this needs a longer limit of its own. A launch hook that ends the host after 1800 seconds
-    doesn't wait for that: a new host is ready within a few minutes, or in some 25 if it waits the whole
-    ``--image-timeout`` and then builds the image itself.
+    **Time.** Each step has a limit, one that only writes files too, and one that runs out is ended. The wait for
+    another host's slot image is ``--image-timeout``, 900 seconds by default. With that, a run takes 11670 seconds at
+    most, with each step at its limit. Whatever calls this needs a longer limit of its own. A launch hook that ends the
+    host after 1800 seconds doesn't wait for that: a new host is ready within a few minutes, or in some 25 if it waits
+    the whole ``--image-timeout`` and then builds the image itself.
 
     **The log.** INFO goes to stdout, warnings and errors to stderr, and all of it is ASCII. Each step has a line when
     it begins, and one when it ends, with its seconds. What its commands printed is between the two, each line marked
     with ``|``, as a terminal would end up showing it: without what a spinner has drawn. It is the last 200 lines, and
-    the last 1000 characters of a line. The last line of a run that failed says which step it was, and why.
+    the last 1000 characters of a line. What a command printed that was only asked something is there if it gave no
+    answer. The last line of a run that failed says which step it was, and why.
 
     **Exit codes.** 0: runnerd is up, or the host is terminating, or ``--no-start`` was given and the host is ready. 1:
     the run failed, and the last line says why. 2: an option is wrong. 143 and 130: SIGTERM or Ctrl-C stopped the run.
-    The command of the step that was under way has been ended, and the next run goes on from that step.
+    The command of the step that was under way has been ended, and no other one has been run. The next run goes on from
+    that step. If that was runnerd's start, systemd may have started it all the same: the next run then enables its
+    unit.
 
     **A run that is killed,** with SIGKILL for example, leaves the command that it was running. That one goes on, and
     until it ends no other run begins. ``fuser -v /run/runnerd-host.lock`` shows it. Then a new run goes on from that
@@ -247,8 +273,8 @@ def cmd_runnerd_host(settings_path: str, start: bool, image_timeout: float) -> N
         ih-github runnerd-host --settings /etc/runnerd/host.json
 
     Run it as root, as often as you like. If there is nothing to do, it does nothing. After a run that failed, it goes
-    on from the step that failed. It never restarts or stops runnerd, and once runnerd has started on a host, it never
-    makes the slots again.
+    on from the step that failed. It never restarts or stops runnerd. Once runnerd has started on a host, it never makes
+    the slots again, and other settings change nothing there.
 
     \b
     The settings are one JSON object:
