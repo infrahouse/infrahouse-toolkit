@@ -3,6 +3,7 @@ Tests for a runnerd host's setup (SEC-94): what a run does on each kind of host,
 """
 
 import itertools
+import json
 import os
 import re
 import shutil
@@ -45,7 +46,8 @@ FILE_STATES = [
     "masked", "masked-runtime", "static", "transient",
 ]  # fmt: skip
 FILES = ("disabled", "enabled", "masked")
-RECORDS = ("none", "asked", "done")
+#: What the start's record can have, by the word that these tests have for it.
+RECORDS = {"none": None, "asked": StartRecord.ASKED, "done": StartRecord.DONE, "seen": StartRecord.SEEN}
 #: What a new host does, in this order. The order is runnerd's README's.
 MAKING = [
     "snap wait system seed.loaded",
@@ -94,8 +96,18 @@ class Runnerd(NamedTuple):
     active: str
     #: Empty if the unit isn't installed.
     file: str
-    #: ``none``, ``asked`` or ``done``.
+    #: One of ``RECORDS``.
     record: str
+
+    # --- Public properties ---
+
+    @property
+    def is_news(self) -> bool:
+        """
+        :return: Whether systemd says that runnerd has run, and the host hasn't written that down yet.
+        :rtype: bool
+        """
+        return self.active != "inactive" and self.record == "none"
 
 
 #: Every combination there is. ``masked`` stands for the states of a file that are neither ``enabled`` nor ``disabled``:
@@ -117,6 +129,8 @@ NOT_INSTALLED = {state for state in RUNNERD_STATES if state.file == ""}
 SLOTS = ["each with its snapshot", "one missing", "one without its snapshot", "Multipass fails", "no Multipass"]
 LACKING = {"one missing", "one without its snapshot", "no Multipass"}
 BOTH = {True, False}
+#: What has the slot image's name.
+IMAGES = {"nothing": None, "an image": "the image", "an empty file": ""}
 
 
 class Case(NamedTuple):
@@ -127,7 +141,8 @@ class Case(NamedTuple):
     clone: bool
     #: Whether the host has the directory of its records, which says that the clone is its own.
     records: bool
-    image: bool
+    #: One of ``IMAGES``.
+    image: str
 
     # --- Public methods ---
 
@@ -140,18 +155,17 @@ class Case(NamedTuple):
             host.clone()
         if self.records:
             os.makedirs(host.paths.records)
-        if self.image:
-            host.make_image()
+        if self.image != "nothing":
+            host.make_image(IMAGES[self.image])
         if self.runnerd.file:
             for name in (RUNNERD, RULES):
                 Path(host.paths.units, name).write_text(name)
             host.units[RUNNERD] = [self.runnerd.active, self.runnerd.file]
             host.load_units()
         if self.runnerd.record != "none":
-            host.remember_a_start(is_done=self.runnerd.record == "done")
+            host.remember_a_start(RECORDS[self.runnerd.record])
         if self.runnerd not in NEW:
-            os.makedirs(host.paths.etc)
-            Path(host.paths.runnerd_config).write_text("what runnerd ran with")
+            host.configure()
         if self.slots != "no Multipass":
             host.give_slots(1, 2)
             if self.slots != "one missing":
@@ -165,15 +179,15 @@ class Row(NamedTuple):
 
     runnerd: Set[Runnerd]
     slots: Set[str]
-    clone: Set[bool]
-    records: Set[bool]
-    image: Set[bool]
     #: ``nothing``, ``enables``, ``tries to load the rules``, ``tries to start``, ``starts``, ``writes the config and
     #: starts`` or ``makes the slots``.
     does: str
     #: The run's last line.
     says: str
     fails: bool = False
+    clone: Set[bool] = BOTH
+    records: Set[bool] = BOTH
+    image: Set[str] = set(IMAGES)
 
     # --- Public methods ---
 
@@ -182,18 +196,18 @@ class Row(NamedTuple):
         :return: The hosts that it is for.
         :rtype: Iterator
         """
-        return itertools.starmap(Case, itertools.product(*self[:5]))
+        return itertools.starmap(
+            Case, itertools.product(self.runnerd, self.slots, self.clone, self.records, self.image)
+        )
 
 
+#: The hosts whose drain hasn't made its marker. With it, each of them is left alone.
 TABLE = {
-    "up": Row(UP - OWED, set(SLOTS), BOTH, BOTH, BOTH, "nothing", "There is nothing to do."),
-    "up, and to be enabled": Row(OWED, set(SLOTS), BOTH, BOTH, BOTH, "enables", "runnerd is started."),
+    "up": Row(UP - OWED, set(SLOTS), "nothing", "There is nothing to do."),
+    "up, and to be enabled": Row(OWED, set(SLOTS), "enables", "runnerd is started."),
     "stopping": Row(
         STOPPING,
         set(SLOTS),
-        BOTH,
-        BOTH,
-        BOTH,
         "nothing",
         "look at the host: failed after 0 s: runnerd isn't started: it is stopping. Run this again once it has ended",
         fails=True,
@@ -201,9 +215,6 @@ TABLE = {
     "can't tell": Row(
         NEW | STARTED,
         {"Multipass fails"},
-        BOTH,
-        BOTH,
-        BOTH,
         "nothing",
         "look at the host: failed after 117 s: can't tell whether this host has its slots: multipass list --snapshots"
         " fails for 117 s: .*/snap/bin/multipass list --snapshots --format csv exited 2: list failed \\|"
@@ -211,40 +222,22 @@ TABLE = {
         fails=True,
     ),
     "has its slots": Row(
-        NEW - NOT_INSTALLED,
-        {"each with its snapshot"},
-        BOTH,
-        BOTH,
-        BOTH,
-        "writes the config and starts",
-        "runnerd is started.",
+        NEW - NOT_INSTALLED, {"each with its snapshot"}, "writes the config and starts", "runnerd is started."
     ),
     "has slots, and no units": Row(
         NEW & NOT_INSTALLED,
         {"each with its snapshot"},
-        BOTH,
-        BOTH,
-        BOTH,
         "tries to load the rules",
         "load the slots' firewall rules: failed after 0 s, of 60 at most: .*systemctl enable runnerd-slot-rules.service"
         " exited 1: Unit runnerd-slot-rules.service does not exist. A new run goes on from this step",
         fails=True,
     ),
     "has its slots, and runnerd has started": Row(
-        STARTED - NOT_INSTALLED,
-        {"each with its snapshot"},
-        BOTH,
-        BOTH,
-        BOTH,
-        "starts",
-        "runnerd is started.",
+        STARTED - NOT_INSTALLED, {"each with its snapshot"}, "starts", "runnerd is started."
     ),
     "has its slots, and had runnerd's unit": Row(
         STARTED & NOT_INSTALLED,
         {"each with its snapshot"},
-        BOTH,
-        BOTH,
-        BOTH,
         "tries to start",
         "start runnerd: failed after 0 s, of 240 at most: .*systemctl start --job-mode=fail runnerd.service exited 1:"
         " Unit runnerd.service does not exist. A new run goes on from this step",
@@ -253,9 +246,6 @@ TABLE = {
     "has lost a slot": Row(
         STARTED,
         LACKING,
-        BOTH,
-        BOTH,
-        BOTH,
         "nothing",
         "look at the host: failed after 0 s: runnerd isn't started: this host lacks (runnerd-1, runnerd-2, )?runnerd-3,"
         " or its snapshot 'clean'. runnerd has started here before, so nothing makes its slots again: replace the host",
@@ -264,23 +254,25 @@ TABLE = {
     "has too few slots from its image": Row(
         NEW,
         LACKING,
-        {True},
-        {False},
-        BOTH,
         "nothing",
         "look at the host: failed after 0 s: this host's image has runnerd, in .*/root/runnerd, but lacks (runnerd-1,"
         " runnerd-2, )?runnerd-3, or its snapshot 'clean'. An image has to have every slot that the settings ask for,"
         " or no runnerd: the host then makes its slots. Nothing was changed",
         fails=True,
+        clone={True},
+        records={False},
     ),
-    "has to make its slots": Row(NEW, LACKING, {True}, {True}, BOTH, "makes the slots", "runnerd is started."),
-    "has nothing yet": Row(NEW, LACKING, {False}, BOTH, BOTH, "makes the slots", "runnerd is started."),
+    "has to make its slots": Row(NEW, LACKING, "makes the slots", "runnerd is started.", clone={True}, records={True}),
+    "has nothing yet": Row(NEW, LACKING, "makes the slots", "runnerd is started.", clone={False}),
 }
 
 
 @pytest.mark.parametrize("name", TABLE)
 def test_decision(name: str, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """What a run does on each host that there can be, and what it says."""
+    """
+    What a run does on each host that there can be, and what it says. First with the drain's marker: that alone decides,
+    whatever the host has, and nothing is asked. systemd needn't know of any stop.
+    """
     caplog.set_level("INFO")
     row = TABLE[name]
     for number, case in enumerate(row.cases()):
@@ -288,59 +280,53 @@ def test_decision(name: str, tmp_path: Path, caplog: pytest.LogCaptureFixture) -
         root.mkdir()
         host = FakeHost(root)
         case.prepare(host)
+        host.drain()
         before = host.tree
+        assert host.try_to_run(caplog) == (False, "This host is terminating, and is left alone."), case
+        assert (host.asked, host.done, host.tree) == ([], [], before), case
+        host.marker.unlink()
+        del before[str(host.marker)]
         file = case.runnerd.file
         starting = [f"systemctl unmask {RUNNERD}"] * (file == "masked") + STARTING[: 1 if file == "enabled" else 2]
+        record = Path(host.paths.start_record)
 
         failed, said = host.try_to_run(caplog)
 
         changed = {path for path, now in host.tree.items() if before.get(path) != now}
         assert (failed, bool(re.fullmatch(row.says, said))) == (row.fails, True), (case, said)
         if row.does == "nothing":
-            assert (host.done, host.tree) == ([], before), case
+            # But that the host writes down what systemd will have forgotten once runnerd has stopped.
+            assert (host.done, changed) == ([], {str(record)} if case.runnerd.is_news else set()), case
+            assert not changed or record.read_bytes() == StartRecord.SEEN, case
         elif row.does == "enables":
-            assert (host.done, changed) == ([f"systemctl enable {RUNNERD}"], {host.paths.start_record}), case
+            assert (host.done, changed) == ([f"systemctl enable {RUNNERD}"], {str(record)}), case
         elif row.does == "tries to load the rules":
             assert (host.done, changed) == ([f"systemctl enable {RULES}"], set()), case
         elif row.does == "tries to start":
             # The record says again that the unit has to be enabled, if it was done with that.
-            assert (host.done, changed - {host.paths.start_record}) == (STARTING[:1], set()), case
+            assert (host.done, changed - {str(record)}) == (STARTING[:1], set()), case
         elif row.does == "starts":
             # What it ran with stays, and so do the other files. The record is written if it isn't there.
-            assert (host.done, changed - {host.paths.start_record}) == (starting, set()), case
+            assert (host.done, changed - {str(record)}) == (starting, set()), case
         elif row.does == "writes the config and starts":
             rules = [f"systemctl enable {RULES}", f"systemctl start {RULES}"]
             assert host.done == [*rules, *STARTING], case
-            assert changed - {host.paths.etc} == {host.paths.runnerd_config, host.paths.start_record}, case
-            assert ("slot.yaml" in Path(host.paths.runnerd_config).read_text()) == case.image, case
+            assert changed - {host.paths.etc} == {host.paths.runnerd_config, str(record)}, case
+            is_from_image = "slot.yaml" in Path(host.paths.runnerd_config).read_text()
+            assert is_from_image == (case.image == "an image"), case
         else:
             assert host.done[-3:] == [MAKING[-1], *STARTING], case
             assert host.vms == {"runnerd-1": True, "runnerd-2": True, "runnerd-3": True}, case
-        if not row.fails and row.does != "nothing":
+        if row.does in ("enables", "starts", "writes the config and starts", "makes the slots"):
             assert host.units[RUNNERD] == [case.runnerd.active if row.does == "enables" else "active", "enabled"], case
-            assert Path(host.paths.start_record).read_bytes() == StartRecord.DONE, case
-        shutil.rmtree(root)
-
-
-def test_a_terminating_host(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """The marker alone decides, whatever the host has: systemd needn't know of any stop."""
-    caplog.set_level("INFO")
-    for number, (runnerd, slots) in enumerate(itertools.product(RUNNERD_STATES, SLOTS)):
-        root = tmp_path / str(number)
-        root.mkdir()
-        host = FakeHost(root)
-        Case(runnerd, slots, clone=True, records=True, image=True).prepare(host)
-        host.drain()
-        before = host.tree
-        assert host.try_to_run(caplog) == (False, "This host is terminating, and is left alone.")
-        assert (host.asked, host.done, host.tree) == ([], [], before)
+            assert record.read_bytes() == StartRecord.DONE, case
         shutil.rmtree(root)
 
 
 def test_the_table_has_each_host_once() -> None:
     """No host is in no row, or in two."""
     cases = [case for row in TABLE.values() for case in row.cases()]
-    everything = itertools.product(RUNNERD_STATES, SLOTS, BOTH, BOTH, BOTH)
+    everything = itertools.product(RUNNERD_STATES, SLOTS, BOTH, BOTH, IMAGES)
     assert len(cases) == len(set(cases))
     assert set(cases) == set(itertools.starmap(Case, everything))
 
@@ -723,14 +709,116 @@ def test_a_runnerd_that_somebody_else_starts(host: FakeHost, caplog: pytest.LogC
     host.before[f"UnitFileState {RULES}"] = _start
     assert host.try_to_run(caplog) == (False, "runnerd is started.")
     assert (host.done, host.units[RUNNERD]) == ([], ["active", "disabled"])
-    assert not Path(host.paths.start_record).exists()
+    assert Path(host.paths.start_record).read_bytes() == StartRecord.SEEN
+
+
+#: What a run can see of a runnerd that somebody else has started, and how the run then ends.
+SIGHTINGS = {
+    "up": ("active", (False, "There is nothing to do.")),
+    "reloading": ("reloading", (False, "There is nothing to do.")),
+    "stopping": ("deactivating", (True, "it is stopping. Run this again once it has ended")),
+    "crashed": ("activating", (True, "nothing makes its slots again: replace the host")),
+    "failed": ("failed", (True, "nothing makes its slots again: replace the host")),
+}
+
+
+@pytest.mark.parametrize("start", [True, False])
+@pytest.mark.parametrize("sight", SIGHTINGS)
+def test_a_start_that_a_run_has_seen(sight: str, start: bool, host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """
+    Somebody starts runnerd on a host that has its slots, and hasn't started it. A run sees that, and leaves runnerd as
+    it is. Once runnerd has stopped, systemd has forgotten its start, and the host hasn't: a slot that is gone then
+    isn't made again.
+    """
+    host.run(start=False)
+    active, (fails, says) = SIGHTINGS[sight]
+    host.units[RUNNERD] = [active, "disabled"]
+    if active in ("activating", "failed"):
+        del host.vms["runnerd-3"]
+    host.done.clear()
+    trees = [host.tree]
+    for _ in range(2):
+        failed, said = host.try_to_run(caplog, start=start)
+        assert (failed, said.endswith(says)) == (fails, True), said
+        assert (host.done, host.units[RUNNERD]) == ([], [active, "disabled"])
+        trees.append(host.tree)
+    before, seen, again = trees
+    assert {path for path, now in seen.items() if before.get(path) != now} == {host.paths.start_record}
+    # The second run has found it written down.
+    assert again == seen
+
+    host.units[RUNNERD] = ["inactive", "disabled"]
+    host.vms.pop("runnerd-3", None)
+    failed, said = host.try_to_run(caplog)
+    assert failed and "this host lacks runnerd-3" in said and "nothing makes its slots again: replace the host" in said
+    assert (host.done, host.tree) == ([], seen)
+
+    host.give_slots(3)
+    host.run()
+    assert (host.done, host.units[RUNNERD]) == (STARTING, ["active", "enabled"])
+    assert Path(host.paths.start_record).read_bytes() == StartRecord.DONE
+
+
+@pytest.mark.parametrize("command", ["runner-slot-image", f"UnitFileState {RULES}"])
+def test_a_start_that_a_later_step_sees(command: str, host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """Somebody starts runnerd while the run makes the slots, or just before the last step. That is written down too."""
+    if command != "runner-slot-image":
+        host.run(start=False)
+    host.before[command] = lambda: host.units.update({RUNNERD: ["active", "disabled"]})
+    host.try_to_run(caplog)
+    assert host.units[RUNNERD] == ["active", "disabled"]
+    host.units[RUNNERD] = ["inactive", "disabled"]
+    host.vms.pop("runnerd-3", None)
+    host.done.clear()
+    failed, said = host.try_to_run(caplog)
+    assert failed and "nothing makes its slots again" in said
+    assert host.done == []
+
+
+def test_a_sight_that_cant_be_written_down(host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """The run says so: the next one could take the host for a new one. runnerd is left alone."""
+    host.run(start=False)
+    host.units[RUNNERD] = ["active", "disabled"]
+    os.makedirs(f"{host.paths.start_record}.unfinished")
+    host.done.clear()
+    failed, said = host.try_to_run(caplog)
+    assert failed and re.match(r"look at the host: failed after 0 s, of 150 at most: .*start\.unfinished", said)
+    assert (host.done, host.units[RUNNERD]) == ([], ["active", "disabled"])
+
+
+def test_a_sight_with_wrong_settings(host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """They keep nobody from remembering the start."""
+    host.run(start=False)
+    host.units[RUNNERD] = ["active", "disabled"]
+    organization = host.settings.pop("github_org_name")
+    failed, said = host.try_to_run(caplog)
+    assert failed and "it has no github_org_name" in said
+    host.settings["github_org_name"] = organization
+    host.units[RUNNERD] = ["inactive", "disabled"]
+    del host.vms["runnerd-3"]
+    host.done.clear()
+    assert host.try_to_run(caplog)[0]
+    assert host.done == []
+
+
+def test_a_mask_is_no_start(host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
+    """While runnerd's unit is masked, nobody can tell. That isn't written down: without the mask the host is new."""
+    host.run(start=False)
+    host.units[RUNNERD] = ["inactive", "masked"]
+    del host.vms["runnerd-3"]
+    host.done.clear()
+    assert host.try_to_run(caplog)[0]
+    assert (host.done, Path(host.paths.start_record).exists()) == ([], False)
+    host.units[RUNNERD] = ["inactive", "disabled"]
+    host.run()
+    assert host.vms["runnerd-3"]
 
 
 def test_a_runnerd_that_comes_up_by_itself(host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:
     """An earlier run asked for its start. It is up only when the last step looks, which then enables its unit."""
     host.run(start=False)
     host.done.clear()
-    host.remember_a_start(is_done=False)
+    host.remember_a_start(StartRecord.ASKED)
     host.units[RUNNERD] = ["activating", "disabled"]
 
     def _come_up() -> None:
@@ -783,6 +871,11 @@ UNCLEAR = {
     "a row with a name alone": ("multipass list --snapshots", SNAPSHOTS + "runnerd-3\n"),
     "a list that is cut off": ("multipass list --snapshots", SNAPSHOTS + 'runnerd-3,clean,,""'),
     "a list of nothing": ("multipass list --snapshots", ""),
+    "titles that are cut short": ("multipass list --snapshots", "Instance,Snapshot\n"),
+    "a list without its last columns": (
+        "multipass list --snapshots",
+        "Instance,Snapshot\n" + "".join(f"runnerd-{number},clean\n" for number in (1, 2, 3)),
+    ),
     "a file state without its value": (f"UnitFileState {RUNNERD}", SHOWN.replace("=disabled", "")),
     "a file state that is empty": (f"UnitFileState {RUNNERD}", SHOWN.replace("=disabled", "=")),
     "a file state twice": (f"UnitFileState {RUNNERD}", SHOWN + "UnitFileState=enabled\n"),
@@ -838,6 +931,29 @@ def test_shipped_slots(host: FakeHost) -> None:
     changed = {path for path, now in host.tree.items() if before.get(path) != now}
     assert changed == {host.paths.etc, host.paths.runnerd_config, host.paths.start_record}
     assert "slot.yaml" not in Path(host.paths.runnerd_config).read_text()
+
+
+@pytest.mark.parametrize("instead", ["an empty file", "a directory", "a named pipe", "a link to nothing"])
+def test_shipped_slots_beside_what_is_no_image(instead: str, host: FakeHost) -> None:
+    """Something has the slot image's name on a host whose slots came with its image. It stays what it is, and so does
+    the host: it needs none of the five keys, and its older runnerd gets a config without an image."""
+    host.ship()
+    for key in SLOT_IMAGE_KEYS:
+        del host.settings[key]
+    image = Path(host.paths.image)
+    image.parent.mkdir(parents=True)
+    {
+        "an empty file": image.touch,
+        "a directory": image.mkdir,
+        "a named pipe": partial(os.mkfifo, image),
+        "a link to nothing": partial(image.symlink_to, "nowhere"),
+    }[instead]()
+    before = host.tree
+    host.run()
+    assert host.done == STARTING
+    changed = {path for path, now in host.tree.items() if before.get(path) != now}
+    assert changed == {host.paths.etc, host.paths.runnerd_config, host.paths.start_record}
+    assert not {"image", "disk"} & set(json.loads(Path(host.paths.runnerd_config).read_text()))
 
 
 def test_the_five_keys(host: FakeHost, caplog: pytest.LogCaptureFixture) -> None:

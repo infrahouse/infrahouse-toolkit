@@ -26,9 +26,11 @@ from infrahouse_toolkit.github_runner.runnerd_host.files import HostFiles
 from infrahouse_toolkit.github_runner.runnerd_host.multipass import Multipass
 from infrahouse_toolkit.github_runner.runnerd_host.paths import HostPaths
 from infrahouse_toolkit.github_runner.runnerd_host.settings import HostSettings
-from infrahouse_toolkit.github_runner.runnerd_host.start_record import StartRecord
+from infrahouse_toolkit.github_runner.runnerd_host.start_record import (
+    RunnerdUnit,
+    StartRecord,
+)
 from infrahouse_toolkit.github_runner.runnerd_host.steps import HostSteps, Step
-from infrahouse_toolkit.github_runner.runnerd_host.unit import SystemdUnit
 from infrahouse_toolkit.github_runner.slot_image.stop import StopSignals
 from infrahouse_toolkit.lock.exceptions import LockAcquireError
 from infrahouse_toolkit.lock.system import SystemLock
@@ -88,8 +90,8 @@ class RunnerdHost:  # pylint: disable=too-few-public-methods,too-many-instance-a
         self._files = HostFiles(stop)
         self._commands = HostCommands(stop)
         self._multipass = Multipass(self._commands, paths, stop)
-        self._runnerd = SystemdUnit("runnerd.service", self._commands)
         self._start_record = StartRecord(paths.start_record, self._files)
+        self._runnerd = RunnerdUnit(self._commands, self._start_record)
 
     # --- Public methods ---
 
@@ -259,7 +261,8 @@ class RunnerdHost:  # pylint: disable=too-few-public-methods,too-many-instance-a
             )
         if lacking:
             return HostState.MISSING
-        return HostState.MADE if HostFiles.exists(self._paths.image) else HostState.SHIPPED
+        # An empty file, say, is no image, as in the step that gets one.
+        return HostState.MADE if HostFiles.has_content(self._paths.image) else HostState.SHIPPED
 
     def _time(self, name: str, limit: float, work: Callable[[Deadline], object]) -> object:
         """

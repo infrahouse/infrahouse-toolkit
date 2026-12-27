@@ -3,7 +3,6 @@ The steps of a runnerd host's setup.
 """
 
 import os
-import stat
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
@@ -22,7 +21,10 @@ from infrahouse_toolkit.github_runner.runnerd_host.files import HostFiles
 from infrahouse_toolkit.github_runner.runnerd_host.multipass import SNAP, Multipass
 from infrahouse_toolkit.github_runner.runnerd_host.paths import HostPaths
 from infrahouse_toolkit.github_runner.runnerd_host.settings import HostSettings
-from infrahouse_toolkit.github_runner.runnerd_host.start_record import StartRecord
+from infrahouse_toolkit.github_runner.runnerd_host.start_record import (
+    RunnerdUnit,
+    StartRecord,
+)
 from infrahouse_toolkit.github_runner.runnerd_host.unit import SYSTEMCTL, SystemdUnit
 
 APT_GET = "/usr/bin/apt-get"
@@ -94,10 +96,10 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
         self._image_timeout = image_timeout
         self._clone = RunnerdClone(paths.clone, settings["runnerd_commit"], commands)
         self._configs = RunnerdConfigs(settings, paths)
-        self._runnerd = SystemdUnit("runnerd.service", commands)
+        self._start_record = StartRecord(paths.start_record, files)
+        self._runnerd = RunnerdUnit(commands, self._start_record)
         self._rules = SystemdUnit("runnerd-slot-rules.service", commands)
         self._drain = Drain(settings["terminating_marker"])
-        self._start_record = StartRecord(paths.start_record, files)
 
     # --- Public methods ---
 
@@ -347,18 +349,14 @@ class HostSteps:  # pylint: disable=too-many-instance-attributes
         :rtype: bool
         :raises IHRunnerdHostFileError: If a directory is there: no file can take its place.
         """
-        try:
-            image = os.lstat(self._paths.image)
-        except FileNotFoundError:
+        image = self._paths.image
+        if os.path.isdir(image) and not os.path.islink(image):
+            raise IHRunnerdHostFileError(f"{image} is a directory, where the slot image has to be. Remove it")
+        if not HostFiles.has_content(image):
             return False
-        if stat.S_ISDIR(image.st_mode):
-            raise IHRunnerdHostFileError(
-                f"{self._paths.image} is a directory, where the slot image has to be. Remove it"
-            )
-        if not stat.S_ISREG(image.st_mode) or image.st_size == 0:
-            return False
+        written = os.stat(image).st_mtime_ns
         inputs = (self._paths.image_config, self._paths.base_yaml, self._paths.script)
-        return all(image.st_mtime_ns > os.stat(path).st_mtime_ns for path in inputs)
+        return all(written > os.stat(path).st_mtime_ns for path in inputs)
 
     def _has_packages(self, deadline: Deadline) -> bool:
         """

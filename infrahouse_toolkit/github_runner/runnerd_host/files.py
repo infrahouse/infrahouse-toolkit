@@ -65,6 +65,21 @@ class HostFiles:
             return False
         return self.read(path, len(content)) == content
 
+    @staticmethod
+    def has_content(path: str) -> bool:
+        """
+        :param path: A path.
+        :type path: str
+        :return: Whether a file is there that isn't empty. A directory, a link and a named pipe are none.
+        :rtype: bool
+        :raises OSError: If the system doesn't say.
+        """
+        try:
+            status = os.lstat(path)
+        except FileNotFoundError:
+            return False
+        return stat.S_ISREG(status.st_mode) and status.st_size > 0
+
     def has_directory(self, path: str, mode: int, deadline: Deadline) -> bool:
         """
         :param path: A directory.

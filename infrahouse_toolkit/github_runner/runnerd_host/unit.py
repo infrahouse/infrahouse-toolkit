@@ -37,6 +37,14 @@ class UnitLook:
     # --- Public properties ---
 
     @property
+    def has_run(self) -> bool:
+        """
+        :return: Whether systemd has seen the unit run, or try to, since the host has booted, and still knows it.
+        :rtype: bool
+        """
+        return self.active != "inactive" or self.since > 0
+
+    @property
     def has_started(self) -> bool:
         """
         :return: Whether systemd says that the unit has started on this host, now or earlier. The command enables
@@ -46,7 +54,7 @@ class UnitLook:
             :class:`~infrahouse_toolkit.github_runner.runnerd_host.start_record.StartRecord` is for.
         :rtype: bool
         """
-        return self.active != "inactive" or self.file not in ("", "disabled") or self.since > 0
+        return self.has_run or self.file not in ("", "disabled")
 
     @property
     def is_enabled(self) -> bool:

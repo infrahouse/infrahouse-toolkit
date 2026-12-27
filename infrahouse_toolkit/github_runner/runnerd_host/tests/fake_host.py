@@ -25,6 +25,7 @@ from infrahouse_toolkit.github_runner.runnerd_host import (
     runnerd_host,
 )
 from infrahouse_toolkit.github_runner.runnerd_host.commands import HostCommands
+from infrahouse_toolkit.github_runner.runnerd_host.configs import RunnerdConfigs
 from infrahouse_toolkit.github_runner.runnerd_host.paths import HostPaths
 from infrahouse_toolkit.github_runner.runnerd_host.runnerd_host import RunnerdHost
 from infrahouse_toolkit.github_runner.runnerd_host.settings import HostSettings
@@ -278,6 +279,12 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
         for name, content in CLONED.items():
             (clone / name).write_text(content)
 
+    def configure(self) -> None:
+        """Write runnerd's config for the settings as they are now, as a run does before runnerd's first start."""
+        path = Path(self.paths.runnerd_config)
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(RunnerdConfigs(HostSettings(self.settings, "host.json"), self.paths).runnerd(True))
+
     def drain(self) -> None:
         """Have the host's drain make its marker."""
         self.marker.parent.mkdir(parents=True, exist_ok=True)
@@ -328,23 +335,28 @@ class FakeHost:  # pylint: disable=too-many-instance-attributes
         files = [Path(self.paths.units, name) for name in (RULES, RUNNERD)]
         self.loaded = {file.name: file.stat().st_mtime_ns for file in files if file.exists()}
 
-    def make_image(self) -> None:
-        """Put a slot image on the host that is newer than all it is made from."""
+    def make_image(self, content: str = "the image") -> None:
+        """
+        Put a slot image on the host that is newer than all it is made from.
+
+        :param content: What it has. An empty file is none.
+        :type content: str
+        """
         image = Path(self.paths.image)
         image.parent.mkdir(parents=True, exist_ok=True)
         image.parent.chmod(0o755)
-        image.write_text("the image")
+        image.write_text(content)
         os.utime(image, (2_000_000_000, 2_000_000_000))
 
-    def remember_a_start(self, is_done: bool = True) -> None:
+    def remember_a_start(self, record: bytes = StartRecord.DONE) -> None:
         """
-        Write down that a run of the command has asked for runnerd's start.
+        Write down that runnerd has started here.
 
-        :param is_done: Whether it has enabled the unit too.
-        :type is_done: bool
+        :param record: What a run of the command wrote.
+        :type record: bytes
         """
         path = Path(self.paths.start_record)
-        path.write_bytes(StartRecord.DONE if is_done else StartRecord.ASKED)
+        path.write_bytes(record)
         path.chmod(0o644)
 
     def run(self, start: bool = True, image_timeout: float = 900) -> None:
