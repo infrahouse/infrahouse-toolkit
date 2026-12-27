@@ -202,10 +202,11 @@
       runnerd was found to have started.
 
     **What a step goes by** is what it makes, as the host has it: the snap and its hold as snapd lists them, the
-    packages, the clone's commit, the files' content and permissions, what systemd has loaded, an image that is newer
-    than all it is made from, the slots with their snapshots. ``runnerd-check-names`` leaves nothing to see, so its
-    success is written down. After a step, the same look has to find what the step makes. Something else in the place of
-    a file, such as an empty file with the slot image's name, is replaced. A directory there is an error: remove it.
+    packages, with nothing that dpkg has left to do, the clone's commit, the files' content and permissions, what
+    systemd has loaded, an image that is newer than all it is made from, the slots with their snapshots.
+    ``runnerd-check-names`` leaves nothing to see, so its success is written down. After a step, the same look has to
+    find what the step makes. Something else in the place of a file, such as an empty file with the slot image's name,
+    is replaced. A directory there is an error: remove it.
 
     **Time.** Each step has a limit, one that only writes files too, and one that runs out is ended. The wait for
     another host's slot image is ``--image-timeout``, 900 seconds by default. With that, a run takes 11670 seconds at
@@ -225,10 +226,21 @@
     that step. If that was runnerd's start, systemd may have started it all the same: the next run then enables its
     unit.
 
+    **dpkg isn't cut off** when a signal or the step's limit ends an install of packages, since every ``apt-get`` on the
+    host would refuse to work after that, Puppet's too. The run waits until dpkg has ended, a minute at most, which can
+    come on top of the step's limit. The packages may be installed then. If a dpkg was cut off all the same, by anybody,
+    the step that installs the packages finishes it first, with ``dpkg --configure -a``.
+
     **A run that is killed,** with SIGKILL for example, leaves the command that it was running. That one goes on, and
     until it ends no other run begins. ``fuser -v /run/runnerd-host.lock`` shows it. Then a new run goes on from that
-    step. ``runnerd-check-names`` deletes its VM when it is ended. If it was killed too, its VM stays, named
-    ``runnerd-names-<8 hex digits>``: delete it with ``multipass delete --purge``.
+    step.
+
+    **A VM can stay** if a signal, or the limit of its step, ends ``runnerd-check-names``: a VM with 1 GB of memory and
+    a disk of 5 GB, named ``runnerd-names-<8 hex digits>``. The check deletes its VM only once the VM's launch has
+    succeeded, and the launch is most of its time. If it is ended during that, or if the launch fails, it only prints
+    the name, which is then in the log; if it is killed, it doesn't do that either. The next run checks again, with
+    another VM, and leaves this one. So once no run is at work, look for such a VM with ``multipass list``, and delete
+    it with ``multipass delete --purge <name>``.
 
     **What it runs.** Each command is run by its full path and never through a shell, with an environment that has
     ``HOME=/root``, ``LC_ALL=C.UTF-8`` and ``PATH``, and nothing of the caller's. The AWS credentials are therefore

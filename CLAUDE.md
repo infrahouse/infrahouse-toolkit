@@ -333,6 +333,12 @@ Entry points are registered in `setup.py` `console_scripts`.
     commands inherit the lock's descriptor, so what a killed run leaves keeps other runs out. `TerminalText` is what a
     command printed as a terminal would end up showing it, in ASCII, in bounded memory
   - The slot image's step runs `ih-github runner-slot-image` as a command, so there is one implementation of it
+  - dpkg must never be cut off: every `apt-get` on the host refuses to work after that, Puppet's too. It dies as soon as
+    its `apt-get` does, although it is in a session of its own. So a command that has a dpkg at work gets an `Ending`:
+    SIGINT to `apt-get` alone, on which it lets its dpkg finish, and a minute before SIGTERM; `dpkg` itself would die of
+    SIGINT, and is only waited for. If one was cut off all the same, the packages' step finishes it. Its look goes by
+    dpkg's journal too, since dpkg still works when the packages count as installed; `apt-get check` tells a dpkg that
+    was cut off from one that is at work
   - Tests: `runnerd_host/tests/` with `FakeHost`, the decision as a table that has to have every combination; and
     `tests/runnerd_host/`, containers with systemd and the package from `dist/` (`make test-runnerd-host`,
     packaging/README.md, "Container tests")
