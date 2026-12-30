@@ -41,7 +41,6 @@ from infrahouse_core.aws import (
     IAMRole,
     KMSKey,
     LambdaFunction,
-    NATGateway,
     S3Bucket,
     SecurityGroup,
     SNSTopic,
@@ -52,6 +51,7 @@ from infrahouse_core.aws import (
 from infrahouse_toolkit.aws.client_config import AWSClientConfig
 from infrahouse_toolkit.aws.ebs_volume import EBSVolume
 from infrahouse_toolkit.aws.exceptions import IHECSTaskDefinitionDeletionRefused
+from infrahouse_toolkit.aws.nat_gateway import NATGatewayWithState
 from infrahouse_toolkit.aws.owned_secret import OWNER_TAG, OwnedSecret
 from infrahouse_toolkit.aws.rds_deletion import RDS_RESOURCE_CLASSES
 from infrahouse_toolkit.aws.vpc_resources import VPC_RESOURCE_CLASSES, VPCDefaults
@@ -600,7 +600,7 @@ def resource_for_arn(  # pylint: disable=too-many-arguments
         if resource_type == "security-group":
             return SecurityGroupWithLambdaCleanup(resource_id, region=arn_region, role_arn=role_arn, session=session)
         if resource_type == "natgateway":
-            return NATGateway(resource_id, region=arn_region, role_arn=role_arn, session=session)
+            return NATGatewayWithState(resource_id, region=arn_region, role_arn=role_arn, session=session)
         if resource_type == "network-interface":
             return NetworkInterface(resource_id, region=arn_region, session=session)
         if resource_type == "security-group-rule":

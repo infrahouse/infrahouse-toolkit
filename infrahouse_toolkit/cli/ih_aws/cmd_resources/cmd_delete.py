@@ -142,7 +142,9 @@ def cmd_delete(  # pylint: disable=too-many-arguments,too-many-locals
     network interfaces and the security groups that hold it.  A data volume
     is force-detached; a root volume can't be: it fails until its instance
     is terminated, and is retried within --max-wait while the instance is
-    shutting down.  A volume that EC2 deletes with its instance
+    shutting down.  EC2 instances are waited for to terminate, and NAT
+    gateways (deleted by the run or already deleting) are waited for to be
+    deleted within --max-wait before their dependents are tried.  A volume that EC2 deletes with its instance
     (DeleteOnTermination) isn't deleted again.  A started EMR Serverless
     application is stopped, and waited for up to 120 seconds, before it is
     deleted; one still being created, starting or stopping fails, and is

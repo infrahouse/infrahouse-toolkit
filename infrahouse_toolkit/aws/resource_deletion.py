@@ -6,7 +6,8 @@ in use by a listener, a security group that an instance or a Lambda network
 interface is in.  :class:`DeletionPlan` puts the resources in dependency order,
 by the rank :data:`DELETE_ORDER` gives their service and type, and
 :class:`ResourceDeleter` deletes them in that order.  It waits for the
-instances it terminated to be ``terminated`` before it goes on past them, and
+instances it terminated to be ``terminated`` and the NAT gateways it deleted or
+found ``deleting`` to be ``deleted`` before it goes on past them, and
 retries what failed in further passes, until nothing is left to retry or the
 time budget (``--max-wait``) is used up.  A failure that neither time nor the
 run's own deletions can fix (:class:`FailureTriage`) is reported at once, with
@@ -110,6 +111,9 @@ DEFAULT_DELETE_RANK = 150
 # Resources ranked above this are deleted only after the instances are terminated.
 EC2_INSTANCE_RANK = DELETE_ORDER[("ec2", "instance")]
 
+# Resources ranked above this are deleted only after the NAT gateways are deleted.
+NAT_GATEWAY_RANK = DELETE_ORDER[("ec2", "natgateway")]
+
 # Seconds between passes: the first, the second, then the last one for every later pass.
 PASS_DELAYS: Tuple[int, ...] = (15, 30, 60)
 
@@ -121,6 +125,9 @@ DEFAULT_MAX_WAIT = 900
 
 # Instance states other than terminated, for the instance-state-name filter.
 _NOT_TERMINATED_STATES = ["pending", "running", "shutting-down", "stopping", "stopped"]
+
+# NAT gateway states other than deleted (or failed), for the DescribeNatGateways state filter.
+_NOT_DELETED_NAT_GATEWAY_STATES = ["pending", "available", "deleting"]
 
 # The failures that neither time nor the run's own deletions can fix, with the reason the run reports.  A resource that
 # fails with one is reported at once and not tried again.  An error goes here only when that is sure: any other error
@@ -600,6 +607,58 @@ class InstanceTermination:  # pylint: disable=too-few-public-methods
         return sorted(found)
 
 
+class NATGatewayDeletion:  # pylint: disable=too-few-public-methods
+    """
+    Wait for EC2 NAT gateways to be ``deleted``.
+
+    :param ec2_client: EC2 client.
+    :param sleeper: Sleeps the given number of seconds.
+    :param clock: Returns monotonic time in seconds.
+    """
+
+    def __init__(self, ec2_client: Any, sleeper: Callable[[float], None], clock: Callable[[], float]):
+        self._ec2_client = ec2_client
+        self._sleep = sleeper
+        self._clock = clock
+
+    def wait(self, nat_gateway_ids: Iterable[str], deadline: float) -> List[str]:
+        """
+        Wait until the NAT gateways are deleted, or until *deadline*.
+
+        A NAT gateway EC2 no longer knows counts as deleted.
+
+        :param nat_gateway_ids: The NAT gateways.
+        :param deadline: When to stop waiting, on the *clock*'s scale.
+        :return: The NAT gateways not deleted yet, sorted; empty if all are.
+        """
+        waiting = sorted(set(nat_gateway_ids))
+        while waiting:
+            waiting = self._not_deleted(waiting)
+            remaining = deadline - self._clock()
+            if not waiting or remaining <= 0:
+                break
+            LOG.info("Waiting for %d NAT gateway(s) to be deleted: %s", len(waiting), ", ".join(waiting))
+            self._sleep(min(TERMINATION_POLL_INTERVAL, remaining))
+        return waiting
+
+    def _not_deleted(self, nat_gateway_ids: List[str]) -> List[str]:
+        """
+        :return: Those of *nat_gateway_ids* that aren't deleted.  ``Filter``, unlike ``NatGatewayIds``, doesn't fail
+            on a NAT gateway EC2 no longer knows.
+        """
+        found = set()
+        paginator = self._ec2_client.get_paginator("describe_nat_gateways")
+        for page in paginator.paginate(
+            Filter=[
+                {"Name": "nat-gateway-id", "Values": nat_gateway_ids},
+                {"Name": "state", "Values": _NOT_DELETED_NAT_GATEWAY_STATES},
+            ]
+        ):
+            for gateway in page.get("NatGateways", []):
+                found.add(gateway["NatGatewayId"])
+        return sorted(found)
+
+
 class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instance-attributes
     """
     Delete resources in dependency order, in passes.
@@ -617,7 +676,9 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
 
     Before going on past the EC2 instances, a pass waits until the instances that were terminated (by this run,
     or by the auto scaling groups it deleted or found being deleted) are ``terminated``: until then they hold their
-    volumes, network interfaces and security groups.
+    volumes, network interfaces and security groups.  Before going on past the NAT gateways, it waits until the NAT
+    gateways it deleted or found ``deleting`` are ``deleted``: until then they hold their elastic IPs and network
+    interfaces.
 
     A failure that neither time nor the run's own deletions can fix (see :class:`FailureTriage`: a VPC's default
     security group, deletion protection, a secret's owner role that can't delete it, a security group held by
@@ -663,6 +724,7 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
         self._terminated: Set[str] = set()
         # Instances of the auto scaling groups described before their delete(), by group ARN.
         self._group_instances: Dict[str, Set[str]] = {}
+        self._deleting_nat_gateways: Set[str] = set()
 
     def delete(self, targets: List[DeletionTarget]) -> None:
         """
@@ -695,6 +757,15 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
     def _attempt(self, target: DeletionTarget, triage: FailureTriage) -> None:
         """Delete one resource, unless it is gone or already being deleted; *triage* tells a failure for good."""
         if not self._exists(target):
+            parsed = parse_arn(target.arn) or {}
+            if (parsed.get("service"), parsed.get("resource_type")) == ("ec2", "natgateway") and self._in_progress(
+                target
+            ):
+                self._echo("  Deletion already in progress.\n")
+                target.state = DeletionState.IN_PROGRESS
+                target.last_error = None
+                self._note_nat_gateways(target)
+                return
             self._echo("  Already gone.\n")
             target.state = DeletionState.GONE
             target.last_error = None
@@ -705,6 +776,7 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
             target.state = DeletionState.IN_PROGRESS
             target.last_error = None
             self._note_instances(target)
+            self._note_nat_gateways(target)
             return
         self._echo("  Deleting ...")
         try:
@@ -728,6 +800,7 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
         target.state = DeletionState.DELETED
         target.last_error = None
         self._note_instances(target)
+        self._note_nat_gateways(target)
 
     def _client(self, service: str) -> Any:
         """The session's client for *service*, created once."""
@@ -793,6 +866,8 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
                 return self._group_deletion_in_progress(target.arn)
             if key == ("cloudfront", "distribution"):
                 return self._distribution_deletion_in_progress(parsed["resource_id"])
+            if key == ("ec2", "natgateway"):
+                return self._nat_gateway_deletion_in_progress(parsed["resource_id"])
             if isinstance(target.resource, OwnedSecret) and not target.resource.force:
                 return target.resource.deletion_scheduled
             if isinstance(target.resource, (RDSInstanceWithProtectionCheck, RDSClusterWithProtectionCheck)):
@@ -815,15 +890,53 @@ class ResourceDeleter:  # pylint: disable=too-few-public-methods,too-many-instan
             self._terminating.update(self._group_instances.pop(target.arn, set()))
         self._terminated.update(self._terminating)
 
+    def _nat_gateway_deletion_in_progress(self, nat_gateway_id: str) -> bool:
+        """Whether an EC2 NAT gateway is in the ``deleting`` state."""
+        response = self._client("ec2").describe_nat_gateways(
+            Filter=[{"Name": "nat-gateway-id", "Values": [nat_gateway_id]}]
+        )
+        return any(gw.get("State") == DELETING_STATUS for gw in response.get("NatGateways", []))
+
+    def _note_nat_gateways(self, target: DeletionTarget) -> None:
+        """Note a NAT gateway that was deleted or found ``deleting``, for the wait before its dependents."""
+        parsed = parse_arn(target.arn) or {}
+        if (parsed.get("service"), parsed.get("resource_type")) == ("ec2", "natgateway"):
+            self._deleting_nat_gateways.add(parsed["resource_id"])
+
     def _run_pass(self, todo: List[DeletionTarget], deadline: float, triage: FailureTriage) -> None:
         """Try each resource of *todo* once, in order."""
-        waited = False
+        waited_instances = False
+        waited_nat_gateways = False
         for idx, target in enumerate(todo, 1):
-            if not waited and target.rank > EC2_INSTANCE_RANK and self._terminating:
+            if not waited_instances and target.rank > EC2_INSTANCE_RANK and self._terminating:
                 self._wait_for_instances(deadline)
-                waited = True
+                waited_instances = True
+            if not waited_nat_gateways and target.rank > NAT_GATEWAY_RANK and self._deleting_nat_gateways:
+                self._wait_for_nat_gateways(deadline)
+                waited_nat_gateways = True
             self._echo(f"[{idx}/{len(todo)}] {target.arn}")
             self._attempt(target, triage)
+
+    def _wait_for_nat_gateways(self, deadline: float) -> None:
+        """
+        Wait for the noted NAT gateways to be deleted, then forget them.  If their state can't be read, keep them
+        for the next pass.
+        """
+        self._echo(f"Waiting for {len(self._deleting_nat_gateways)} NAT gateway(s) to be deleted ...")
+        try:
+            left = NATGatewayDeletion(self._client("ec2"), self._sleep, self._clock).wait(
+                self._deleting_nat_gateways, deadline
+            )
+        except (ClientError, BotoCoreError) as exc:
+            # The resources that depend on the NAT gateways fail and are retried in the next pass.
+            self._echo(f"  Can't check the NAT gateways' state, going on: {exc}\n")
+            return
+        if left:
+            self._echo(f"  Not deleted within --max-wait: {', '.join(left)}\n")
+        else:
+            self._echo("  Deleted.\n")
+        # Ones still not deleted aren't waited for again: the budget is used up.
+        self._deleting_nat_gateways = set()
 
     def _wait_for_instances(self, deadline: float) -> None:
         """
